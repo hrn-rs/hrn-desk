@@ -1,0 +1,153 @@
+#![cfg_attr(not(test), windows_subsystem = "windows")]
+
+mod desk;
+mod diff;
+mod input;
+mod render;
+mod theme;
+
+use std::path::PathBuf;
+
+use gpui::{
+    App, AppContext, Application, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance,
+    WindowBounds, WindowOptions, px, size,
+};
+
+use crate::desk::{Desk, Options, Smoke};
+
+const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--select TAB] [--view feed|terminal] \
+[--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H]";
+
+struct Args {
+    opts: Options,
+    window: Option<(f32, f32, f32, f32)>,
+}
+
+fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
+    let mut opts = Options {
+        mock: false,
+        read_only: false,
+        blur: true,
+        profile: None,
+        smoke: None,
+        select: None,
+        view: None,
+    };
+    let mut window = None;
+    let mut report = None;
+    let mut smoke_seconds = None;
+    let mut it = args.into_iter();
+    while let Some(arg) = it.next() {
+        let mut value = |name: &str| it.next().ok_or_else(|| format!("{name} needs a value"));
+        match arg.as_str() {
+            "--mock" => opts.mock = true,
+            "--read-only" => opts.read_only = true,
+            "--no-blur" => opts.blur = false,
+            "--select" => opts.select = Some(value("--select")?),
+            "--view" => {
+                opts.view = Some(match value("--view")?.as_str() {
+                    "feed" | "transcript" | "structured" => desk::ViewMode::Feed,
+                    "terminal" => desk::ViewMode::Terminal,
+                    other => return Err(format!("--view expects feed or terminal, got {other}")),
+                });
+            }
+            "--profile" => opts.profile = Some(value("--profile")?),
+            "--smoke" => {
+                smoke_seconds = Some(
+                    value("--smoke")?
+                        .parse::<u64>()
+                        .map_err(|e| format!("--smoke: {e}"))?,
+                );
+            }
+            "--smoke-report" => report = Some(PathBuf::from(value("--smoke-report")?)),
+            "--window" => {
+                let raw = value("--window")?;
+                let parts: Vec<f32> = raw
+                    .split(',')
+                    .filter_map(|p| p.trim().parse().ok())
+                    .collect();
+                let [x, y, w, h] = parts[..] else {
+                    return Err(format!("--window expects X,Y,W,H, got {raw}"));
+                };
+                window = Some((x, y, w, h));
+            }
+            "-h" | "--help" => return Err(USAGE.into()),
+            other => return Err(format!("unknown argument {other}\n{USAGE}")),
+        }
+    }
+    if let Some(seconds) = smoke_seconds {
+        // A smoke run never writes to the daemon.
+        opts.read_only = true;
+        opts.smoke = Some(Smoke { seconds, report });
+    }
+    Ok(Args { opts, window })
+}
+
+fn main() {
+    let args = match parse_args(std::env::args().skip(1)) {
+        Ok(args) => args,
+        Err(msg) => {
+            eprintln!("{msg}");
+            std::process::exit(2);
+        }
+    };
+
+    Application::new().run(move |cx: &mut App| {
+        desk::bind_keys(cx);
+        let bounds = match args.window {
+            Some((x, y, w, h)) => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),
+            None => Bounds::centered(None, size(px(1480.), px(920.)), cx),
+        };
+        let opts = args.opts.clone();
+        let window = cx
+            .open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(960.), px(600.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("hrn desk".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_background: WindowBackgroundAppearance::AcrylicBackdrop,
+                    app_id: Some("hrn.desk".into()),
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
+            )
+            .expect("open window");
+        window
+            .update(cx, |desk, window, cx| {
+                window.focus(&desk.focus_handle(cx));
+                cx.notify();
+            })
+            .ok();
+        cx.on_window_closed(|cx| cx.quit()).detach();
+        cx.activate(true);
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(args: &[&str]) -> Result<Args, String> {
+        parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    #[test]
+    fn smoke_forces_read_only() {
+        let args = parse(&["--smoke", "5", "--smoke-report", "r.json"]).unwrap();
+        assert!(args.opts.read_only);
+        assert_eq!(args.opts.smoke.unwrap().seconds, 5);
+    }
+
+    #[test]
+    fn window_geometry_and_errors() {
+        let args = parse(&["--mock", "--window", "10,20,800,600"]).unwrap();
+        assert!(args.opts.mock);
+        assert_eq!(args.window, Some((10., 20., 800., 600.)));
+        assert!(parse(&["--window", "1,2"]).is_err());
+        assert!(parse(&["--bogus"]).is_err());
+    }
+}

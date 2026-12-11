@@ -1,0 +1,277 @@
+//! Unified diff rendering by brightness: added lines bright on a faint lift, removed lines
+//! dim, context in between; inside a line keywords lift and comments/strings sink.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LineKind {
+    Hunk,
+    Added,
+    Removed,
+    Context,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tok {
+    Plain,
+    Keyword,
+    String,
+    Comment,
+    Number,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DiffLine {
+    pub kind: LineKind,
+    pub old_no: Option<u32>,
+    pub new_no: Option<u32>,
+    pub spans: Vec<(Tok, String)>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DiffStat {
+    pub added: usize,
+    pub removed: usize,
+}
+
+const KEYWORDS: &[&str] = &[
+    "as",
+    "async",
+    "await",
+    "break",
+    "class",
+    "const",
+    "continue",
+    "crate",
+    "def",
+    "else",
+    "enum",
+    "export",
+    "extends",
+    "false",
+    "fn",
+    "for",
+    "from",
+    "func",
+    "function",
+    "if",
+    "impl",
+    "import",
+    "in",
+    "interface",
+    "let",
+    "loop",
+    "match",
+    "mod",
+    "mut",
+    "None",
+    "null",
+    "pub",
+    "return",
+    "self",
+    "Self",
+    "static",
+    "struct",
+    "Some",
+    "super",
+    "trait",
+    "true",
+    "type",
+    "unsafe",
+    "use",
+    "var",
+    "where",
+    "while",
+    "yield",
+];
+
+pub fn highlight(code: &str) -> Vec<(Tok, String)> {
+    let mut out: Vec<(Tok, String)> = Vec::new();
+    let push = |out: &mut Vec<(Tok, String)>, tok: Tok, s: &str| {
+        if s.is_empty() {
+            return;
+        }
+        match out.last_mut() {
+            Some((t, text)) if *t == tok => text.push_str(s),
+            _ => out.push((tok, s.to_owned())),
+        }
+    };
+    let chars: Vec<(usize, char)> = code.char_indices().collect();
+    let end_of = |i: usize| chars.get(i).map_or(code.len(), |(b, _)| *b);
+    let mut i = 0;
+    while i < chars.len() {
+        let (start, ch) = chars[i];
+        let rest = &code[start..];
+        if rest.starts_with("//") || (ch == '#' && rest[1..].starts_with(' ')) {
+            push(&mut out, Tok::Comment, rest);
+            break;
+        }
+        if ch == '"' || ch == '\'' || ch == '`' {
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].1 != ch {
+                if chars[j].1 == '\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            let stop = end_of((j + 1).min(chars.len()));
+            // Char literals are short ('x', '\n'); anything longer is a Rust lifetime.
+            if ch == '\'' && (j >= chars.len() || j - i > 3) {
+                push(&mut out, Tok::Plain, &code[start..end_of(i + 1)]);
+                i += 1;
+                continue;
+            }
+            push(&mut out, Tok::String, &code[start..stop]);
+            i = j + 1;
+            continue;
+        }
+        if ch.is_ascii_digit() {
+            let mut j = i;
+            while j < chars.len()
+                && (chars[j].1.is_ascii_alphanumeric() || chars[j].1 == '.' || chars[j].1 == '_')
+            {
+                j += 1;
+            }
+            push(&mut out, Tok::Number, &code[start..end_of(j)]);
+            i = j;
+            continue;
+        }
+        if ch.is_alphabetic() || ch == '_' {
+            let mut j = i;
+            while j < chars.len() && (chars[j].1.is_alphanumeric() || chars[j].1 == '_') {
+                j += 1;
+            }
+            let word = &code[start..end_of(j)];
+            let tok = if KEYWORDS.contains(&word) {
+                Tok::Keyword
+            } else {
+                Tok::Plain
+            };
+            push(&mut out, tok, word);
+            i = j;
+            continue;
+        }
+        push(&mut out, Tok::Plain, &code[start..end_of(i + 1)]);
+        i += 1;
+    }
+    out
+}
+
+fn hunk_start(header: &str) -> Option<(u32, u32)> {
+    let mut parts = header.split_whitespace().skip(1);
+    let num = |p: Option<&str>| {
+        p?.trim_start_matches(['-', '+'])
+            .split(',')
+            .next()?
+            .parse::<u32>()
+            .ok()
+    };
+    Some((num(parts.next())?, num(parts.next())?))
+}
+
+pub fn parse(diff: &str) -> (Vec<DiffLine>, DiffStat) {
+    let mut lines = Vec::new();
+    let mut stat = DiffStat::default();
+    let (mut old_no, mut new_no) = (0u32, 0u32);
+    for raw in diff.lines() {
+        if raw.starts_with("---") || raw.starts_with("+++") || raw.starts_with("diff ") {
+            continue;
+        }
+        if raw.starts_with("@@") {
+            if let Some((o, n)) = hunk_start(raw) {
+                old_no = o;
+                new_no = n;
+            }
+            lines.push(DiffLine {
+                kind: LineKind::Hunk,
+                old_no: None,
+                new_no: None,
+                spans: vec![(Tok::Comment, raw.to_owned())],
+            });
+            continue;
+        }
+        let (kind, body) = match raw.chars().next() {
+            Some('+') => (LineKind::Added, &raw[1..]),
+            Some('-') => (LineKind::Removed, &raw[1..]),
+            Some(' ') => (LineKind::Context, &raw[1..]),
+            _ => (LineKind::Context, raw),
+        };
+        let (o, n) = match kind {
+            LineKind::Added => {
+                stat.added += 1;
+                new_no += 1;
+                (None, Some(new_no - 1))
+            }
+            LineKind::Removed => {
+                stat.removed += 1;
+                old_no += 1;
+                (Some(old_no - 1), None)
+            }
+            _ => {
+                old_no += 1;
+                new_no += 1;
+                (Some(old_no - 1), Some(new_no - 1))
+            }
+        };
+        lines.push(DiffLine {
+            kind,
+            old_no: o,
+            new_no: n,
+            spans: highlight(&body.replace('\t', "    ")),
+        });
+    }
+    (lines, stat)
+}
+
+/// Text brightness for a token on a line of the given kind.
+pub fn level(kind: LineKind, tok: Tok) -> f32 {
+    let base: f32 = match kind {
+        LineKind::Added => 0.94,
+        LineKind::Removed => 0.46,
+        LineKind::Context => 0.66,
+        LineKind::Hunk => 0.36,
+    };
+    match tok {
+        Tok::Keyword => (base + 0.06).min(1.0),
+        Tok::String => base - 0.12,
+        Tok::Comment => base - 0.22,
+        Tok::Number => base - 0.04,
+        Tok::Plain => base,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_hunks_with_line_numbers_and_stats() {
+        let (lines, stat) = parse("--- a/x\n+++ b/x\n@@ -10,3 +10,4 @@ fn x\n a\n-b\n+c\n+d\n e");
+        assert_eq!(
+            stat,
+            DiffStat {
+                added: 2,
+                removed: 1
+            }
+        );
+        assert_eq!(lines[0].kind, LineKind::Hunk);
+        assert_eq!((lines[1].old_no, lines[1].new_no), (Some(10), Some(10)));
+        assert_eq!(lines[2].old_no, Some(11));
+        assert_eq!(lines[3].new_no, Some(11));
+        assert_eq!((lines[5].old_no, lines[5].new_no), (Some(12), Some(13)));
+    }
+
+    #[test]
+    fn highlighter_marks_keywords_strings_comments() {
+        let spans = highlight("let s = \"hi\"; // note");
+        assert_eq!(spans[0], (Tok::Keyword, "let".into()));
+        assert!(spans.contains(&(Tok::String, "\"hi\"".into())));
+        assert_eq!(spans.last().unwrap(), &(Tok::Comment, "// note".into()));
+        let lifetime = highlight("fn f<'a>(x: &'a str)");
+        assert!(lifetime.iter().all(|(t, _)| *t != Tok::String));
+    }
+
+    #[test]
+    fn added_lines_outshine_removed() {
+        assert!(level(LineKind::Added, Tok::Plain) > level(LineKind::Context, Tok::Plain));
+        assert!(level(LineKind::Context, Tok::Plain) > level(LineKind::Removed, Tok::Plain));
+    }
+}

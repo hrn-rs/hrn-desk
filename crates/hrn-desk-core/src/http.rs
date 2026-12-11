@@ -1,0 +1,368 @@
+//! Minimal HTTP/1.1 client for the daemon's loopback socket: one request per connection,
+//! `Content-Length` and chunked bodies, and an incremental SSE reader for event streams.
+
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::TcpStream;
+use std::time::Duration;
+
+#[derive(Debug)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
+#[derive(Debug)]
+pub enum HttpError {
+    Io(std::io::Error),
+    Protocol(String),
+    Status(u16, String),
+}
+
+impl std::fmt::Display for HttpError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(err) => write!(f, "io: {err}"),
+            Self::Protocol(msg) => write!(f, "protocol: {msg}"),
+            Self::Status(code, body) => write!(f, "HTTP {code}: {body}"),
+        }
+    }
+}
+
+impl std::error::Error for HttpError {}
+
+impl From<std::io::Error> for HttpError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
+pub struct Head {
+    pub status: u16,
+    pub chunked: bool,
+    pub content_length: Option<usize>,
+}
+
+fn connect(addr: &str, timeout: Option<Duration>) -> Result<TcpStream, HttpError> {
+    let stream = TcpStream::connect(addr)?;
+    stream.set_nodelay(true)?;
+    stream.set_read_timeout(timeout)?;
+    stream.set_write_timeout(Some(Duration::from_secs(5)))?;
+    Ok(stream)
+}
+
+fn write_request(
+    stream: &mut TcpStream,
+    method: &str,
+    addr: &str,
+    path: &str,
+    token: &str,
+    accept: &str,
+    body: Option<&[u8]>,
+) -> Result<(), HttpError> {
+    let mut req = format!(
+        "{method} {path} HTTP/1.1\r\nHost: {addr}\r\nAuthorization: Bearer {token}\r\nAccept: {accept}\r\nConnection: close\r\n"
+    );
+    if let Some(body) = body {
+        req.push_str(&format!(
+            "Content-Type: application/json\r\nContent-Length: {}\r\n",
+            body.len()
+        ));
+    }
+    req.push_str("\r\n");
+    stream.write_all(req.as_bytes())?;
+    if let Some(body) = body {
+        stream.write_all(body)?;
+    }
+    stream.flush()?;
+    Ok(())
+}
+
+pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HttpError> {
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let status = line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .ok_or_else(|| HttpError::Protocol(format!("bad status line {line:?}")))?;
+    let mut chunked = false;
+    let mut content_length = None;
+    loop {
+        line.clear();
+        if reader.read_line(&mut line)? == 0 {
+            return Err(HttpError::Protocol("eof in headers".into()));
+        }
+        let trimmed = line.trim_end();
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some((name, value)) = trimmed.split_once(':') {
+            let value = value.trim();
+            if name.eq_ignore_ascii_case("transfer-encoding") {
+                chunked = value.to_ascii_lowercase().contains("chunked");
+            } else if name.eq_ignore_ascii_case("content-length") {
+                content_length = value.parse().ok();
+            }
+        }
+    }
+    Ok(Head {
+        status,
+        chunked,
+        content_length,
+    })
+}
+
+/// Decodes a chunked body as it arrives.
+pub struct ChunkedReader<R> {
+    inner: R,
+    remaining: usize,
+    done: bool,
+}
+
+impl<R: BufRead> ChunkedReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self {
+            inner,
+            remaining: 0,
+            done: false,
+        }
+    }
+}
+
+impl<R: BufRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let mut line = String::new();
+            if self.inner.read_line(&mut line)? == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            let size_text = line.trim().split(';').next().unwrap_or("");
+            if size_text.is_empty() {
+                // CRLF that terminates the previous chunk.
+                return self.read(buf);
+            }
+            let size = usize::from_str_radix(size_text, 16)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+            if size == 0 {
+                self.done = true;
+                return Ok(0);
+            }
+            self.remaining = size;
+        }
+        let max = buf.len().min(self.remaining);
+        let n = self.inner.read(&mut buf[..max])?;
+        if n == 0 {
+            self.done = true;
+            return Ok(0);
+        }
+        self.remaining -= n;
+        Ok(n)
+    }
+}
+
+pub fn request(
+    addr: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+) -> Result<HttpResponse, HttpError> {
+    let mut stream = connect(addr, Some(Duration::from_secs(10)))?;
+    write_request(
+        &mut stream,
+        method,
+        addr,
+        path,
+        token,
+        "application/json",
+        body,
+    )?;
+    let mut reader = BufReader::new(stream);
+    let head = read_head(&mut reader)?;
+    let mut body = Vec::new();
+    if head.chunked {
+        ChunkedReader::new(reader).read_to_end(&mut body)?;
+    } else if let Some(len) = head.content_length {
+        body.resize(len, 0);
+        reader.read_exact(&mut body)?;
+    } else {
+        reader.read_to_end(&mut body)?;
+    }
+    if !(200..300).contains(&head.status) {
+        return Err(HttpError::Status(
+            head.status,
+            String::from_utf8_lossy(&body).chars().take(300).collect(),
+        ));
+    }
+    Ok(HttpResponse {
+        status: head.status,
+        body,
+    })
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SseEvent {
+    pub id: Option<String>,
+    pub event: Option<String>,
+    pub data: String,
+}
+
+/// Incremental `text/event-stream` parser.
+#[derive(Default)]
+pub struct SseParser {
+    line: Vec<u8>,
+    current: SseEvent,
+    has_data: bool,
+}
+
+impl SseParser {
+    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) {
+        for &b in bytes {
+            if b == b'\n' {
+                let line = std::mem::take(&mut self.line);
+                let line =
+                    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
+                self.line_done(&line, out);
+            } else {
+                self.line.push(b);
+            }
+        }
+    }
+
+    fn line_done(&mut self, line: &str, out: &mut Vec<SseEvent>) {
+        if line.is_empty() {
+            if self.has_data {
+                out.push(std::mem::take(&mut self.current));
+            } else {
+                self.current = SseEvent::default();
+            }
+            self.has_data = false;
+            return;
+        }
+        if line.starts_with(':') {
+            return;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "id" => self.current.id = Some(value.to_owned()),
+            "event" => self.current.event = Some(value.to_owned()),
+            "data" => {
+                if self.has_data {
+                    self.current.data.push('\n');
+                }
+                self.current.data.push_str(value);
+                self.has_data = true;
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Opens an SSE stream and calls `on_event` for every event until the stream ends, the
+/// callback returns `false`, or an error occurs. `socket_slot` receives a clone of the socket
+/// so another thread can shut it down.
+pub fn stream_sse(
+    addr: &str,
+    token: &str,
+    path: &str,
+    socket_slot: Option<&std::sync::Mutex<Option<TcpStream>>>,
+    mut on_event: impl FnMut(SseEvent) -> bool,
+) -> Result<(), HttpError> {
+    let mut stream = connect(addr, Some(Duration::from_secs(45)))?;
+    if let Some(slot) = socket_slot
+        && let Ok(mut guard) = slot.lock()
+    {
+        *guard = stream.try_clone().ok();
+    }
+    write_request(
+        &mut stream,
+        "GET",
+        addr,
+        path,
+        token,
+        "text/event-stream",
+        None,
+    )?;
+    let mut reader = BufReader::new(stream);
+    let head = read_head(&mut reader)?;
+    if !(200..300).contains(&head.status) {
+        return Err(HttpError::Status(head.status, path.to_owned()));
+    }
+    let mut body: Box<dyn Read> = if head.chunked {
+        Box::new(ChunkedReader::new(reader))
+    } else {
+        Box::new(reader)
+    };
+    let mut parser = SseParser::default();
+    let mut buf = [0u8; 16 * 1024];
+    let mut events = Vec::new();
+    loop {
+        let n = body.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        parser.feed(&buf[..n], &mut events);
+        for event in events.drain(..) {
+            if !on_event(event) {
+                return Ok(());
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chunked_body_decodes_across_chunks() {
+        let raw = b"4\r\nWiki\r\n6\r\npedia \r\nE\r\nin \r\n\r\nchunks.\r\n0\r\n\r\n";
+        let mut out = String::new();
+        ChunkedReader::new(&raw[..])
+            .read_to_string(&mut out)
+            .unwrap();
+        assert_eq!(out, "Wikipedia in \r\n\r\nchunks.");
+    }
+
+    #[test]
+    fn sse_parser_handles_split_frames_and_comments() {
+        let mut parser = SseParser::default();
+        let mut out = Vec::new();
+        parser.feed(b": keepalive\n\nid: 7\nevent: tab\nda", &mut out);
+        assert!(out.is_empty());
+        parser.feed(
+            b"ta: {\"a\":1}\r\n\r\nevent: mux\ndata: x\ndata: y\n\n",
+            &mut out,
+        );
+        assert_eq!(
+            out,
+            vec![
+                SseEvent {
+                    id: Some("7".into()),
+                    event: Some("tab".into()),
+                    data: "{\"a\":1}".into()
+                },
+                SseEvent {
+                    id: None,
+                    event: Some("mux".into()),
+                    data: "x\ny".into()
+                }
+            ]
+        );
+    }
+
+    #[test]
+    fn head_parses_status_and_framing() {
+        let raw = b"HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n";
+        let head = read_head(&mut &raw[..]).unwrap();
+        assert_eq!(head.status, 200);
+        assert!(head.chunked);
+    }
+}

@@ -1,0 +1,9 @@
+{"tab_id":"tab_9","seq":40,"generation":2,"timestamp_ms":10,"turn_id":"t7","event":{"type":"turn_start","turn_id":"t7","user_text":"fix it","client_msg_id":"m1"}}
+{"tab_id":"tab_9","seq":0,"generation":2,"timestamp_ms":11,"turn_id":"t7","step_id":"s1","event":{"type":"thinking_delta","delta":"hmm","block_id":"b1"}}
+{"tab_id":"tab_9","seq":41,"generation":2,"timestamp_ms":12,"turn_id":"t7","step_id":"s1","sub_id":"sub_1","event":{"type":"file_diff","call_id":"c1","path":"a.rs","unified_diff":"@@ -1 +1 @@\n-a\n+b","state":"proposed","artifact":{"id":"art_1","bytes":12,"mime":"text/x-diff"}}}
+{"tab_id":"tab_9","seq":42,"generation":2,"timestamp_ms":13,"turn_id":"t7","step_id":"s1","event":{"type":"approval_requested","request":{"id":"ap_1","session_id":"sess","call_id":"c1","tool_name":"apply_patch","summary":"edit a.rs","diff":"@@","reason":null,"targets":["a.rs"],"choices":["once","file","directory","tool_session","persistent"],"tier":"write","expires_at_ms":99}}}
+{"tab_id":"tab_9","seq":43,"generation":2,"timestamp_ms":14,"turn_id":"t7","event":{"type":"approval_resolved","id":"ap_1","decision":{"decision":"approve","scope":"file"},"resolved_by":"desk"}}
+{"tab_id":"tab_9","seq":44,"generation":2,"timestamp_ms":15,"turn_id":"t7","event":{"type":"llm_call","model":"m","first_token_ms":120,"duration_ms":900,"finish_reason":"tool_calls","usage":{"prompt_tokens":10,"completion_tokens":2,"total_tokens":12,"cache_read_tokens":4,"cache_write_tokens":0},"context_window":200000}}
+{"tab_id":"tab_9","seq":45,"generation":3,"timestamp_ms":16,"event":{"type":"transport_switched","from":{"kind":"structured","protocol":"hrn_acp"},"to":{"kind":"pty"},"generation":3}}
+{"tab_id":"tab_9","seq":46,"generation":3,"timestamp_ms":17,"event":{"type":"telepathy","payload":1}}
+{"tab_id":"tab_9","seq":47,"generation":3,"timestamp_ms":18,"turn_id":"t7","event":{"type":"turn_done","turn_id":"t7","model":"m","text":"ok","usage":null,"context_window":null}}

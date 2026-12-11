@@ -1,0 +1,21 @@
+[package]
+name = "hrn-desk-app"
+description = "hrn-desk: native Obsidian Glass client for the hrn daemon"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[[bin]]
+name = "hrn-desk"
+path = "src/main.rs"
+
+[dependencies]
+gpui.workspace = true
+hrn-desk-core.workspace = true
+hrn-desk-term.workspace = true
+serde_json.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true

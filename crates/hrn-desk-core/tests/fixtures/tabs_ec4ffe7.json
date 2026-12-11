@@ -1,0 +1,6 @@
+[
+  {"id":"tab_1","index":0,"workspace_id":"ws_1","title":"Director","driver":"claude","cwd":"C:/work","pane_id":"pane_1","is_conductor":true,"role":"director","status":"idle","model":"opus","cli_session_id":"00000000-0000-0000-0000-000000000001","transcript_path":"C:/work/.claude/t.jsonl","last_message":"done","chat_history":[{"role":"user","text":"hi","timestamp_ms":1},{"role":"assistant","text":"hello","timestamp_ms":2}],"cols":120,"rows":40,"created_at_ms":1,"updated_at_ms":2,"turn_done_at_ms":2,"subagents":[]},
+  {"id":"tab_2","index":1,"workspace_id":"ws_1","title":"worker","driver":"codex","cwd":"C:/work","pane_id":"pane_2","role":"session","status":"working","cols":100,"rows":30,"created_at_ms":1,"updated_at_ms":2,"subagents":[{"id":"sub_1","tab_id":"tab_2","role":"reviewer","runtime":"claude","tier":"tier_b","status":"running","prompt_preview":"review","started_at_ms":1}]},
+  {"id":"tab_3","index":2,"title":"ide","driver":"agy","transport":{"kind":"acp","client":"zed"},"cwd":"C:/work","pane_id":"pane_3","status":"waiting_input","cols":80,"rows":24,"created_at_ms":1,"updated_at_ms":2},
+  {"id":"tab_4","index":3,"title":"future","driver":"gemini","transport":{"kind":"wormhole"},"cwd":"","pane_id":"","role":"overseer","status":"hibernating","cols":0,"rows":0,"created_at_ms":0,"updated_at_ms":0}
+]

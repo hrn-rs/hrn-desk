@@ -1,0 +1,1164 @@
+//! Root view: owns the store, the daemon streams, terminals and the floating layers.
+
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use futures::StreamExt;
+use gpui::prelude::*;
+use gpui::{
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
+    Subscription, Task, Window, actions, px,
+};
+use hrn_desk_core::protocol::{
+    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, StructuredProtocol, TabCommand, TabDto,
+    TabEvent, TabEventEnvelope, TabTransport,
+};
+use hrn_desk_core::store::{RowKey, legacy_turns, row_keys, splice_for};
+use hrn_desk_core::streams::{self, StreamHandle};
+use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
+use hrn_desk_term::{TermEvent, TermSource, TerminalView};
+
+use crate::input::{InputEvent, TextInput};
+
+actions!(
+    desk,
+    [
+        TogglePalette,
+        NextTab,
+        PrevTab,
+        ToggleTerminal,
+        Dismiss,
+        ToggleBlur,
+        Approve,
+        ApproveAlways,
+        Deny,
+        FocusComposer,
+        Quit,
+        Ws1,
+        Ws2,
+        Ws3,
+        Ws4,
+        Ws5,
+        Ws6,
+        Ws7,
+        Ws8,
+        Ws9,
+    ]
+);
+
+pub const ROOT_CONTEXT: &str = "HrnDesk";
+const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal";
+const MAX_TERMINALS: usize = 6;
+
+pub fn bind_keys(cx: &mut App) {
+    hrn_desk_term::view::bind_keys(cx);
+    cx.bind_keys([
+        KeyBinding::new("ctrl-k", TogglePalette, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-`", ToggleTerminal, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-q", Quit, Some(ROOT_CONTEXT)),
+        KeyBinding::new("j", NextTab, Some(NAV)),
+        KeyBinding::new("k", PrevTab, Some(NAV)),
+        KeyBinding::new("down", NextTab, Some(NAV)),
+        KeyBinding::new("up", PrevTab, Some(NAV)),
+        KeyBinding::new("escape", Dismiss, Some(NAV)),
+        KeyBinding::new("b", ToggleBlur, Some(NAV)),
+        KeyBinding::new("y", Approve, Some(NAV)),
+        KeyBinding::new("a", ApproveAlways, Some(NAV)),
+        KeyBinding::new("n", Deny, Some(NAV)),
+        KeyBinding::new("i", FocusComposer, Some(NAV)),
+        KeyBinding::new("enter", FocusComposer, Some(NAV)),
+        KeyBinding::new("alt-1", Ws1, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-2", Ws2, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-3", Ws3, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-4", Ws4, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-5", Ws5, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-6", Ws6, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-7", Ws7, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-8", Ws8, Some(ROOT_CONTEXT)),
+        KeyBinding::new("alt-9", Ws9, Some(ROOT_CONTEXT)),
+    ]);
+}
+
+#[derive(Clone, Debug)]
+pub struct Options {
+    pub mock: bool,
+    pub read_only: bool,
+    pub blur: bool,
+    pub profile: Option<String>,
+    pub smoke: Option<Smoke>,
+    /// Tab id or a case-insensitive title fragment to open first.
+    pub select: Option<String>,
+    pub view: Option<ViewMode>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Smoke {
+    pub seconds: u64,
+    pub report: Option<PathBuf>,
+}
+
+#[derive(Default, Debug)]
+pub struct SmokeStats {
+    pub frames: u64,
+    pub snapshots: u64,
+    pub mux_events: u64,
+    pub tab_events: u64,
+    pub tab_stream_errors: u64,
+    pub first_snapshot_ms: Option<u128>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ViewMode {
+    Feed,
+    Terminal,
+}
+
+pub enum Backend {
+    Live(Client),
+    Mock,
+}
+
+pub struct PaletteState {
+    pub input: Entity<TextInput>,
+    pub selected: usize,
+    _sub: Subscription,
+}
+
+#[derive(Clone, Debug)]
+pub enum PaletteAction {
+    Tab(String),
+    Workspace(String),
+    ToggleBlur,
+    SwitchTransport(TabTransport),
+    Command(TabCommand),
+    MarkAllSeen,
+    Quit,
+}
+
+#[derive(Clone, Debug)]
+pub struct PaletteItem {
+    pub kind: &'static str,
+    pub label: String,
+    pub detail: String,
+    pub action: PaletteAction,
+}
+
+pub struct Desk {
+    pub(crate) opts: Options,
+    pub(crate) backend: Backend,
+    pub(crate) store: Store,
+    pub(crate) focus: FocusHandle,
+    pub(crate) selected: Option<String>,
+    pub(crate) view_modes: HashMap<String, ViewMode>,
+    pub(crate) terminals: HashMap<String, Entity<TerminalView>>,
+    terminal_order: Vec<String>,
+    tab_streams: HashMap<String, StreamHandle>,
+    mux_stream: Option<StreamHandle>,
+    pub(crate) list: ListState,
+    pub(crate) rows: Vec<RowKey>,
+    pub(crate) turns: Vec<Turn>,
+    list_tab: Option<String>,
+    pub(crate) expanded: HashSet<(usize, usize, usize)>,
+    pub(crate) open_workspaces: HashSet<String>,
+    pub(crate) composer: Entity<TextInput>,
+    pub(crate) palette: Option<PaletteState>,
+    pub(crate) blur: bool,
+    pub(crate) toast: Option<(String, Instant)>,
+    pub(crate) approval_seen: HashMap<String, Instant>,
+    pub(crate) smoke: SmokeStats,
+    started: Instant,
+    emit: Emit,
+    mock_seq: u64,
+    _pump: Task<()>,
+    _subs: Vec<Subscription>,
+}
+
+pub fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
+}
+
+impl Focusable for Desk {
+    fn focus_handle(&self, _: &App) -> FocusHandle {
+        self.focus.clone()
+    }
+}
+
+impl Drop for Desk {
+    fn drop(&mut self) {
+        if let Some(stream) = &self.mux_stream {
+            stream.cancel();
+        }
+        for stream in self.tab_streams.values() {
+            stream.cancel();
+        }
+    }
+}
+
+impl Desk {
+    pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (tx, mut rx) = futures::channel::mpsc::unbounded::<CoreMsg>();
+        let emit: Emit = Arc::new(move |msg| {
+            let _ = tx.unbounded_send(msg);
+        });
+        let pump = cx.spawn(async move |this, cx| {
+            while let Some(first) = rx.next().await {
+                let mut batch = vec![first];
+                while let Ok(Some(msg)) = rx.try_next() {
+                    batch.push(msg);
+                }
+                if this
+                    .update(cx, |desk, cx| {
+                        for msg in batch {
+                            desk.on_core(msg, cx);
+                        }
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+
+        let composer = cx.new(|cx| TextInput::new("Message the selected tab", true, cx));
+        let composer_sub = cx.subscribe_in(
+            &composer,
+            window,
+            |desk, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit { to_parent } => desk.submit_composer(*to_parent, cx),
+                InputEvent::Cancel => window.focus(&desk.focus),
+                _ => {}
+            },
+        );
+
+        let mut backend = Backend::Mock;
+        let mut store = Store::default();
+        let mut mux_stream = None;
+        if opts.mock {
+            store.connection = Connection::Demo;
+        } else {
+            let mut env = hrn_desk_core::discovery::DiscoveryEnv::from_process();
+            if opts.profile.is_some() {
+                env.profile.clone_from(&opts.profile);
+            }
+            match hrn_desk_core::discovery::discover(&env) {
+                Ok(found) => {
+                    let client = Client::new(&found.run, opts.read_only);
+                    mux_stream = Some(streams::spawn_mux_stream(client.clone(), emit.clone()));
+                    backend = Backend::Live(client);
+                }
+                Err(err) => store.connection = Connection::Offline(err),
+            }
+        }
+
+        let mut desk = Self {
+            blur: opts.blur,
+            opts,
+            backend,
+            store,
+            focus: cx.focus_handle(),
+            selected: None,
+            view_modes: HashMap::new(),
+            terminals: HashMap::new(),
+            terminal_order: Vec::new(),
+            tab_streams: HashMap::new(),
+            mux_stream,
+            list: ListState::new(0, ListAlignment::Bottom, px(600.)),
+            rows: Vec::new(),
+            turns: Vec::new(),
+            list_tab: None,
+            expanded: HashSet::new(),
+            open_workspaces: HashSet::new(),
+            composer,
+            palette: None,
+            toast: None,
+            approval_seen: HashMap::new(),
+            smoke: SmokeStats::default(),
+            started: Instant::now(),
+            emit,
+            mock_seq: 1000,
+            _pump: pump,
+            _subs: vec![composer_sub],
+        };
+        if desk.opts.mock {
+            desk.load_mock(cx);
+        }
+        if let Some(smoke) = desk.opts.smoke.clone() {
+            desk.schedule_smoke(smoke, cx);
+        }
+        desk
+    }
+
+    fn load_mock(&mut self, cx: &mut Context<Self>) {
+        self.store.set_snapshot(mock::workspaces(), mock::tabs());
+        for tab in mock::tabs() {
+            let mut script = mock::tab_script(&tab.id);
+            for env in &mut script {
+                if let TabEvent::ApprovalRequested { request } = &mut env.event {
+                    request.expires_at_ms = Some(now_ms() + 90_000);
+                }
+            }
+            if !script.is_empty() {
+                self.store.apply_tab_events(&tab.id, &script);
+            }
+        }
+        self.smoke.snapshots += 1;
+        self.select_default(cx);
+    }
+
+    pub fn client(&self) -> Option<&Client> {
+        match &self.backend {
+            Backend::Live(client) => Some(client),
+            Backend::Mock => None,
+        }
+    }
+
+    pub fn read_only(&self) -> bool {
+        self.client().is_some_and(Client::is_read_only)
+    }
+
+    fn on_core(&mut self, msg: CoreMsg, cx: &mut Context<Self>) {
+        match msg {
+            CoreMsg::Connected {
+                addr,
+                protocol_version,
+                health,
+            } => {
+                self.store.connection = Connection::Live {
+                    addr,
+                    protocol_version,
+                    version: health.version,
+                };
+            }
+            CoreMsg::Disconnected(err) => self.store.connection = Connection::Offline(err),
+            CoreMsg::Snapshot { workspaces, tabs } => {
+                self.store.set_snapshot(workspaces, tabs);
+                self.smoke.snapshots += 1;
+                self.smoke
+                    .first_snapshot_ms
+                    .get_or_insert(self.started.elapsed().as_millis());
+                self.sync_tab_streams();
+                if self
+                    .selected
+                    .as_ref()
+                    .is_none_or(|id| self.store.tab(id).is_none())
+                {
+                    self.select_default(cx);
+                }
+            }
+            CoreMsg::Mux(env) => {
+                self.smoke.mux_events += 1;
+                self.store.apply_mux(&env.event);
+                self.sync_tab_streams();
+            }
+            CoreMsg::TabEvents { tab_id, events } => {
+                self.smoke.tab_events += events.len() as u64;
+                self.store.apply_tab_events(&tab_id, &events);
+            }
+            CoreMsg::TabStreamClosed { error, .. } => {
+                if error.is_some() {
+                    self.smoke.tab_stream_errors += 1;
+                }
+            }
+            CoreMsg::ActionDone { label, error } => {
+                let text = match error {
+                    Some(err) => format!("{label}: {err}"),
+                    None => format!("{label}: sent"),
+                };
+                self.show_toast(text, cx);
+            }
+        }
+        self.sync_list();
+    }
+
+    /// One typed event stream per structured tab, replayed from the start.
+    fn sync_tab_streams(&mut self) {
+        let Backend::Live(client) = &self.backend else {
+            return;
+        };
+        let wanted: HashSet<String> = self
+            .store
+            .tabs
+            .iter()
+            .filter(|t| t.is_structured())
+            .map(|t| t.id.clone())
+            .collect();
+        self.tab_streams.retain(|id, handle| {
+            let keep = wanted.contains(id);
+            if !keep {
+                handle.cancel();
+            }
+            keep
+        });
+        for id in wanted {
+            if !self.tab_streams.contains_key(&id) {
+                let handle =
+                    streams::spawn_tab_stream(client.clone(), id.clone(), 0, self.emit.clone());
+                self.tab_streams.insert(id, handle);
+            }
+        }
+    }
+
+    fn select_default(&mut self, cx: &mut Context<Self>) {
+        let wanted = self.opts.select.as_deref().map(str::to_lowercase);
+        let chosen = wanted.as_deref().and_then(|w| {
+            self.store
+                .tabs
+                .iter()
+                .find(|t| t.id == w || t.title.to_lowercase().contains(w))
+                .map(|t| t.id.clone())
+        });
+        if let Some(id) = chosen {
+            if let Some(view) = self.opts.view {
+                self.view_modes.insert(id.clone(), view);
+            }
+            self.select_tab(&id, cx);
+            return;
+        }
+        let smoke_pty = self.opts.smoke.is_some() && !self.opts.mock;
+        let pick = if smoke_pty {
+            self.store
+                .tabs
+                .iter()
+                .find(|t| t.has_pty())
+                .map(|t| t.id.clone())
+        } else {
+            None
+        };
+        let pick = pick
+            .or_else(|| self.store.inbox()[0].1.first().map(|t| t.id.clone()))
+            .or_else(|| {
+                self.store
+                    .tabs
+                    .iter()
+                    .find(|t| t.effective_role() == hrn_desk_core::protocol::TabRole::Director)
+                    .map(|t| t.id.clone())
+            })
+            .or_else(|| self.store.tabs.first().map(|t| t.id.clone()));
+        if let Some(id) = pick {
+            self.select_tab(&id, cx);
+            if smoke_pty {
+                self.set_view_mode(&id, ViewMode::Terminal, cx);
+            }
+        }
+    }
+
+    pub fn tab_turns(&self, tab: &TabDto) -> Vec<Turn> {
+        match self.store.timelines.get(&tab.id) {
+            Some(timeline) if !timeline.turns.is_empty() => timeline.turns.clone(),
+            _ => legacy_turns(&tab.chat_history),
+        }
+    }
+
+    pub fn selected_tab(&self) -> Option<&TabDto> {
+        self.selected.as_deref().and_then(|id| self.store.tab(id))
+    }
+
+    pub fn view_mode(&self, tab: &TabDto) -> ViewMode {
+        self.view_modes
+            .get(&tab.id)
+            .copied()
+            .unwrap_or(if tab.has_pty() && !tab.is_structured() {
+                ViewMode::Terminal
+            } else {
+                ViewMode::Feed
+            })
+    }
+
+    /// Re-splices the stage list after the selected tab's turns changed.
+    pub fn sync_list(&mut self) {
+        let Some(tab) = self.selected_tab().cloned() else {
+            self.list.reset(0);
+            self.rows.clear();
+            self.turns.clear();
+            return;
+        };
+        self.turns = self.tab_turns(&tab);
+        let keys = row_keys(&self.turns);
+        if self.list_tab.as_deref() != Some(tab.id.as_str()) {
+            self.list.reset(keys.len());
+            self.list_tab = Some(tab.id.clone());
+        } else if let Some((range, count)) = splice_for(&self.rows, &keys) {
+            self.list.splice(range, count);
+        }
+        self.rows = keys;
+    }
+
+    pub fn select_tab(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.store.tab(id).is_none() {
+            return;
+        }
+        self.selected = Some(id.to_owned());
+        self.store.mark_seen(id);
+        self.expanded.clear();
+        if let Some(ws) = self.store.tab(id).and_then(|t| t.workspace_id.clone()) {
+            self.open_workspaces.insert(ws);
+        }
+        let tab = self.store.tab(id).cloned();
+        if let Some(tab) = tab
+            && self.view_mode(&tab) == ViewMode::Terminal
+        {
+            self.ensure_terminal(&tab, cx);
+        }
+        self.sync_list();
+        let target = self
+            .store
+            .tab(id)
+            .map(|t| t.title.clone())
+            .unwrap_or_default();
+        self.composer.update(cx, |input, _| {
+            input.set_placeholder(format!(
+                "Message {target}  ·  Enter send  ·  Ctrl+Enter to parent"
+            ));
+        });
+        cx.notify();
+    }
+
+    pub fn set_view_mode(&mut self, id: &str, mode: ViewMode, cx: &mut Context<Self>) {
+        self.view_modes.insert(id.to_owned(), mode);
+        if mode == ViewMode::Terminal
+            && let Some(tab) = self.store.tab(id).cloned()
+        {
+            self.ensure_terminal(&tab, cx);
+        }
+        cx.notify();
+    }
+
+    fn ensure_terminal(&mut self, tab: &TabDto, cx: &mut Context<Self>) {
+        if !tab.has_pty() {
+            return;
+        }
+        self.terminal_order.retain(|id| id != &tab.id);
+        self.terminal_order.push(tab.id.clone());
+        if !self.terminals.contains_key(&tab.id) {
+            let source = match &self.backend {
+                Backend::Live(client) => TermSource::Live {
+                    client: client.clone(),
+                    pane_id: tab.pane_id.clone(),
+                    cols: tab.cols,
+                    rows: tab.rows,
+                },
+                Backend::Mock => TermSource::Static {
+                    bytes: mock::pane_bytes(&tab.pane_id),
+                    cols: tab.cols.max(80),
+                    rows: tab.rows.max(24),
+                },
+            };
+            let term = cx.new(|cx| TerminalView::new(source, cx));
+            self._subs
+                .push(cx.subscribe(&term, |_, _, _: &TermEvent, cx| cx.notify()));
+            self.terminals.insert(tab.id.clone(), term);
+        }
+        while self.terminal_order.len() > MAX_TERMINALS {
+            let old = self.terminal_order.remove(0);
+            self.terminals.remove(&old);
+        }
+    }
+
+    pub fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
+        self.toast = Some((text, Instant::now()));
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(Duration::from_secs(4)).await;
+            let _ = this.update(cx, |desk, cx| {
+                if desk
+                    .toast
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_secs(4))
+                {
+                    desk.toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    // ---- navigation ----
+
+    fn fleet_order(&self) -> Vec<String> {
+        self.store
+            .fleet()
+            .into_iter()
+            .flat_map(|g| g.tabs.into_iter().map(|t| t.tab_id))
+            .collect()
+    }
+
+    fn step_tab(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let order = self.fleet_order();
+        if order.is_empty() {
+            return;
+        }
+        let at = self
+            .selected
+            .as_ref()
+            .and_then(|id| order.iter().position(|t| t == id))
+            .map_or(0, |i| {
+                (i as isize + delta).rem_euclid(order.len() as isize) as usize
+            });
+        let id = order[at].clone();
+        self.select_tab(&id, cx);
+    }
+
+    fn jump_workspace(&mut self, n: usize, cx: &mut Context<Self>) {
+        let Some(ws) = self.store.workspaces.get(n).cloned() else {
+            return;
+        };
+        let tabs: Vec<&TabDto> = self
+            .store
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id.as_deref() == Some(ws.id.as_str()))
+            .collect();
+        let pick = tabs
+            .iter()
+            .min_by_key(|t| (self.store.priority(t), t.index))
+            .map(|t| t.id.clone());
+        self.open_workspaces.insert(ws.id);
+        if let Some(id) = pick {
+            self.select_tab(&id, cx);
+        }
+        cx.notify();
+    }
+
+    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.selected_tab().cloned() else {
+            return;
+        };
+        if !tab.has_pty() {
+            self.show_toast("no PTY pane on this tab".into(), cx);
+            return;
+        }
+        let next = match self.view_mode(&tab) {
+            ViewMode::Terminal => ViewMode::Feed,
+            ViewMode::Feed => ViewMode::Terminal,
+        };
+        self.set_view_mode(&tab.id, next, cx);
+        if next == ViewMode::Terminal {
+            if let Some(term) = self.terminals.get(&tab.id) {
+                window.focus(&term.focus_handle(cx));
+            }
+        } else {
+            window.focus(&self.focus);
+        }
+    }
+
+    // ---- actions against the daemon ----
+
+    fn submit_composer(&mut self, to_parent: bool, cx: &mut Context<Self>) {
+        let text = self.composer.read(cx).text().trim().to_owned();
+        if text.is_empty() {
+            return;
+        }
+        let Some(tab) = self.selected_tab().cloned() else {
+            return;
+        };
+        let target = if to_parent {
+            match self.store.parent_of(&tab.id) {
+                Some(parent) => parent.clone(),
+                None => {
+                    self.show_toast("this tab has no parent".into(), cx);
+                    return;
+                }
+            }
+        } else {
+            tab.clone()
+        };
+        match &self.backend {
+            Backend::Live(client) => {
+                if client.is_read_only() {
+                    self.show_toast("read-only session: prompt not sent".into(), cx);
+                    return;
+                }
+                let client = client.clone();
+                let notify = to_parent.then(|| tab.id.clone());
+                let msg_id = format!("desk-{}", now_ms());
+                let label = format!("prompt -> {}", target.title);
+                let target_id = target.id.clone();
+                streams::spawn_action(label, self.emit.clone(), move || {
+                    client
+                        .send_prompt(&target_id, &text, notify, msg_id)
+                        .map_err(|e| e.to_string())
+                });
+            }
+            Backend::Mock => self.mock_prompt(&target.id, &text),
+        }
+        self.composer.update(cx, |input, cx| input.set_text("", cx));
+        self.sync_list();
+        cx.notify();
+    }
+
+    fn mock_prompt(&mut self, tab_id: &str, text: &str) {
+        self.mock_seq += 1;
+        let turn = format!("mt{}", self.mock_seq);
+        let seq = self.store.timelines.get(tab_id).map_or(0, |t| t.last_seq);
+        let env = |seq: u64, event: TabEvent| TabEventEnvelope {
+            tab_id: tab_id.to_owned(),
+            seq,
+            generation: 1,
+            timestamp_ms: now_ms(),
+            turn_id: Some(turn.clone()),
+            step_id: Some("s1".into()),
+            sub_id: None,
+            event,
+        };
+        let events = vec![
+            env(
+                seq + 1,
+                TabEvent::TurnStart {
+                    turn_id: turn.clone(),
+                    user_text: text.to_owned(),
+                    client_msg_id: None,
+                },
+            ),
+            env(
+                seq + 2,
+                TabEvent::AssistantMessage {
+                    text: "Demo mode: nothing was sent. Run without --mock to talk to the daemon."
+                        .into(),
+                    thinking: None,
+                },
+            ),
+            env(
+                seq + 3,
+                TabEvent::TurnDone {
+                    turn_id: turn.clone(),
+                    model: None,
+                    text: String::new(),
+                    usage: None,
+                    context_window: None,
+                },
+            ),
+        ];
+        self.store.apply_tab_events(tab_id, &events);
+    }
+
+    /// Approval shown in the tray: the selected tab's first, then any waiting tab's.
+    pub fn tray_approval(&self) -> Option<(String, ApprovalRequest)> {
+        let from = |id: &str| {
+            self.store
+                .timelines
+                .get(id)
+                .and_then(|t| t.pending_approvals.first().cloned())
+                .map(|r| (id.to_owned(), r))
+        };
+        self.selected
+            .as_deref()
+            .and_then(from)
+            .or_else(|| self.store.tabs.iter().find_map(|t| from(&t.id)))
+    }
+
+    pub fn always_scope(request: &ApprovalRequest) -> Option<ApprovalGrantScope> {
+        [
+            ApprovalGrantScope::ToolSession,
+            ApprovalGrantScope::File,
+            ApprovalGrantScope::Directory,
+        ]
+        .into_iter()
+        .find(|s| request.choices.contains(s))
+    }
+
+    fn resolve_approval(&mut self, decision: ApprovalDecision, cx: &mut Context<Self>) {
+        let Some((tab_id, request)) = self.tray_approval() else {
+            return;
+        };
+        match &self.backend {
+            Backend::Live(client) => {
+                if client.is_read_only() {
+                    self.show_toast("read-only session: decision not sent".into(), cx);
+                    return;
+                }
+                let client = client.clone();
+                let label = format!("{} {}", request.tool_name, decision_word(&decision));
+                streams::spawn_action(label, self.emit.clone(), move || {
+                    client
+                        .approve(&tab_id, &request.id, decision)
+                        .map_err(|e| e.to_string())
+                });
+            }
+            Backend::Mock => {
+                let seq = self.store.timelines.get(&tab_id).map_or(0, |t| t.last_seq) + 1;
+                let env = TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: now_ms(),
+                    turn_id: None,
+                    step_id: None,
+                    sub_id: None,
+                    event: TabEvent::ApprovalResolved {
+                        id: request.id.clone(),
+                        decision,
+                        resolved_by: Some("desk".into()),
+                    },
+                };
+                self.store.apply_tab_events(&tab_id, &[env]);
+                self.sync_list();
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn run_palette_action(
+        &mut self,
+        action: PaletteAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.palette = None;
+        window.focus(&self.focus);
+        match action {
+            PaletteAction::Tab(id) => self.select_tab(&id, cx),
+            PaletteAction::Workspace(id) => {
+                if let Some(n) = self.store.workspaces.iter().position(|w| w.id == id) {
+                    self.jump_workspace(n, cx);
+                }
+            }
+            PaletteAction::ToggleBlur => self.blur = !self.blur,
+            PaletteAction::MarkAllSeen => {
+                let ids: Vec<String> = self.store.tabs.iter().map(|t| t.id.clone()).collect();
+                for id in ids {
+                    self.store.mark_seen(&id);
+                }
+            }
+            PaletteAction::Quit => cx.quit(),
+            PaletteAction::SwitchTransport(transport) => {
+                self.post_tab_action("switch-transport", cx, move |client, tab| {
+                    client.switch_transport(tab, transport, false)
+                });
+            }
+            PaletteAction::Command(command) => {
+                self.post_tab_action("command", cx, move |client, tab| {
+                    client.command(tab, &command)
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    fn post_tab_action(
+        &mut self,
+        label: &str,
+        cx: &mut Context<Self>,
+        f: impl FnOnce(&Client, &str) -> Result<(), hrn_desk_core::ClientError> + Send + 'static,
+    ) {
+        let Some(tab_id) = self.selected.clone() else {
+            return;
+        };
+        match &self.backend {
+            Backend::Live(client) if !client.is_read_only() => {
+                let client = client.clone();
+                streams::spawn_action(label.to_owned(), self.emit.clone(), move || {
+                    f(&client, &tab_id).map_err(|e| e.to_string())
+                });
+            }
+            Backend::Live(_) => self.show_toast(format!("read-only session: {label} not sent"), cx),
+            Backend::Mock => self.show_toast(format!("demo: {label} skipped"), cx),
+        }
+    }
+
+    pub fn palette_items(&self, query: &str) -> Vec<PaletteItem> {
+        let mut items = Vec::new();
+        for tab in &self.store.tabs {
+            let ws = tab
+                .workspace_id
+                .as_deref()
+                .and_then(|id| self.store.workspace(id))
+                .map_or("", |w| w.name.as_str());
+            items.push(PaletteItem {
+                kind: "tab",
+                label: tab.title.clone(),
+                detail: format!("{ws} · {} · {}", tab.driver.badge(), tab.transport.label()),
+                action: PaletteAction::Tab(tab.id.clone()),
+            });
+        }
+        for ws in &self.store.workspaces {
+            items.push(PaletteItem {
+                kind: "workspace",
+                label: ws.name.clone(),
+                detail: ws.git_branch.clone().unwrap_or_default(),
+                action: PaletteAction::Workspace(ws.id.clone()),
+            });
+        }
+        let cmd = |label: &str, detail: &str, action| PaletteItem {
+            kind: "command",
+            label: label.into(),
+            detail: detail.into(),
+            action,
+        };
+        if let Some(tab) = self.selected_tab() {
+            let caps = tab.capabilities.clone().unwrap_or_default();
+            if tab.is_structured() && caps.switch_to_pty {
+                items.push(cmd(
+                    "Switch transport: PTY",
+                    "POST switch-transport",
+                    PaletteAction::SwitchTransport(TabTransport::Pty),
+                ));
+            }
+            if tab.transport.is_pty() {
+                items.push(cmd(
+                    "Switch transport: structured",
+                    "hrn_acp, needs a W3+ daemon",
+                    PaletteAction::SwitchTransport(TabTransport::Structured {
+                        protocol: StructuredProtocol::HrnAcp,
+                    }),
+                ));
+            }
+            if caps.compact {
+                items.push(cmd(
+                    "Compact context",
+                    "",
+                    PaletteAction::Command(TabCommand::Compact),
+                ));
+            }
+            if tab.is_structured() {
+                for mode in ["plan", "default", "accept_edits"] {
+                    items.push(cmd(
+                        &format!("Mode: {mode}"),
+                        "set_mode",
+                        PaletteAction::Command(TabCommand::SetMode { mode: mode.into() }),
+                    ));
+                }
+            }
+        }
+        items.push(cmd("Toggle blur", "B", PaletteAction::ToggleBlur));
+        items.push(cmd(
+            "Mark everything seen",
+            "clears ✓ Готово",
+            PaletteAction::MarkAllSeen,
+        ));
+        items.push(cmd("Quit", "Ctrl+Q", PaletteAction::Quit));
+
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return items;
+        }
+        let mut scored: Vec<(usize, PaletteItem)> = items
+            .into_iter()
+            .filter_map(|item| {
+                let hay = format!("{} {} {}", item.label, item.detail, item.kind).to_lowercase();
+                fuzzy_score(&hay, &q).map(|s| (s, item))
+            })
+            .collect();
+        scored.sort_by_key(|(s, _)| *s);
+        scored.into_iter().map(|(_, item)| item).collect()
+    }
+
+    fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| TextInput::new("Jump to a tab, workspace or command", false, cx));
+        let sub = cx.subscribe_in(
+            &input,
+            window,
+            |desk, input, event: &InputEvent, window, cx| {
+                let query = input.read(cx).text().to_owned();
+                let count = desk.palette_items(&query).len();
+                match event {
+                    InputEvent::Changed => {
+                        if let Some(p) = desk.palette.as_mut() {
+                            p.selected = 0;
+                        }
+                    }
+                    InputEvent::Up => {
+                        if let Some(p) = desk.palette.as_mut() {
+                            p.selected = p.selected.saturating_sub(1);
+                        }
+                    }
+                    InputEvent::Down => {
+                        if let Some(p) = desk.palette.as_mut() {
+                            p.selected = (p.selected + 1).min(count.saturating_sub(1));
+                        }
+                    }
+                    InputEvent::Cancel => {
+                        desk.palette = None;
+                        window.focus(&desk.focus);
+                    }
+                    InputEvent::Submit { .. } => {
+                        let selected = desk.palette.as_ref().map_or(0, |p| p.selected);
+                        if let Some(item) = desk.palette_items(&query).into_iter().nth(selected) {
+                            desk.run_palette_action(item.action, window, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
+        window.focus(&input.focus_handle(cx));
+        self.palette = Some(PaletteState {
+            input,
+            selected: 0,
+            _sub: sub,
+        });
+        cx.notify();
+    }
+
+    // ---- smoke ----
+
+    fn schedule_smoke(&mut self, smoke: Smoke, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_secs(smoke.seconds))
+                .await;
+            let _ = this.update(cx, |desk, cx| {
+                let report = desk.smoke_report(cx);
+                let text = serde_json::to_string_pretty(&report).unwrap_or_default();
+                println!("{text}");
+                if let Some(path) = &smoke.report {
+                    let _ = std::fs::write(path, &text);
+                }
+                cx.quit();
+            });
+        })
+        .detach();
+    }
+
+    fn smoke_report(&self, cx: &App) -> serde_json::Value {
+        let (connection, addr, protocol) = match &self.store.connection {
+            Connection::Live {
+                addr,
+                protocol_version,
+                ..
+            } => ("live", addr.clone(), *protocol_version),
+            Connection::Demo => ("demo", String::new(), 0),
+            Connection::Offline(_) => ("offline", String::new(), 0),
+            Connection::Connecting => ("connecting", String::new(), 0),
+        };
+        let terminal = self
+            .selected
+            .as_ref()
+            .and_then(|id| self.terminals.get(id))
+            .map(|t| {
+                let t = t.read(cx);
+                let text = t.model().screen_text();
+                serde_json::json!({
+                    "status": hrn_desk_term::view::status_label(t),
+                    "writable": t.is_writable(),
+                    "grid": [t.model().cols(), t.model().rows()],
+                    "non_empty_rows": text.iter().filter(|r| !r.is_empty()).count(),
+                })
+            });
+        let [(_, waiting), (_, errors), (_, done)] = self.store.inbox();
+        serde_json::json!({
+            "connection": connection,
+            "addr": addr,
+            "protocol_version": protocol,
+            "read_only": self.read_only(),
+            "workspaces": self.store.workspaces.len(),
+            "tabs": self.store.tabs.len(),
+            "structured_tabs": self.store.tabs.iter().filter(|t| t.is_structured()).count(),
+            "pty_tabs": self.store.tabs.iter().filter(|t| t.has_pty()).count(),
+            "inbox": {"waiting": waiting.len(), "errors": errors.len(), "done": done.len()},
+            "fleet_groups": self.store.fleet().len(),
+            "selected_view": self.selected_tab().map(|t| format!("{:?}", self.view_mode(t))),
+            "terminal": terminal,
+            "snapshots": self.smoke.snapshots,
+            "first_snapshot_ms": self.smoke.first_snapshot_ms,
+            "mux_events": self.smoke.mux_events,
+            "tab_events": self.smoke.tab_events,
+            "tab_stream_errors": self.smoke.tab_stream_errors,
+            "frames": self.smoke.frames,
+            "uptime_ms": self.started.elapsed().as_millis(),
+        })
+    }
+
+    // ---- action handlers ----
+
+    pub fn register_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
+        el.on_action(cx.listener(|desk, _: &TogglePalette, window, cx| {
+            if desk.palette.take().is_some() {
+                window.focus(&desk.focus);
+                cx.notify();
+            } else {
+                desk.open_palette(window, cx);
+            }
+        }))
+        .on_action(cx.listener(|desk, _: &NextTab, _, cx| desk.step_tab(1, cx)))
+        .on_action(cx.listener(|desk, _: &PrevTab, _, cx| desk.step_tab(-1, cx)))
+        .on_action(
+            cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
+        )
+        .on_action(cx.listener(|desk, _: &Dismiss, window, cx| {
+            desk.palette = None;
+            desk.toast = None;
+            window.focus(&desk.focus);
+            cx.notify();
+        }))
+        .on_action(cx.listener(|desk, _: &ToggleBlur, _, cx| {
+            desk.blur = !desk.blur;
+            cx.notify();
+        }))
+        .on_action(cx.listener(|desk, _: &Approve, _, cx| {
+            desk.resolve_approval(
+                ApprovalDecision::Approve {
+                    scope: ApprovalGrantScope::Once,
+                },
+                cx,
+            );
+        }))
+        .on_action(cx.listener(|desk, _: &ApproveAlways, _, cx| {
+            if let Some(scope) = desk
+                .tray_approval()
+                .and_then(|(_, r)| Self::always_scope(&r))
+            {
+                desk.resolve_approval(ApprovalDecision::Approve { scope }, cx);
+            }
+        }))
+        .on_action(
+            cx.listener(|desk, _: &Deny, _, cx| desk.resolve_approval(ApprovalDecision::Deny, cx)),
+        )
+        .on_action(cx.listener(|desk, _: &FocusComposer, window, cx| {
+            window.focus(&desk.composer.focus_handle(cx));
+        }))
+        .on_action(|_: &Quit, _, cx| cx.quit())
+        .on_action(cx.listener(|d, _: &Ws1, _, cx| d.jump_workspace(0, cx)))
+        .on_action(cx.listener(|d, _: &Ws2, _, cx| d.jump_workspace(1, cx)))
+        .on_action(cx.listener(|d, _: &Ws3, _, cx| d.jump_workspace(2, cx)))
+        .on_action(cx.listener(|d, _: &Ws4, _, cx| d.jump_workspace(3, cx)))
+        .on_action(cx.listener(|d, _: &Ws5, _, cx| d.jump_workspace(4, cx)))
+        .on_action(cx.listener(|d, _: &Ws6, _, cx| d.jump_workspace(5, cx)))
+        .on_action(cx.listener(|d, _: &Ws7, _, cx| d.jump_workspace(6, cx)))
+        .on_action(cx.listener(|d, _: &Ws8, _, cx| d.jump_workspace(7, cx)))
+        .on_action(cx.listener(|d, _: &Ws9, _, cx| d.jump_workspace(8, cx)))
+    }
+}
+
+fn decision_word(decision: &ApprovalDecision) -> &'static str {
+    match decision {
+        ApprovalDecision::Approve {
+            scope: ApprovalGrantScope::Once,
+        } => "approved",
+        ApprovalDecision::Approve { .. } => "approved always",
+        ApprovalDecision::Deny | ApprovalDecision::DenyAndSend { .. } => "denied",
+    }
+}
+
+/// Subsequence match; lower is better (span of the match, then start).
+pub fn fuzzy_score(hay: &str, needle: &str) -> Option<usize> {
+    if let Some(at) = hay.find(needle) {
+        return Some(at);
+    }
+    let mut chars = hay.char_indices();
+    let mut first = None;
+    let mut last = 0;
+    for n in needle.chars() {
+        let (i, _) = chars.by_ref().find(|(_, c)| *c == n)?;
+        first.get_or_insert(i);
+        last = i;
+    }
+    Some(1000 + last - first.unwrap_or(0))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fuzzy_prefers_substrings_then_tight_subsequences() {
+        assert_eq!(fuzzy_score("dag scheduler", "sched"), Some(4));
+        assert!(fuzzy_score("dag scheduler", "dsr").unwrap() > 1000);
+        assert_eq!(fuzzy_score("dag", "x"), None);
+    }
+}

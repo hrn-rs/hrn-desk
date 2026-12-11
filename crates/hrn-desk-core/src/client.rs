@@ -1,0 +1,187 @@
+//! Blocking REST client for the daemon. Every mutating call goes through [`Client::post`],
+//! which refuses to send anything when the client is read-only.
+
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::http::{self, HttpError};
+use crate::protocol::{
+    ApprovalDecision, HealthDto, RunFile, SendPromptRequest, SwitchTransportRequest,
+    TabApproveRequest, TabCommand, TabDto, TabTransport, WorkspaceDto,
+};
+
+#[derive(Debug)]
+pub enum ClientError {
+    ReadOnly(&'static str),
+    Http(HttpError),
+    Decode(String),
+}
+
+impl std::fmt::Display for ClientError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ReadOnly(what) => write!(f, "read-only session: {what} was not sent"),
+            Self::Http(err) => write!(f, "{err}"),
+            Self::Decode(msg) => write!(f, "decode: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for ClientError {}
+
+impl From<HttpError> for ClientError {
+    fn from(err: HttpError) -> Self {
+        Self::Http(err)
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Client {
+    pub addr: String,
+    token: String,
+    pub protocol_version: u32,
+    read_only: bool,
+}
+
+impl Client {
+    pub fn new(run: &RunFile, read_only: bool) -> Self {
+        Self {
+            addr: run.addr.clone(),
+            token: run.token.clone(),
+            protocol_version: run.protocol_version,
+            read_only,
+        }
+    }
+
+    pub const fn is_read_only(&self) -> bool {
+        self.read_only
+    }
+
+    pub fn token(&self) -> &str {
+        &self.token
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
+        let resp = http::request(&self.addr, &self.token, "GET", path, None)?;
+        serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
+    }
+
+    fn post(
+        &self,
+        what: &'static str,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<(), ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly(what));
+        }
+        let body = serde_json::to_vec(body).map_err(|e| ClientError::Decode(e.to_string()))?;
+        http::request(&self.addr, &self.token, "POST", path, Some(&body))?;
+        Ok(())
+    }
+
+    pub fn health(&self) -> Result<HealthDto, ClientError> {
+        self.get("/v1/health")
+    }
+
+    pub fn workspaces(&self) -> Result<Vec<WorkspaceDto>, ClientError> {
+        self.get("/v1/mux/workspaces")
+    }
+
+    pub fn tabs(&self) -> Result<Vec<TabDto>, ClientError> {
+        self.get("/v1/mux/tabs")
+    }
+
+    pub fn send_prompt(
+        &self,
+        tab_id: &str,
+        prompt: &str,
+        notify_tab_id: Option<String>,
+        client_msg_id: String,
+    ) -> Result<(), ClientError> {
+        self.post(
+            "prompt",
+            &format!("/v1/mux/tabs/{tab_id}/prompt"),
+            &SendPromptRequest {
+                prompt: prompt.to_owned(),
+                notify_tab_id,
+                client_msg_id: Some(client_msg_id),
+            },
+        )
+    }
+
+    pub fn approve(
+        &self,
+        tab_id: &str,
+        approval_id: &str,
+        decision: ApprovalDecision,
+    ) -> Result<(), ClientError> {
+        self.post(
+            "approval",
+            &format!("/v1/mux/tabs/{tab_id}/approve"),
+            &TabApproveRequest {
+                id: approval_id.to_owned(),
+                decision,
+            },
+        )
+    }
+
+    pub fn command(&self, tab_id: &str, command: &TabCommand) -> Result<(), ClientError> {
+        self.post(
+            "command",
+            &format!("/v1/mux/tabs/{tab_id}/command"),
+            command,
+        )
+    }
+
+    pub fn switch_transport(
+        &self,
+        tab_id: &str,
+        transport: TabTransport,
+        force: bool,
+    ) -> Result<(), ClientError> {
+        self.post(
+            "switch-transport",
+            &format!("/v1/mux/tabs/{tab_id}/switch-transport"),
+            &SwitchTransportRequest { transport, force },
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::ApprovalGrantScope;
+
+    #[test]
+    fn read_only_client_never_touches_the_network() {
+        let run = RunFile {
+            pid: 1,
+            // Nothing listens here; a real request would fail with an io error instead.
+            addr: "127.0.0.1:9".into(),
+            token: "t".into(),
+            host_key: String::new(),
+            started_at_ms: 0,
+            protocol_version: 2,
+        };
+        let client = Client::new(&run, true);
+        assert!(matches!(
+            client.send_prompt("tab_1", "hi", None, "m1".into()),
+            Err(ClientError::ReadOnly("prompt"))
+        ));
+        assert!(matches!(
+            client.approve(
+                "tab_1",
+                "ap_1",
+                ApprovalDecision::Approve {
+                    scope: ApprovalGrantScope::Once
+                }
+            ),
+            Err(ClientError::ReadOnly("approval"))
+        ));
+        assert!(matches!(
+            client.switch_transport("tab_1", TabTransport::Pty, false),
+            Err(ClientError::ReadOnly("switch-transport"))
+        ));
+    }
+}

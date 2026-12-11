@@ -1,0 +1,703 @@
+//! Wire types of the `hrn` daemon mux API (`crates/edge/ipc/src/mux_protocol.rs` and
+//! `crates/kernel`), mirrored leniently so one client reads both the ConPTY-era daemon
+//! (`ec4ffe7`) and the W3/W4 structured engine. Every enum has an `Unknown` fallback and every
+//! field added after `ec4ffe7` has a default.
+
+use serde::{Deserialize, Serialize};
+
+/// Contents of `<data dir>/run.json`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RunFile {
+    pub pid: u32,
+    pub addr: String,
+    pub token: String,
+    #[serde(default)]
+    pub host_key: String,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    /// Absent before W0; such daemons speak protocol 1.
+    #[serde(default = "default_protocol_version")]
+    pub protocol_version: u32,
+}
+
+const fn default_protocol_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HealthDto {
+    pub status: String,
+    #[serde(default)]
+    pub pid: u32,
+    #[serde(default)]
+    pub version: String,
+    #[serde(default)]
+    pub sessions: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceDto {
+    pub id: String,
+    #[serde(default)]
+    pub index: usize,
+    pub name: String,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub git_branch: Option<String>,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AgentDriverKind {
+    Claude,
+    Codex,
+    Agy,
+    Hrn,
+    Shell,
+    #[serde(other)]
+    Unknown,
+}
+
+impl AgentDriverKind {
+    pub const fn badge(self) -> &'static str {
+        match self {
+            Self::Claude => "claude",
+            Self::Codex => "codex",
+            Self::Agy => "agy",
+            Self::Hrn => "hrn",
+            Self::Shell => "sh",
+            Self::Unknown => "?",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabRole {
+    #[default]
+    Session,
+    Subdirector,
+    Director,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabStatus {
+    Starting,
+    Idle,
+    Working,
+    WaitingInput,
+    Exited,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructuredProtocol {
+    HrnAcp,
+    CodexAppServer,
+    ClaudeStreamJson,
+    AgyAcp,
+    #[serde(other)]
+    Unknown,
+}
+
+impl StructuredProtocol {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HrnAcp => "hrn_acp",
+            Self::CodexAppServer => "codex_app_server",
+            Self::ClaudeStreamJson => "claude_stream_json",
+            Self::AgyAcp => "agy_acp",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
+/// Omitted on the wire for PTY tabs.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TabTransport {
+    #[default]
+    Pty,
+    Acp {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        client: Option<String>,
+    },
+    Structured {
+        protocol: StructuredProtocol,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl TabTransport {
+    pub const fn is_pty(&self) -> bool {
+        matches!(self, Self::Pty)
+    }
+
+    pub const fn is_structured(&self) -> bool {
+        matches!(self, Self::Structured { .. })
+    }
+
+    pub fn label(&self) -> String {
+        match self {
+            Self::Pty => "pty".into(),
+            Self::Acp { client } => format!("acp·{}", client.as_deref().unwrap_or("ide")),
+            Self::Structured { protocol } => protocol.as_str().into(),
+            Self::Unknown => "unknown".into(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BackendCaps {
+    #[serde(default)]
+    pub structured: bool,
+    #[serde(default)]
+    pub streaming_thinking: bool,
+    #[serde(default)]
+    pub tool_approvals: bool,
+    #[serde(default)]
+    pub fork: bool,
+    #[serde(default)]
+    pub rewind: bool,
+    #[serde(default)]
+    pub compact: bool,
+    #[serde(default)]
+    pub ask_form: bool,
+    #[serde(default)]
+    pub images: bool,
+    #[serde(default)]
+    pub switch_to_pty: bool,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TabAttention {
+    #[default]
+    None,
+    Approval,
+    Ask,
+    Error,
+    Stalled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatTurnEntry {
+    pub role: String,
+    pub text: String,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentTier {
+    TierA,
+    TierB,
+    TierC,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SubagentStatus {
+    Queued,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SubagentPaneDto {
+    pub id: String,
+    #[serde(default)]
+    pub tab_id: String,
+    #[serde(default)]
+    pub pane_id: Option<String>,
+    #[serde(default)]
+    pub role: String,
+    #[serde(default)]
+    pub runtime: String,
+    #[serde(default)]
+    pub model: Option<String>,
+    pub tier: SubagentTier,
+    pub status: SubagentStatus,
+    #[serde(default)]
+    pub prompt_preview: String,
+    #[serde(default)]
+    pub summary: Option<String>,
+    #[serde(default)]
+    pub started_at_ms: u64,
+    #[serde(default)]
+    pub finished_at_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabDto {
+    pub id: String,
+    #[serde(default)]
+    pub index: usize,
+    #[serde(default)]
+    pub workspace_id: Option<String>,
+    pub title: String,
+    pub driver: AgentDriverKind,
+    #[serde(default)]
+    pub transport: TabTransport,
+    #[serde(default)]
+    pub cwd: String,
+    #[serde(default)]
+    pub pane_id: String,
+    #[serde(default)]
+    pub is_conductor: bool,
+    #[serde(default)]
+    pub role: TabRole,
+    pub status: TabStatus,
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub last_message: Option<String>,
+    #[serde(default)]
+    pub chat_history: Vec<ChatTurnEntry>,
+    #[serde(default)]
+    pub capabilities: Option<BackendCaps>,
+    #[serde(default)]
+    pub last_seq: u64,
+    #[serde(default)]
+    pub pending_approvals: usize,
+    #[serde(default)]
+    pub attention: TabAttention,
+    #[serde(default)]
+    pub cols: u16,
+    #[serde(default)]
+    pub rows: u16,
+    #[serde(default)]
+    pub created_at_ms: u64,
+    #[serde(default)]
+    pub updated_at_ms: u64,
+    #[serde(default)]
+    pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub turn_done_at_ms: Option<u64>,
+    #[serde(default)]
+    pub subagents: Vec<SubagentPaneDto>,
+}
+
+impl TabDto {
+    pub const fn effective_role(&self) -> TabRole {
+        if self.is_conductor {
+            TabRole::Director
+        } else {
+            self.role
+        }
+    }
+
+    /// Tab streams typed events on `GET /v1/mux/tabs/{id}/events`.
+    pub fn is_structured(&self) -> bool {
+        self.transport.is_structured() || self.capabilities.as_ref().is_some_and(|c| c.structured)
+    }
+
+    /// Tab has a live PTY pane to attach a terminal to.
+    pub fn has_pty(&self) -> bool {
+        !self.pane_id.is_empty() && matches!(self.transport, TabTransport::Pty)
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum MuxEvent {
+    WorkspaceCreated {
+        workspace: WorkspaceDto,
+    },
+    WorkspaceUpdated {
+        workspace: WorkspaceDto,
+    },
+    WorkspaceClosed {
+        workspace_id: String,
+    },
+    TabCreated {
+        tab: Box<TabDto>,
+    },
+    TabUpdated {
+        tab: Box<TabDto>,
+    },
+    TabClosed {
+        tab_id: String,
+    },
+    SubagentUpdated {
+        tab_id: String,
+        subagent: SubagentPaneDto,
+    },
+    ChatMessage {
+        tab_id: String,
+        entry: ChatTurnEntry,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MuxEventEnvelope {
+    pub seq: u64,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    pub event: MuxEvent,
+}
+
+// ---- kernel types carried inside TabEvent ----
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalGrantScope {
+    #[default]
+    Once,
+    File,
+    Directory,
+    ToolSession,
+    Persistent,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolTier {
+    Read,
+    Write,
+    #[default]
+    Exec,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApprovalRequest {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub call_id: Option<String>,
+    pub tool_name: String,
+    #[serde(default)]
+    pub summary: String,
+    #[serde(default)]
+    pub diff: Option<String>,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub choices: Vec<ApprovalGrantScope>,
+    #[serde(default)]
+    pub tier: Option<ToolTier>,
+    #[serde(default)]
+    pub expires_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+pub enum ApprovalDecision {
+    Approve { scope: ApprovalGrantScope },
+    Deny,
+    DenyAndSend { message: String },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskRequest {
+    pub id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub form: serde_json::Value,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TodoStatus {
+    #[default]
+    Pending,
+    InProgress,
+    Completed,
+    Abandoned,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoItem {
+    pub content: String,
+    #[serde(default)]
+    pub status: TodoStatus,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TodoPhase {
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub tasks: Vec<TodoItem>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Usage {
+    #[serde(default)]
+    pub prompt_tokens: u64,
+    #[serde(default)]
+    pub completion_tokens: u64,
+    #[serde(default)]
+    pub total_tokens: u64,
+    #[serde(default)]
+    pub cache_read_tokens: Option<u64>,
+    #[serde(default)]
+    pub reasoning_tokens: Option<u64>,
+    #[serde(default)]
+    pub cost_micros: Option<u64>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArtifactRef {
+    pub id: String,
+    #[serde(default)]
+    pub bytes: u64,
+    #[serde(default)]
+    pub mime: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiffState {
+    Proposed,
+    Applied,
+    Rejected,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DiagnosticSeverity {
+    Info,
+    Warning,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+/// Typed per-tab event (`GET /v1/mux/tabs/{id}/events`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum TabEvent {
+    TurnStart {
+        turn_id: String,
+        user_text: String,
+        #[serde(default)]
+        client_msg_id: Option<String>,
+    },
+    ThinkingDelta {
+        delta: String,
+        #[serde(default)]
+        block_id: Option<String>,
+    },
+    TextDelta {
+        delta: String,
+        #[serde(default)]
+        block_id: Option<String>,
+    },
+    AssistantMessage {
+        text: String,
+        #[serde(default)]
+        thinking: Option<String>,
+    },
+    ToolStart {
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        arguments: String,
+    },
+    ToolDelta {
+        call_id: String,
+        delta: String,
+        #[serde(default)]
+        block_id: Option<String>,
+    },
+    ToolDone {
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        output: String,
+        #[serde(default)]
+        is_error: bool,
+        #[serde(default)]
+        duration_ms: Option<u64>,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        artifact: Option<ArtifactRef>,
+    },
+    FileDiff {
+        call_id: String,
+        path: String,
+        unified_diff: String,
+        state: DiffState,
+        #[serde(default)]
+        artifact: Option<ArtifactRef>,
+    },
+    ApprovalRequested {
+        request: ApprovalRequest,
+    },
+    ApprovalResolved {
+        id: String,
+        decision: ApprovalDecision,
+        #[serde(default)]
+        resolved_by: Option<String>,
+    },
+    AskRequested {
+        request: AskRequest,
+    },
+    AskResolved {
+        id: String,
+        answered: bool,
+        #[serde(default)]
+        resolved_by: Option<String>,
+    },
+    TodosUpdated {
+        phases: Vec<TodoPhase>,
+    },
+    SubagentActivity {
+        sub_id: String,
+        #[serde(default)]
+        role: String,
+        status: SubagentStatus,
+        #[serde(default)]
+        tier: Option<SubagentTier>,
+        #[serde(default)]
+        parent_call_id: Option<String>,
+        #[serde(default)]
+        summary: Option<String>,
+    },
+    LlmCall {
+        model: String,
+        #[serde(default)]
+        first_token_ms: Option<u64>,
+        #[serde(default)]
+        duration_ms: u64,
+        #[serde(default)]
+        usage: Option<Usage>,
+        #[serde(default)]
+        context_window: Option<u64>,
+    },
+    TurnDone {
+        turn_id: String,
+        #[serde(default)]
+        model: Option<String>,
+        #[serde(default)]
+        text: String,
+        #[serde(default)]
+        usage: Option<Usage>,
+        #[serde(default)]
+        context_window: Option<u64>,
+    },
+    TurnError {
+        turn_id: String,
+        code: String,
+        message: String,
+    },
+    Diagnostic {
+        severity: DiagnosticSeverity,
+        message: String,
+        #[serde(default)]
+        artifact: Option<ArtifactRef>,
+    },
+    TransportSwitched {
+        from: TabTransport,
+        to: TabTransport,
+        generation: u64,
+    },
+    #[serde(other)]
+    Unknown,
+}
+
+impl TabEvent {
+    pub const fn is_ephemeral(&self) -> bool {
+        matches!(
+            self,
+            Self::ThinkingDelta { .. } | Self::TextDelta { .. } | Self::ToolDelta { .. }
+        )
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabEventEnvelope {
+    pub tab_id: String,
+    pub seq: u64,
+    #[serde(default)]
+    pub generation: u64,
+    #[serde(default)]
+    pub timestamp_ms: u64,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub step_id: Option<String>,
+    #[serde(default)]
+    pub sub_id: Option<String>,
+    pub event: TabEvent,
+}
+
+// ---- requests ----
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SendPromptRequest {
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_tab_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub client_msg_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabApproveRequest {
+    pub id: String,
+    pub decision: ApprovalDecision,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SwitchTransportRequest {
+    pub transport: TabTransport,
+    #[serde(default)]
+    pub force: bool,
+}
+
+/// Body of `POST /v1/mux/tabs/{id}/command`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum TabCommand {
+    Compact,
+    SetMode { mode: String },
+    SetModel { model: String },
+}
+
+/// JSON control frame on `/v1/mux/panes/{id}/ws`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum PtyWsControl {
+    Resize { cols: u16, rows: u16 },
+    Input { data: String },
+}

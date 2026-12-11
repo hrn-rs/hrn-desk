@@ -1,0 +1,16 @@
+[package]
+name = "hrn-desk-term"
+description = "Embedded terminal element for hrn-desk (alacritty_terminal on the GPUI glyph atlas)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+alacritty_terminal.workspace = true
+gpui.workspace = true
+hrn-desk-core.workspace = true
+futures.workspace = true
+
+[lints]
+workspace = true
