@@ -1,63 +1,80 @@
 # hrn-desk
 
-A native desktop client for the [`hrn`](https://github.com/hrn-rs/hrn) agent daemon. It shows the
-whole fleet of agent tabs (Claude, Codex, AGY, hrn and plain shells) in one window: an inbox of
-what needs you, a transcript per tab with thinking, tool calls, diffs and plans, approval and ask
-cards you answer in place, and the raw terminal one click away.
+Native GPU desktop client for the [`hrn`](https://github.com/hrn-rs/hrn) multi-agent daemon. One
+window drives the whole `hrn mux` fleet: workspaces and tabs running Claude Code, Codex,
+Antigravity (AGY), hrn and plain shells, an inbox of tabs that need a decision, a structured
+transcript per tab, and the raw PTY one key away.
 
-It is built on [`gpui-hrn`](https://github.com/hrn-rs/gpui-hrn), a GPUI fork with Windows acrylic
-backdrops and a GPU blur, and talks to the daemon over loopback HTTP, SSE and a PTY WebSocket.
+Rendering is [`gpui-hrn`](https://github.com/hrn-rs/gpui-hrn), a GPUI fork with Windows 11 system
+backdrops. The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
 
-![Transcript with an ask card](docs/screenshots/transcript.png)
+![Transcript with an ask card](docs/assets/hrn_01_transcript_framed.png)
 
-![Settings](docs/screenshots/settings.png)
+| | |
+| --- | --- |
+| ![Ctrl+K palette](docs/assets/hrn_03_palette_framed.png) | ![Ctrl+, settings](docs/assets/hrn_04_settings_framed.png) |
 
-Both screenshots are the built-in `--mock` demo fleet.
+All three are the built-in `--mock` fleet, captured from the GPU back buffer over a remote desktop
+session, so the window shows the opaque fallback base rather than Acrylic.
 
-## Requirements
+## Transport to the daemon
 
-- Windows 10 or 11 (the glass backdrop needs Windows 11 22H2+, older systems get an opaque window)
-- Rust 1.97 or newer
-- a running `hrn` daemon for live use; `--mock` needs nothing
-
-## Build and run
-
-```
-cargo build --release -p hrn-desk-app
-target\release\hrn-desk.exe                 # live: finds the daemon through %LOCALAPPDATA%\harness\run.json
-target\release\hrn-desk.exe --read-only     # live, never writes to the daemon
-target\release\hrn-desk.exe --mock          # offline demo fleet, writes nothing outside a temp dir
-```
-
-Flags: `--profile NAME` (HRN_PROFILE layout), `--no-blur`, `--select TAB` (id or title
-fragment), `--view feed|terminal`, `--window X,Y,W,H`, `--smoke SECONDS [--smoke-report PATH]`
-(read-only run that prints a JSON report and exits).
-
-## Settings
-
-Ctrl+, (or the gear at the bottom of the sidebar) opens Settings:
-
-- General: default driver and approval mode for new tabs, a default model per driver, the
-  Director and Sub-director driver and model, notifications. Fleet values are saved through the
-  daemon (`PUT /v1/mux/config`); the approval mode is written to `[tools] approval_mode` of the hrn
-  config, keeping comments and a `.bak` copy.
-- Appearance: glass tint and gradient strength, kept in `%APPDATA%\hrn-desk\prefs.toml`.
-- Connection: daemon address, version, protocol, capabilities, and the hrn binary and config paths.
+- Discovery: `run.json` in `%LOCALAPPDATA%\harness` (then `$XDG_DATA_HOME/harness`,
+  `~/.local/share/harness`), per profile with `--profile`, the same lookup `hrn` uses.
+- State: one global mux SSE stream, refetching the snapshot on every reconnect, plus per-tab typed
+  event streams resumed with `after_seq`.
+- Terminal: `/v1/mux/panes/{id}/ws`, a vt100 snapshot frame followed by raw PTY output, painted with
+  `alacritty_terminal` on the GPUI glyph atlas. `--read-only` never resizes a pane and drops all
+  input locally.
 
 ## Transcript
 
-The Transcript view is the default for every tab with history. It takes turns from, in order:
+The default view of every tab with history. Turns come from, in order:
 
-1. typed `tab_events` of structured tabs (ACP / `-p` daemons),
-2. the agent's own session log at the tab's `transcript_path` (antigravity
-   `transcript_full.jsonl` or a Claude Code project JSONL), tailed from disk, so PTY tabs get
-   thinking, tool calls with output and exit codes, edit diffs and plans,
+1. typed `tab_events` of structured tabs (ACP and `-p` drivers),
+2. the agent's own session log at the tab's `transcript_path` (Antigravity `transcript_full.jsonl`
+   or a Claude Code project JSONL), tailed from disk, so PTY tabs get the same rendering,
 3. the flat `chat_history`.
 
-Only the last 3 MiB of a session log are read on attach.
+Rendered: markdown, thinking blocks, tool cards with status and duration, file edits as diffs,
+plans, and artifacts (fetched lazily, truncated bodies behind "Open full"). The composer shows
+the model and context window usage of the selected tab.
+Ask forms and tool approvals render as cards inside the tab that raised them and are answered in
+place; requests from other tabs surface in the Inbox instead. Only the last 3 MiB of a session log
+are read on attach.
 
 `cargo run --release -p hrn-desk-core --example transcript_dump -- <path.jsonl>` prints what the
 parser makes of a log.
+
+## Fleet control
+
+Everything `hrn mux` exposes is reachable from the sidebar menus and the palette:
+
+- workspaces: new (Ctrl+Shift+N), rename, close, new tab inside, spawn / resume / open the
+  workspace's sub-director;
+- tabs: new (Ctrl+T) with one of five drivers (Claude, AGY, Codex, HRN, Shell) and, under
+  Advanced, the transport (Auto, PTY, Structured) when the daemon offers it; stop, rename (F2),
+  restart (agents resume their session), switch transcript and terminal, close;
+- prune exited tabs.
+
+Ctrl+K opens a palette over tabs, workspaces and commands, ranked by fuzzy match.
+
+## Settings
+
+Ctrl+, opens Settings:
+
+- General: default driver and approval mode for new tabs, a default model per driver, Director
+  and sub-director driver and model, notifications. Fleet values go through the daemon
+  (`PUT /v1/mux/config`); the approval mode is written to `[tools] approval_mode` of the hrn
+  config, keeping comments and a `.bak` copy.
+- Appearance: glass tint and gradient strength, saved to `%APPDATA%\hrn-desk\prefs.toml`.
+- Connection: daemon address, version, protocol, capabilities, hrn binary and config paths.
+
+## Window
+
+On Windows 11 22H2+ the window uses the Acrylic system backdrop. When the system does not blur
+(remote desktop, older Windows) the base turns opaque, so nothing behind the window is readable;
+gpui-hrn re-checks the session type when the window is activated.
 
 ## Keys
 
@@ -65,36 +82,68 @@ parser makes of a log.
 | --- | --- |
 | Ctrl+K | palette: tabs, workspaces, commands |
 | Ctrl+, | settings |
-| Ctrl+T | new tab |
+| Ctrl+T / Ctrl+Shift+N | new tab / new workspace |
 | j / k, Up / Down | next / previous tab |
 | Alt+1..9 | jump to workspace |
 | Ctrl+` | toggle terminal for PTY tabs |
 | Enter / i | focus composer; Enter sends, Ctrl+Enter sends to the parent, Shift+Enter newline |
-| Y / A / N | approve once / always / deny the tray approval |
+| Y / A / N | approve once / always / deny |
 | B | toggle blur |
 | Esc | close palette, settings or composer |
 | Ctrl+Shift+C / V | copy / paste in the terminal |
 
+Text inputs (composer, palette, form fields) support selection and undo: Ctrl+A, Ctrl+C / X / V,
+Ctrl+Z, Ctrl+Y or Ctrl+Shift+Z, Ctrl+Left / Right and Ctrl+Backspace / Delete by word, Shift with
+arrows, Home and End to select. Chords are matched by key position, so they work the same on
+Russian and other non-Latin layouts; typed text keeps the active layout.
+
+## Requirements
+
+- Windows 10 or 11 (Acrylic needs Windows 11 22H2+). CI also builds and tests on Linux; Windows is
+  the supported desktop target.
+- Rust 1.97 or newer.
+- A running `hrn` daemon for live use; `--mock` needs nothing.
+
+## Build and run
+
+```
+cargo build --release -p hrn-desk-app
+target\release\hrn-desk.exe                 # live daemon from run.json
+target\release\hrn-desk.exe --read-only     # live, never writes to the daemon
+target\release\hrn-desk.exe --mock          # offline demo fleet, writes only to a temp dir
+```
+
+| Flag | Effect |
+| --- | --- |
+| `--mock` | built-in demo fleet, config and prefs in a per-instance temp sandbox |
+| `--read-only` | no writes, no pane resizes, input dropped locally |
+| `--profile NAME` | daemon profile (`HRN_PROFILE` layout) |
+| `--no-activate` | open behind the foreground window without taking focus |
+| `--hidden` | never show the window (implies `--no-activate`); for headless checks with `GPUI_FRAME_DUMP` |
+| `--no-blur` | start with blur off |
+| `--select TAB` | select a tab by id or title fragment |
+| `--view feed\|terminal` | initial view of the selected tab |
+| `--window X,Y,W,H` | window bounds |
+| `--smoke SECONDS [--smoke-report PATH]` | read-only run that writes a JSON report and exits |
+
 ## Layout
 
-- `crates/hrn-desk-core`: wire types for both daemon generations, run.json discovery, loopback
-  HTTP + SSE client, PTY WebSocket, normalized store and Inbox projection, settings files.
-- `crates/hrn-desk-term`: `alacritty_terminal` grid painted on the GPUI glyph atlas, monochrome
-  palette, IME input.
+- `crates/hrn-desk-core`: wire types for both daemon generations, discovery, loopback HTTP + SSE
+  client, PTY WebSocket, normalized store and Inbox projection, transcript parsers, settings files.
+- `crates/hrn-desk-term`: terminal grid on the GPUI glyph atlas, monochrome palette, IME input.
 - `crates/hrn-desk-app`: the `hrn-desk` binary.
 
-## Working on gpui-hrn alongside
+## gpui dependency
 
-`gpui` comes from the `hrn-rs/gpui-hrn` git tag pinned in `Cargo.toml`. To build against a sibling
-checkout instead, without touching `Cargo.lock`, create `.cargo/config.toml` (git-ignored):
+`gpui` is a git dependency on a `hrn-rs/gpui-hrn` tag pinned in `Cargo.toml`. To build against a
+sibling checkout without touching `Cargo.lock`, create `.cargo/config.toml` (git-ignored):
 
 ```toml
 paths = ["../gpui-hrn"]
 ```
 
-The checkout must be at the same version and dependency set as the pinned tag; cargo warns when
-it is not. Cargo still loads the git source once, so run `cargo fetch` with network access before
-working offline.
+The checkout must match the pinned tag's version and dependency set; cargo warns when it does
+not. Cargo still loads the git source once, so run `cargo fetch` online before working offline.
 
 ## Checks
 
