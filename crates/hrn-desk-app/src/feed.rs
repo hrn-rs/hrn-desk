@@ -533,8 +533,17 @@ impl Desk {
                             .text_size(px(14.5))
                             .line_height(px(23.))
                             .text_color(ink(W1))
-                            .when(long && !open, |d| d.line_clamp(COLLAPSED_PROMPT_LINES))
-                            .child(text.to_owned()),
+                            // gpui's line_clamp only budgets soft wraps, so a long multi-paragraph
+                            // prompt kept every paragraph and stopped wrapping the late ones.
+                            .when(long && !open, |d| {
+                                d.max_h(px(23. * COLLAPSED_PROMPT_LINES as f32))
+                                    .overflow_hidden()
+                            })
+                            .child(if long && !open {
+                                collapsed_prompt(text)
+                            } else {
+                                text.to_owned()
+                            }),
                     )
                     .when(long, |d| {
                         d.child(
@@ -1396,6 +1405,27 @@ impl Desk {
     }
 }
 
+/// The head of a long prompt: at most `COLLAPSED_PROMPT_LINES` lines and
+/// `COLLAPSED_PROMPT_CHARS` chars, ending in an ellipsis.
+fn collapsed_prompt(text: &str) -> String {
+    let mut out = String::new();
+    for line in text.lines().take(COLLAPSED_PROMPT_LINES) {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(line);
+    }
+    if out.chars().count() > COLLAPSED_PROMPT_CHARS {
+        out = out.chars().take(COLLAPSED_PROMPT_CHARS).collect();
+    }
+    let out = out.trim_end().to_owned();
+    if out.len() < text.trim_end().len() {
+        format!("{out}\u{2026}")
+    } else {
+        out
+    }
+}
+
 /// Prompts the harness injects for the agent: delegation notices and background task results.
 fn system_prompt(text: &str) -> Option<(&'static str, &'static str, String, &str)> {
     if let Some(rest) = text.strip_prefix("[hrn-notify]") {
@@ -1459,6 +1489,21 @@ fn diagnostic(message: &str, error: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_prompt_keeps_whole_lines_and_marks_the_cut() {
+        let long: String = (0..30).map(|i| format!("line {i}\n")).collect();
+        let head = collapsed_prompt(&long);
+        assert_eq!(head.lines().count(), COLLAPSED_PROMPT_LINES);
+        assert!(head.starts_with("line 0\nline 1\n"));
+        assert!(head.ends_with("line 9\u{2026}"));
+
+        let wide = "x".repeat(COLLAPSED_PROMPT_CHARS * 2);
+        let head = collapsed_prompt(&wide);
+        assert_eq!(head.chars().count(), COLLAPSED_PROMPT_CHARS + 1);
+
+        assert_eq!(collapsed_prompt("short\n"), "short");
+    }
 
     #[test]
     fn tool_kinds_cover_both_agents() {
