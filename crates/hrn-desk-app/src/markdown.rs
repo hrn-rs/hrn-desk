@@ -638,7 +638,7 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
                     lines
                         .iter()
                         .take(CODE_LINES_SHOWN)
-                        .map(|l| mono(12.5, W2).whitespace_nowrap().child((*l).to_owned())),
+                        .map(|l| mono(12.5, W2).truncate().child((*l).to_owned())),
                 )
                 .when(hidden > 0, |d| {
                     d.child(

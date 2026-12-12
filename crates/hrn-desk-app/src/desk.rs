@@ -9,7 +9,7 @@ use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
-    Subscription, Task, Window, actions, px,
+    ScrollHandle, Subscription, Task, Window, actions, px,
 };
 use hrn_desk_core::protocol::{
     ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
@@ -160,6 +160,7 @@ pub struct Desk {
     tab_streams: HashMap<String, StreamHandle>,
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
+    pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) rows: Vec<RowKey>,
     pub(crate) turns: Arc<Vec<Turn>>,
     list_tab: Option<String>,
@@ -279,6 +280,7 @@ impl Desk {
             tab_streams: HashMap::new(),
             mux_stream,
             list: ListState::new(0, ListAlignment::Bottom, px(600.)).smooth_wheel(),
+            fleet_scroll: ScrollHandle::new(),
             rows: Vec::new(),
             turns: Arc::default(),
             list_tab: None,

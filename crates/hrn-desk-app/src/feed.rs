@@ -3,8 +3,8 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div,
-    hsla, px,
+    AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, Hsla, SharedString, Stateful,
+    StyledText, TextRun, Window, div, font, hsla, px,
 };
 use std::sync::Arc;
 
@@ -1298,17 +1298,13 @@ impl Desk {
                             .bg(line_bg(line.kind))
                             .px(px(10.))
                             .child(mono(11.5, W5).w(px(52.)).flex_shrink_0().child(gutter))
-                            .child(div().flex().whitespace_nowrap().overflow_hidden().children(
-                                line.spans.into_iter().map(move |(tok, text)| {
-                                    mono(12., diff::level(line.kind, tok))
-                                        .when(tok == diff::Tok::Keyword, |d| {
-                                            d.font_weight(FontWeight::SEMIBOLD)
-                                        })
-                                        .when(tok == diff::Tok::Comment, |d| d.italic())
-                                        .whitespace_nowrap()
-                                        .child(text)
-                                }),
-                            ))
+                            .child(
+                                mono(12., W2)
+                                    .flex_1()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .child(diff_line_text(line.kind, line.spans)),
+                            )
                     })),
             )
             .when_some(artifact_bar, |d, bar| {
@@ -1405,6 +1401,39 @@ impl Desk {
     }
 }
 
+/// One highlighted diff line as a single text run list, so truncation ends it in one ellipsis.
+fn diff_line_text(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> StyledText {
+    let (text, runs) = diff_line_runs(kind, spans);
+    StyledText::new(text).with_runs(runs)
+}
+
+fn diff_line_runs(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> (String, Vec<TextRun>) {
+    let mut text = String::new();
+    let mut runs = Vec::with_capacity(spans.len());
+    for (tok, span) in spans {
+        if span.is_empty() {
+            continue;
+        }
+        let mut f = font(MONO);
+        if tok == diff::Tok::Keyword {
+            f.weight = FontWeight::SEMIBOLD;
+        }
+        if tok == diff::Tok::Comment {
+            f.style = FontStyle::Italic;
+        }
+        runs.push(TextRun {
+            len: span.len(),
+            font: f,
+            color: ink(diff::level(kind, tok)),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        });
+        text.push_str(&span);
+    }
+    (text, runs)
+}
+
 /// The head of a long prompt: at most `COLLAPSED_PROMPT_LINES` lines and
 /// `COLLAPSED_PROMPT_CHARS` chars, ending in an ellipsis.
 fn collapsed_prompt(text: &str) -> String {
@@ -1489,6 +1518,25 @@ fn diagnostic(message: &str, error: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diff_line_runs_cover_the_text_and_style_tokens() {
+        let (text, runs) = diff_line_runs(
+            LineKind::Added,
+            vec![
+                (diff::Tok::Keyword, "fn".into()),
+                (diff::Tok::Plain, String::new()),
+                (diff::Tok::Plain, " main()".into()),
+                (diff::Tok::Comment, " // x".into()),
+            ],
+        );
+        assert_eq!(text, "fn main() // x");
+        assert_eq!(runs.len(), 3);
+        assert_eq!(runs.iter().map(|r| r.len).sum::<usize>(), text.len());
+        assert_eq!(runs[0].font.weight, FontWeight::SEMIBOLD);
+        assert_eq!(runs[2].font.style, FontStyle::Italic);
+        assert_eq!(runs[1].font.style, FontStyle::Normal);
+    }
 
     #[test]
     fn collapsed_prompt_keeps_whole_lines_and_marks_the_cut() {

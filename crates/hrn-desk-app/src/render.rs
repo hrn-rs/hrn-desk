@@ -20,6 +20,11 @@ use crate::theme::{
 const COMPOSER_HEIGHT: f32 = 112.;
 const TRAY_HEIGHT: f32 = 112.;
 
+/// Space under the last feed row: the composer, its 18 px offset and some air.
+fn feed_bottom_inset(tray: bool) -> f32 {
+    COMPOSER_HEIGHT + 30. + if tray { TRAY_HEIGHT + 12. } else { 0. }
+}
+
 fn status_level(tab: &TabDto) -> f32 {
     match tab.status {
         TabStatus::Working => 0.92,
@@ -59,6 +64,36 @@ fn section_label(text: &str) -> Div {
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink(W5))
         .child(text.to_uppercase())
+}
+
+/// Keyboard hint for the composer, shortened as the stage narrows so it never crowds the
+/// pills on its left.
+fn composer_hint(stage_width: f32, parent: Option<&str>) -> Option<String> {
+    let composer = (stage_width - 56.).min(STAGE_MAX_WIDTH);
+    let send = "Enter send";
+    let newline = "Shift+Enter newline";
+    let dot = " \u{00B7} ";
+    match parent {
+        Some(p) if composer >= 860. => {
+            Some(format!("{send}{dot}{newline}{dot}Ctrl+Enter \u{2192} {p}"))
+        }
+        Some(p) if composer >= 700. => Some(format!("{send}{dot}Ctrl+Enter \u{2192} {p}")),
+        None if composer >= 700. => Some(format!("{send}{dot}{newline}")),
+        _ if composer >= 560. => Some(send.to_owned()),
+        _ => None,
+    }
+}
+
+/// `(top, height)` of a scroll thumb for a viewport of `viewport` px showing content that
+/// scrolls `max_offset` px further; `offset` is the handle's (negative) y offset.
+fn scroll_thumb(viewport: f32, max_offset: f32, offset: f32) -> Option<(f32, f32)> {
+    if viewport <= 0. || max_offset < 1. {
+        return None;
+    }
+    let height =
+        (viewport * viewport / (viewport + max_offset)).clamp(24_f32.min(viewport), viewport);
+    let progress = (-offset).clamp(0., max_offset) / max_offset;
+    Some((progress * (viewport - height), height))
 }
 
 /// Whether a tab deserves attention in the rail: busy, blocked or broken.
@@ -485,24 +520,53 @@ impl Desk {
             .child(div().mx(px(10.)).h(px(1.)).bg(white(0.05)))
             .child(
                 div()
-                    .id("fleet")
                     .flex_1()
                     .min_h(px(0.))
-                    .overflow_y_scroll()
-                    .flex()
-                    .flex_col()
-                    .child(
-                        div()
-                            .px(px(10.))
-                            .h(px(22.))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .child(section_label("Fleet")),
-                    )
-                    // Without this the column squeezes its children once it overflows.
-                    .child(fleet.flex_shrink_0()),
+                    .relative()
+                    .child(self.fleet_list(fleet))
+                    .children(self.fleet_thumb()),
             )
+    }
+
+    fn fleet_list(&self, fleet: Div) -> impl IntoElement {
+        div()
+            .id("fleet")
+            .size_full()
+            .overflow_y_scroll()
+            .track_scroll(&self.fleet_scroll)
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .px(px(10.))
+                    .h(px(22.))
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .child(section_label("Fleet")),
+            )
+            // Without this the column squeezes its children once it overflows.
+            .child(fleet.flex_shrink_0())
+    }
+
+    /// gpui draws no scrollbars, so an overflowing fleet gets a thin thumb of its own.
+    fn fleet_thumb(&self) -> Option<Div> {
+        let handle = &self.fleet_scroll;
+        let (top, height) = scroll_thumb(
+            f32::from(handle.bounds().size.height),
+            f32::from(handle.max_offset().height),
+            f32::from(handle.offset().y),
+        )?;
+        Some(
+            div()
+                .absolute()
+                .right(px(-5.))
+                .top(px(top))
+                .w(px(3.))
+                .h(px(height))
+                .rounded_full()
+                .bg(white(0.16)),
+        )
     }
 
     fn stage_header(&self, tab: &TabDto, cx: &mut Context<Self>) -> impl IntoElement {
@@ -586,7 +650,7 @@ impl Desk {
             })
     }
 
-    fn composer_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn composer_layer(&self, stage_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.selected_tab();
         let parent = self
             .selected
@@ -703,7 +767,11 @@ impl Desk {
                                                             .h_full()
                                                             .rounded_full()
                                                             .w(gpui::relative(fraction))
-                                                            .bg(ink(if fraction > 0.8 { W1 } else { W3 })),
+                                                            .bg(ink(if fraction > 0.8 {
+                                                                W1
+                                                            } else {
+                                                                W3
+                                                            })),
                                                     ),
                                             )
                                     }
@@ -711,10 +779,15 @@ impl Desk {
                                 })
                             })
                             .child(div().flex_1())
-                            .child(mono(10.5, W5).mr(px(6.)).child(match &parent {
-                                Some(p) => format!("Enter send \u{00B7} Shift+Enter newline \u{00B7} Ctrl+Enter \u{2192} {p}"),
-                                None => "Enter send \u{00B7} Shift+Enter newline".to_owned(),
-                            }))
+                            .when_some(composer_hint(stage_width, parent.as_deref()), |d, hint| {
+                                d.child(
+                                    mono(10.5, W5)
+                                        .mr(px(6.))
+                                        .min_w(px(0.))
+                                        .truncate()
+                                        .child(hint),
+                                )
+                            })
                             .child(action),
                     ),
             )
@@ -959,8 +1032,8 @@ impl Render for Desk {
             None
         };
         self.schedule_tick(interval, cx);
-        let _ = window;
 
+        let stage_width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
         let stage_body: AnyElement = match (&tab, mode) {
             (None, _) => div()
                 .flex_1()
@@ -1000,13 +1073,16 @@ impl Render for Desk {
                     )))
                     .into_any_element()
             }
+            // The list runs under the glass composer; its bottom padding keeps the pinned end
+            // of the feed clear of it.
             (Some(_), _) => div()
                 .flex_1()
                 .min_h(px(0.))
-                .pb(px(COMPOSER_HEIGHT
-                    + 30.
-                    + if tray.is_some() { TRAY_HEIGHT } else { 0. }))
-                .child(list(self.list.clone(), cx.processor(Self::render_row)).size_full())
+                .child(
+                    list(self.list.clone(), cx.processor(Self::render_row))
+                        .size_full()
+                        .pb(px(feed_bottom_inset(tray.is_some()))),
+                )
                 .into_any_element(),
         };
 
@@ -1043,7 +1119,7 @@ impl Render for Desk {
                             .when_some(tray, |d, (_, request)| {
                                 d.child(self.tray_layer(&request, cx))
                             })
-                            .child(self.composer_layer(cx)),
+                            .child(self.composer_layer(stage_width, cx)),
                     ),
             )
             .children(self.palette_layer(cx))
@@ -1067,6 +1143,33 @@ impl Render for Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_hint_shortens_with_the_stage() {
+        let full = composer_hint(1180., Some("Sub-director")).unwrap();
+        assert!(full.contains("Shift+Enter") && full.contains("Sub-director"));
+        let mid = composer_hint(784., Some("Sub-director")).unwrap();
+        assert!(!mid.contains("Shift+Enter") && mid.contains("Sub-director"));
+        assert_eq!(composer_hint(640., None).as_deref(), Some("Enter send"));
+        assert_eq!(composer_hint(560., Some("x")), None);
+    }
+
+    #[test]
+    fn scroll_thumb_tracks_the_offset() {
+        assert_eq!(scroll_thumb(400., 0., 0.), None);
+        let (top, h) = scroll_thumb(400., 400., 0.).unwrap();
+        assert_eq!((top, h), (0., 200.));
+        assert_eq!(scroll_thumb(400., 400., -400.), Some((200., 200.)));
+        assert_eq!(scroll_thumb(400., 400., -200.), Some((100., 200.)));
+        let (_, tiny) = scroll_thumb(400., 100_000., 0.).unwrap();
+        assert_eq!(tiny, 24.);
+    }
+
+    #[test]
+    fn feed_inset_clears_the_composer_and_tray() {
+        assert!(feed_bottom_inset(false) >= COMPOSER_HEIGHT + 18.);
+        assert!(feed_bottom_inset(true) >= feed_bottom_inset(false) + TRAY_HEIGHT);
+    }
 
     #[test]
     fn short_truncates_on_char_boundaries() {
