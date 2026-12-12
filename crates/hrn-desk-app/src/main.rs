@@ -18,13 +18,15 @@ use gpui::{
 use crate::desk::{Desk, Options, Smoke};
 
 const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--select TAB] [--view feed|terminal] \
-[--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate]";
+[--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] [--hidden]";
 
 struct Args {
     opts: Options,
     window: Option<(f32, f32, f32, f32)>,
     /// Open behind the foreground window instead of taking focus.
     no_activate: bool,
+    /// Never show the window; for headless checks that read frames through GPUI_FRAME_DUMP.
+    hidden: bool,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -39,6 +41,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     };
     let mut window = None;
     let mut no_activate = false;
+    let mut hidden = false;
     let mut report = None;
     let mut smoke_seconds = None;
     let mut it = args.into_iter();
@@ -77,6 +80,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 window = Some((x, y, w, h));
             }
             "--no-activate" => no_activate = true,
+            "--hidden" => hidden = true,
             "-h" | "--help" => return Err(USAGE.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
@@ -89,7 +93,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     Ok(Args {
         opts,
         window,
-        no_activate,
+        no_activate: no_activate || hidden,
+        hidden,
     })
 }
 
@@ -122,6 +127,7 @@ fn main() {
                     window_background: WindowBackgroundAppearance::AcrylicBackdrop,
                     app_id: Some("hrn.desk".into()),
                     focus: !args.no_activate,
+                    show: !args.hidden,
                     ..Default::default()
                 },
                 |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
@@ -162,6 +168,8 @@ mod tests {
         assert_eq!(args.window, Some((10., 20., 800., 600.)));
         assert!(!args.no_activate);
         assert!(parse(&["--no-activate"]).unwrap().no_activate);
+        let hidden = parse(&["--hidden"]).unwrap();
+        assert!(hidden.hidden && hidden.no_activate);
         assert!(parse(&["--window", "1,2"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
     }
