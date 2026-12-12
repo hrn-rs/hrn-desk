@@ -11,7 +11,7 @@ use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus};
 use hrn_desk_core::store::Priority;
 
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
-use crate::feed::tokens;
+use crate::feed::context_label;
 use crate::theme::{
     ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, base,
     chip, glass, ink, mono, red, white,
@@ -688,7 +688,7 @@ impl Desk {
                                 d.child(match window {
                                     Some(window) if window > 0 => {
                                         let fraction = (used as f32 / window as f32).clamp(0., 1.);
-                                        pill(format!("{} / {}", tokens(used), tokens(window)), W4)
+                                        pill(context_label(used, Some(window)), W4)
                                             .gap(px(6.))
                                             .child(
                                                 div()
@@ -705,7 +705,7 @@ impl Desk {
                                                     ),
                                             )
                                     }
-                                    _ => pill(format!("{} ctx", tokens(used)), W4),
+                                    _ => pill(context_label(used, None), W4),
                                 })
                             })
                             .child(div().flex_1())

@@ -221,11 +221,20 @@ fn clock(ms: u64) -> String {
 
 pub fn tokens(n: u64) -> String {
     if n >= 1_000_000 {
-        format!("{:.1}M", n as f32 / 1e6)
+        let m = format!("{:.1}", n as f32 / 1e6);
+        format!("{}M", m.strip_suffix(".0").unwrap_or(&m))
     } else if n >= 1000 {
         format!("{}k", n.div_ceil(1000))
     } else {
         n.to_string()
+    }
+}
+
+/// Composer pill text. A bare count would read like a limit, so it always says what it is.
+pub fn context_label(used: u64, window: Option<u64>) -> String {
+    match window {
+        Some(window) if window > 0 => format!("{} / {}", tokens(used), tokens(window)),
+        _ => format!("{} used", tokens(used)),
     }
 }
 
@@ -1329,9 +1338,19 @@ mod tests {
         assert_eq!(tool_subject(&tool), "cargo test");
         assert_eq!(duration(Some(61_500)), "1m01s");
         assert_eq!(tokens(210_400), "211k");
+        assert_eq!(tokens(1_048_576), "1M");
+        assert_eq!(tokens(1_500_000), "1.5M");
         assert_eq!(
             path_parts("C:\\Users\\x\\src\\a.rs"),
             ("a.rs".into(), "x/src".into())
         );
+    }
+
+    #[test]
+    fn context_label_never_shows_a_bare_count() {
+        assert_eq!(context_label(268_419, Some(1_048_576)), "269k / 1M");
+        assert_eq!(context_label(48_211, Some(200_000)), "49k / 200k");
+        assert_eq!(context_label(268_419, None), "269k used");
+        assert_eq!(context_label(5, Some(0)), "5 used");
     }
 }

@@ -537,13 +537,18 @@ impl Desk {
     /// Prompt tokens in use and the window size when known.
     pub(crate) fn context_usage(&self) -> Option<(u64, Option<u64>)> {
         let tab = self.selected_tab()?;
+        let model = tab
+            .model
+            .as_deref()
+            .or_else(|| self.turns.iter().rev().find_map(|t| t.model.as_deref()));
+        let table = model.and_then(hrn_desk_core::context::model_window);
         if let Some(tl) = self.store.timelines.get(&tab.id)
             && let Some(used) = tl.context_used
         {
-            return Some((used, tl.context_window));
+            return Some((used, tl.context_window.or(table)));
         }
         let used = self.turns.iter().rev().find_map(|t| t.usage)?.prompt_tokens;
-        (used > 0).then_some((used, None))
+        (used > 0).then_some((used, table))
     }
 
     pub fn selected_tab(&self) -> Option<&TabDto> {
