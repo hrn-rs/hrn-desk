@@ -137,6 +137,8 @@ pub struct Timeline {
     pub todos: Vec<TodoPhase>,
     pub context_window: Option<u64>,
     pub context_used: Option<u64>,
+    /// `context_used` came from the daemon's own field, so usage-derived guesses stop.
+    pub context_exact: bool,
     pub version: u64,
 }
 
@@ -184,10 +186,30 @@ impl Timeline {
             TabEvent::LlmCall {
                 usage,
                 context_window,
+                context_used,
                 ..
             } => {
-                if let Some(usage) = usage {
+                if let Some(used) = context_used {
+                    self.context_used = Some(*used);
+                    self.context_exact = true;
+                } else if let Some(usage) = usage
+                    && !self.context_exact
+                {
                     self.context_used = Some(usage.prompt_tokens);
+                }
+                if context_window.is_some() {
+                    self.context_window = *context_window;
+                }
+            }
+            // `usage` here is the turn total, never a context size.
+            TabEvent::TurnDone {
+                context_window,
+                context_used,
+                ..
+            } => {
+                if let Some(used) = context_used {
+                    self.context_used = Some(*used);
+                    self.context_exact = true;
                 }
                 if context_window.is_some() {
                     self.context_window = *context_window;
@@ -1396,7 +1418,8 @@ mod tests {
         let full = mock::artifact("tab_web_sd", &diff_art.id).unwrap();
         assert_eq!(full.bytes as u64, diff_art.bytes);
         assert_eq!(diff_line_counts(&full.text), (42, 17));
-        assert_eq!(tl.context_window, None);
+        assert_eq!(tl.context_window, Some(200_000));
+        assert_eq!(tl.context_used, Some(41_802));
     }
 
     #[test]

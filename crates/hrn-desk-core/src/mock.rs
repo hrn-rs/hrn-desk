@@ -255,7 +255,7 @@ const DONE_SCRIPT: &str = r#"
 {"seq":8,"generation":1,"turn_id":"t1","step_id":"s2","event":{"type":"tool_update","call_id":"c2","status":"ok"}}
 {"seq":9,"generation":1,"turn_id":"t1","step_id":"s2","event":{"type":"tool_done","call_id":"c2","name":"Edit","output":"ok","is_error":false,"duration_ms":38}}
 {"seq":10,"generation":1,"turn_id":"t1","step_id":"s3","event":{"type":"assistant_message","text":"Router bumped to 7.2, four call sites updated, tsc is clean."}}
-{"seq":11,"generation":1,"turn_id":"t1","event":{"type":"turn_done","turn_id":"t1","model":"claude-sonnet-5-5","text":"","usage":{"prompt_tokens":48211,"completion_tokens":1934,"total_tokens":50145},"context_window":200000}}
+{"seq":11,"generation":1,"turn_id":"t1","event":{"type":"turn_done","turn_id":"t1","model":"claude-sonnet-5-5","text":"","usage":{"prompt_tokens":48211,"completion_tokens":1934,"total_tokens":50145},"context_window":200000,"context_used":41802}}
 "#;
 
 /// What a PTY claude tab streams once the daemon tails its JSONL transcript.

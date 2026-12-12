@@ -225,6 +225,26 @@ fn new_event_shapes_decode_and_old_shapes_fill_defaults() {
             ..
         }
     ));
+    assert!(matches!(
+        &events[11].event,
+        TabEvent::LlmCall {
+            context_used: None,
+            context_window: Some(1_000_000),
+            ..
+        }
+    ));
+    let done: TabEvent = serde_json::from_str(
+        r#"{"type":"turn_done","turn_id":"t","usage":{"prompt_tokens":900000},"context_window":1000000,"context_used":61000}"#,
+    )
+    .unwrap();
+    assert!(matches!(
+        done,
+        TabEvent::TurnDone {
+            context_used: Some(61_000),
+            context_window: Some(1_000_000),
+            ..
+        }
+    ));
     let round: TabEvent =
         serde_json::from_value(serde_json::to_value(&events[2].event).unwrap()).unwrap();
     assert_eq!(round, events[2].event);

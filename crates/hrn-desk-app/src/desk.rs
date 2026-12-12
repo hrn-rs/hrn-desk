@@ -601,13 +601,7 @@ impl Desk {
             .as_deref()
             .or_else(|| self.turns.iter().rev().find_map(|t| t.model.as_deref()));
         let table = model.and_then(hrn_desk_core::context::model_window);
-        if let Some(tl) = self.store.timelines.get(&tab.id)
-            && let Some(used) = tl.context_used
-        {
-            return Some((used, tl.context_window.or(table)));
-        }
-        let used = self.turns.iter().rev().find_map(|t| t.usage)?.prompt_tokens;
-        (used > 0).then_some((used, table))
+        hrn_desk_core::context::indicator(self.store.timelines.get(&tab.id), &self.turns, table)
     }
 
     pub fn selected_tab(&self) -> Option<&TabDto> {
@@ -910,6 +904,7 @@ impl Desk {
                     text: String::new(),
                     usage: None,
                     context_window: None,
+                    context_used: None,
                 },
             ),
         ];

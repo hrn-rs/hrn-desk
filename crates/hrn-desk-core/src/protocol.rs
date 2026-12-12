@@ -716,6 +716,9 @@ pub enum TabEvent {
         usage: Option<Usage>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// Prompt tokens of the latest top-level request, cache reads and writes included.
+        #[serde(default)]
+        context_used: Option<u64>,
     },
     TurnDone {
         turn_id: String,
@@ -727,6 +730,9 @@ pub enum TabEvent {
         usage: Option<Usage>,
         #[serde(default)]
         context_window: Option<u64>,
+        /// Prompt tokens of the latest top-level request, cache reads and writes included.
+        #[serde(default)]
+        context_used: Option<u64>,
     },
     TurnError {
         turn_id: String,
