@@ -10,12 +10,14 @@ use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus};
 use hrn_desk_core::store::Priority;
 
-use crate::controls::{Control, GLYPH_ADD, GLYPH_MORE, GLYPH_STOP, MenuTarget, below, icon_button};
+use crate::controls::{
+    Control, GLYPH_ADD, GLYPH_MORE, GLYPH_SEARCH, GLYPH_STOP, MenuTarget, below, icon, icon_button,
+};
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
 use crate::theme::{
     ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient,
-    base, chip, glass, ink, mono, rail_fill, red, white,
+    base, chip, glass, ink, mono, rail_fill, red, scrim, white,
 };
 
 const COMPOSER_HEIGHT: f32 = 112.;
@@ -1158,14 +1160,22 @@ impl Desk {
             .collect::<Vec<_>>();
         Some(
             div()
+                .id("palette-scrim")
                 .absolute()
-                .top(px(TITLEBAR_HEIGHT + 48.))
-                .left_0()
-                .right_0()
+                .inset_0()
+                .bg(scrim())
+                .occlude()
+                .pt(px(TITLEBAR_HEIGHT + 48.))
                 .flex()
                 .justify_center()
+                .items_start()
+                .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                    window.dispatch_action(Box::new(crate::desk::Dismiss), cx);
+                }))
                 .child(
                     glass(self.blur)
+                        .id("palette")
+                        .on_click(|_, _, cx| cx.stop_propagation())
                         .w(px(640.))
                         .p(px(10.))
                         .flex()
@@ -1180,7 +1190,7 @@ impl Desk {
                                 .h(px(38.))
                                 .border_b_1()
                                 .border_color(white(0.07))
-                                .child(mono(13., W4).child("\u{2318}"))
+                                .child(icon(GLYPH_SEARCH, 14.).text_color(ink(W4)))
                                 .child(
                                     div()
                                         .flex_1()

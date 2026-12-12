@@ -17,7 +17,7 @@ use hrn_desk_core::streams;
 use crate::desk::{Backend, Desk, ViewMode, now_ms};
 use crate::input::{InputEvent, TextInput};
 use crate::theme::{
-    ICONS, MONO, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, glass, ink, mono, red, white,
+    ICONS, MONO, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, glass, ink, mono, red, scrim, white,
 };
 
 pub const MODAL_CONTEXT: &str = "Modal";
@@ -125,7 +125,7 @@ pub fn is_missing_route(error: &str) -> bool {
     error.contains("HTTP 404") && error.contains("route")
 }
 
-fn icon(glyph: &'static str, size: f32) -> Div {
+pub(crate) fn icon(glyph: &'static str, size: f32) -> Div {
     div()
         .font_family(ICONS)
         .text_size(px(size))
@@ -150,6 +150,7 @@ pub fn icon_button(id: impl Into<SharedString>, glyph: &'static str) -> Stateful
 pub const GLYPH_MORE: &str = "\u{E712}";
 pub const GLYPH_ADD: &str = "\u{E710}";
 pub const GLYPH_STOP: &str = "\u{E71A}";
+pub const GLYPH_SEARCH: &str = "\u{E721}";
 
 impl Desk {
     // ---- intents ----
@@ -1121,7 +1122,7 @@ impl Desk {
                 .id("modal-scrim")
                 .absolute()
                 .inset_0()
-                .bg(hsla(0., 0., 0., 0.38))
+                .bg(scrim())
                 .occlude()
                 .flex()
                 .justify_center()

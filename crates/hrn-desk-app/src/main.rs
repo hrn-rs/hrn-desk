@@ -6,6 +6,7 @@ mod diff;
 mod feed;
 mod input;
 mod markdown;
+mod palette;
 mod render;
 mod theme;
 

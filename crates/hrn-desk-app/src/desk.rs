@@ -929,19 +929,15 @@ impl Desk {
         self.store.apply_tab_events(tab_id, &events);
     }
 
-    /// Approval shown in the tray: the selected tab's first, then any waiting tab's.
+    /// The selected tab's own first pending approval. Other tabs' requests surface in INBOX
+    /// only, so Y/A/N can never answer a request that is not on screen.
     pub fn tray_approval(&self) -> Option<(String, ApprovalRequest)> {
-        let from = |id: &str| {
-            self.store
-                .timelines
-                .get(id)
-                .and_then(|t| t.pending_approvals.first().cloned())
-                .map(|r| (id.to_owned(), r))
-        };
-        self.selected
-            .as_deref()
-            .and_then(from)
-            .or_else(|| self.store.tabs.iter().find_map(|t| from(&t.id)))
+        let id = self.selected.as_deref()?;
+        self.store
+            .timelines
+            .get(id)
+            .and_then(|t| t.pending_approvals.first().cloned())
+            .map(|r| (id.to_owned(), r))
     }
 
     pub fn always_scope(request: &ApprovalRequest) -> Option<ApprovalGrantScope> {
@@ -1196,19 +1192,7 @@ impl Desk {
         ));
         items.push(cmd("Quit", "Ctrl+Q", PaletteAction::Quit));
 
-        let q = query.trim().to_lowercase();
-        if q.is_empty() {
-            return items;
-        }
-        let mut scored: Vec<(usize, PaletteItem)> = items
-            .into_iter()
-            .filter_map(|item| {
-                let hay = format!("{} {} {}", item.label, item.detail, item.kind).to_lowercase();
-                fuzzy_score(&hay, &q).map(|s| (s, item))
-            })
-            .collect();
-        scored.sort_by_key(|(s, _)| *s);
-        scored.into_iter().map(|(_, item)| item).collect()
+        crate::palette::rank(items, query)
     }
 
     fn open_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1423,30 +1407,81 @@ fn decision_word(decision: &ApprovalDecision) -> &'static str {
     }
 }
 
-/// Subsequence match; lower is better (span of the match, then start).
-pub fn fuzzy_score(hay: &str, needle: &str) -> Option<usize> {
-    if let Some(at) = hay.find(needle) {
-        return Some(at);
-    }
-    let mut chars = hay.char_indices();
-    let mut first = None;
-    let mut last = 0;
-    for n in needle.chars() {
-        let (i, _) = chars.by_ref().find(|(_, c)| *c == n)?;
-        first.get_or_insert(i);
-        last = i;
-    }
-    Some(1000 + last - first.unwrap_or(0))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{TestAppContext, VisualTestContext};
 
-    #[test]
-    fn fuzzy_prefers_substrings_then_tight_subsequences() {
-        assert_eq!(fuzzy_score("dag scheduler", "sched"), Some(4));
-        assert!(fuzzy_score("dag scheduler", "dsr").unwrap() > 1000);
-        assert_eq!(fuzzy_score("dag", "x"), None);
+    fn mock_desk(cx: &mut TestAppContext) -> (Entity<Desk>, &mut VisualTestContext) {
+        cx.update(bind_keys);
+        let opts = Options {
+            mock: true,
+            read_only: false,
+            blur: false,
+            profile: None,
+            smoke: None,
+            select: None,
+            view: None,
+        };
+        cx.add_window_view(|window, cx| Desk::new(opts, window, cx))
+    }
+
+    fn pending(desk: &Entity<Desk>, tab: &str, cx: &mut VisualTestContext) -> usize {
+        desk.read_with(cx, |d, _| {
+            d.store
+                .timelines
+                .get(tab)
+                .map_or(0, |t| t.pending_approvals.len())
+        })
+    }
+
+    #[gpui::test]
+    fn tray_shows_only_the_selected_tabs_approval(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        assert_eq!(pending(&desk, "tab_core_dag", cx), 1);
+        desk.update(cx, |d, cx| d.select_tab("tab_ops_tf", cx));
+        desk.read_with(cx, |d, _| {
+            assert!(d.tray_approval().is_none());
+            let inbox = d.store.inbox();
+            assert!(
+                inbox
+                    .iter()
+                    .flat_map(|(_, tabs)| tabs)
+                    .any(|t| t.id == "tab_core_dag"),
+                "INBOX keeps the foreign request"
+            );
+        });
+        desk.update(cx, |d, cx| d.select_tab("tab_core_dag", cx));
+        desk.read_with(cx, |d, _| {
+            let (tab, request) = d.tray_approval().expect("own approval");
+            assert_eq!(
+                (tab.as_str(), request.id.as_str()),
+                ("tab_core_dag", "ap_1")
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn y_a_n_never_answer_a_hidden_tabs_request(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.select_tab("tab_ops_tf", cx);
+            window.focus(&d.focus);
+        });
+        for keys in ["y", "a", "n"] {
+            cx.simulate_keystrokes(keys);
+            assert_eq!(pending(&desk, "tab_core_dag", cx), 1, "{keys} leaked");
+        }
+        cx.dispatch_action(Approve);
+        cx.dispatch_action(ApproveAlways);
+        cx.dispatch_action(Deny);
+        assert_eq!(pending(&desk, "tab_core_dag", cx), 1);
+
+        desk.update_in(cx, |d, window, cx| {
+            d.select_tab("tab_core_dag", cx);
+            window.focus(&d.focus);
+        });
+        cx.simulate_keystrokes("n");
+        assert_eq!(pending(&desk, "tab_core_dag", cx), 0);
     }
 }
