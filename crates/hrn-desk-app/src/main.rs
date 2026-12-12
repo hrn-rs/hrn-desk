@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod controls;
 mod desk;
 mod diff;
 mod feed;

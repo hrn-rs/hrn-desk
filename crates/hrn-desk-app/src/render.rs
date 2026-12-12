@@ -3,13 +3,14 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, Render, SharedString, Stateful,
-    Window, WindowControlArea, div, hsla, list, px,
+    AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent,
+    Render, SharedString, Stateful, Window, WindowControlArea, div, hsla, list, px,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus};
 use hrn_desk_core::store::Priority;
 
+use crate::controls::{Control, GLYPH_ADD, GLYPH_MORE, GLYPH_STOP, MenuTarget, below, icon_button};
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
 use crate::theme::{
@@ -37,15 +38,18 @@ fn status_level(tab: &TabDto) -> f32 {
     }
 }
 
-fn status_word(tab: &TabDto) -> &'static str {
-    match tab.status {
-        TabStatus::Starting => "starting",
-        TabStatus::Idle => "idle",
-        TabStatus::Working => "working",
-        TabStatus::WaitingInput => "waiting",
-        TabStatus::Exited => "exited",
-        TabStatus::Error => "error",
-        TabStatus::Unknown => "?",
+fn status_word(tab: &TabDto) -> String {
+    match (tab.status, tab.exit_code) {
+        (TabStatus::Exited | TabStatus::Error, Some(code)) if code != 0 => {
+            format!("exited {code}")
+        }
+        (TabStatus::Starting, _) => "starting".into(),
+        (TabStatus::Idle, _) => "idle".into(),
+        (TabStatus::Working, _) => "working".into(),
+        (TabStatus::WaitingInput, _) => "waiting".into(),
+        (TabStatus::Exited, _) => "exited".into(),
+        (TabStatus::Error, _) => "error".into(),
+        (TabStatus::Unknown, _) => "unknown".into(),
     }
 }
 
@@ -108,6 +112,7 @@ fn is_active(tab: &TabDto) -> bool {
 impl Desk {
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
+            let close = area == WindowControlArea::Close;
             div()
                 .id(id)
                 .occlude()
@@ -119,7 +124,13 @@ impl Desk {
                 .font_family(ICONS)
                 .text_size(px(10.))
                 .text_color(ink(W3))
-                .hover(|s| s.bg(white(0.06)).text_color(ink(W1)))
+                .hover(move |s| {
+                    if close {
+                        s.bg(hsla(0., 0., 0.85, 0.16)).text_color(ink(1.))
+                    } else {
+                        s.bg(white(0.06)).text_color(ink(W1))
+                    }
+                })
                 .window_control_area(area)
                 .child(glyph)
         };
@@ -216,7 +227,32 @@ impl Desk {
                             .truncate()
                             .child(crumbs.unwrap_or_default()),
                     )
-                    .child(mono(11., conn_level).flex_shrink_0().child(conn)),
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(12.))
+                            .flex_shrink_0()
+                            .child(
+                                mono(10.5, W5)
+                                    .id("palette-hint")
+                                    .occlude()
+                                    .px(px(7.))
+                                    .rounded(px(5.))
+                                    .border_1()
+                                    .border_color(white(0.07))
+                                    .cursor_pointer()
+                                    .hover(|d| d.text_color(ink(W2)).bg(white(0.05)))
+                                    .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                                        window.dispatch_action(
+                                            Box::new(crate::desk::TogglePalette),
+                                            cx,
+                                        );
+                                    }))
+                                    .child("Ctrl K"),
+                            )
+                            .child(mono(11., conn_level).child(conn)),
+                    ),
             )
             .child(
                 caption("min", "\u{E921}", WindowControlArea::Min).on_click(|_, window, cx| {
@@ -233,12 +269,12 @@ impl Desk {
                 }),
             )
             .child(
-                caption("close", "\u{E8BB}", WindowControlArea::Close)
-                    .hover(|s| s.bg(hsla(0., 0., 0.85, 0.16)).text_color(ink(1.)))
-                    .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
+                caption("close", "\u{E8BB}", WindowControlArea::Close).on_click(cx.listener(
+                    |_, _: &ClickEvent, window, cx| {
                         window.remove_window();
                         cx.quit();
-                    })),
+                    },
+                )),
             )
     }
 
@@ -278,8 +314,18 @@ impl Desk {
             _ => None,
         };
         let tab_id = tab.id.clone();
+        let menu_id = tab.id.clone();
+        let more_id = tab.id.clone();
+        let group: SharedString = format!("row-{id}").into();
         div()
-            .id(id)
+            .id(id.clone())
+            .group(group.clone())
+            .on_mouse_down(
+                MouseButton::Right,
+                cx.listener(move |desk, e: &MouseDownEvent, window, cx| {
+                    desk.open_menu(MenuTarget::Tab(menu_id.clone()), e.position, window, cx);
+                }),
+            )
             .w_full()
             .flex()
             .items_center()
@@ -329,10 +375,37 @@ impl Desk {
             .child(
                 div()
                     .flex_shrink_0()
-                    .font_family(MONO)
-                    .text_size(px(9.5))
-                    .text_color(ink(if selected { W4 } else { W5 }))
-                    .child(tab.driver.badge()),
+                    .relative()
+                    .min_w(px(22.))
+                    .h(px(22.))
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .child(
+                        div()
+                            .font_family(MONO)
+                            .text_size(px(9.5))
+                            .text_color(ink(if selected { W4 } else { W5 }))
+                            .group_hover(group.clone(), |s| s.opacity(0.))
+                            .child(tab.driver.badge()),
+                    )
+                    .child(
+                        icon_button(format!("{id}-more"), GLYPH_MORE)
+                            .absolute()
+                            .top_0()
+                            .right(px(-4.))
+                            .opacity(0.)
+                            .group_hover(group, |s| s.opacity(1.))
+                            .on_click(cx.listener(move |desk, e: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                desk.open_menu(
+                                    MenuTarget::Tab(more_id.clone()),
+                                    below(e.position()),
+                                    window,
+                                    cx,
+                                );
+                            })),
+                    ),
             )
     }
 
@@ -441,9 +514,59 @@ impl Desk {
                     .into_any_element()
             };
             let toggle_id = ws_id.clone();
+            let hover_group: SharedString = format!("ws-{gi}").into();
+            let actions =
+                ws_id.clone().map(|id| {
+                    let (add_id, more_id) = (id.clone(), id);
+                    div()
+                        .absolute()
+                        .right(px(-4.))
+                        .top_0()
+                        .flex()
+                        .opacity(0.)
+                        .group_hover(hover_group.clone(), |s| s.opacity(1.))
+                        .child(icon_button(format!("ws-{gi}-add"), GLYPH_ADD).on_click(
+                            cx.listener(move |desk, _: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                desk.run_control(
+                                    Control::NewTab {
+                                        workspace_id: Some(add_id.clone()),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                        .child(icon_button(format!("ws-{gi}-more"), GLYPH_MORE).on_click(
+                            cx.listener(move |desk, e: &ClickEvent, window, cx| {
+                                cx.stop_propagation();
+                                desk.open_menu(
+                                    MenuTarget::Workspace(more_id.clone()),
+                                    below(e.position()),
+                                    window,
+                                    cx,
+                                );
+                            }),
+                        ))
+                });
+            let right_click_id = ws_id.clone();
             fleet = fleet.child(
                 div()
-                    .id(SharedString::from(format!("ws-{gi}")))
+                    .id(hover_group.clone())
+                    .group(hover_group.clone())
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |desk, e: &MouseDownEvent, window, cx| {
+                            if let Some(id) = &right_click_id {
+                                desk.open_menu(
+                                    MenuTarget::Workspace(id.clone()),
+                                    e.position,
+                                    window,
+                                    cx,
+                                );
+                            }
+                        }),
+                    )
                     .w_full()
                     .flex()
                     .items_center()
@@ -490,7 +613,22 @@ impl Desk {
                             .text_color(ink(W5))
                             .child(branch),
                     )
-                    .child(indicator),
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .relative()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .when(actions.is_some(), |d| {
+                                        d.group_hover(hover_group.clone(), |s| s.opacity(0.))
+                                    })
+                                    .child(indicator),
+                            )
+                            .children(actions),
+                    ),
             );
             if open {
                 for (ti, (tab, ft)) in tabs.iter().zip(&group.tabs).enumerate() {
@@ -524,12 +662,12 @@ impl Desk {
                     .flex_1()
                     .min_h(px(0.))
                     .relative()
-                    .child(self.fleet_list(fleet))
+                    .child(self.fleet_list(fleet, cx))
                     .children(self.fleet_thumb()),
             )
     }
 
-    fn fleet_list(&self, fleet: Div) -> impl IntoElement {
+    fn fleet_list(&self, fleet: Div, cx: &mut Context<Self>) -> impl IntoElement {
         div()
             .id("fleet")
             .size_full()
@@ -544,7 +682,18 @@ impl Desk {
                     .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .child(section_label("Fleet")),
+                    .child(section_label("Fleet"))
+                    .child(div().flex_1())
+                    .child(icon_button("fleet-new-ws", GLYPH_ADD).on_click(cx.listener(
+                        |desk, _: &ClickEvent, window, cx| {
+                            desk.run_control(Control::NewWorkspace, window, cx);
+                        },
+                    )))
+                    .child(icon_button("fleet-more", GLYPH_MORE).on_click(cx.listener(
+                        |desk, e: &ClickEvent, window, cx| {
+                            desk.open_menu(MenuTarget::Fleet, below(e.position()), window, cx);
+                        },
+                    ))),
             )
             // Without this the column squeezes its children once it overflows.
             .child(fleet.flex_shrink_0())
@@ -599,11 +748,6 @@ impl Desk {
                 }))
                 .child(label)
         };
-        let feed_label = if tab.is_structured() || self.store.has_events(&tab.id) {
-            "Structured"
-        } else {
-            "Transcript"
-        };
         div()
             .flex()
             .items_center()
@@ -624,6 +768,31 @@ impl Desk {
             .when_some(tab.model.clone(), |d, m| d.child(chip(W4).child(m)))
             .child(chip(status_level(tab).max(W4)).child(status_word(tab)))
             .child(div().flex_1())
+            .when(
+                tab.status == TabStatus::Working && self.can_interrupt(tab),
+                |d| {
+                    let id = tab.id.clone();
+                    d.child(
+                        div()
+                            .id("header-stop")
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .h(px(26.))
+                            .px(px(10.))
+                            .rounded(px(7.))
+                            .text_size(px(11.5))
+                            .text_color(ink(W3))
+                            .cursor_pointer()
+                            .hover(|d| d.bg(white(0.06)).text_color(ink(W1)))
+                            .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                                desk.stop_tab(&id, cx);
+                            }))
+                            .child(div().font_family(ICONS).text_size(px(9.)).child(GLYPH_STOP))
+                            .child("Stop"),
+                    )
+                },
+            )
             .when(tab.has_pty(), |d| {
                 d.child(
                     div()
@@ -635,7 +804,7 @@ impl Desk {
                         .border_color(white(0.07))
                         .child(segment(
                             "seg-feed",
-                            feed_label,
+                            "Transcript",
                             mode == ViewMode::Feed,
                             ViewMode::Feed,
                             tab.id.clone(),
@@ -648,6 +817,19 @@ impl Desk {
                             tab.id.clone(),
                         )),
                 )
+            })
+            .child({
+                let id = tab.id.clone();
+                icon_button("header-more", GLYPH_MORE)
+                    .size(px(26.))
+                    .on_click(cx.listener(move |desk, e: &ClickEvent, window, cx| {
+                        desk.open_menu(
+                            MenuTarget::Tab(id.clone()),
+                            below(e.position()),
+                            window,
+                            cx,
+                        );
+                    }))
             })
     }
 
@@ -1129,11 +1311,13 @@ impl Render for Desk {
                     ),
             )
             .children(self.palette_layer(cx))
+            .children(self.menu_layer(window, cx))
+            .children(self.modal_layer(window, cx))
             .when_some(self.toast.clone(), |d, (text, _)| {
                 d.child(
                     div()
                         .absolute()
-                        .top(px(TITLEBAR_HEIGHT + 10.))
+                        .top(px(TITLEBAR_HEIGHT + 52.))
                         .right(px(20.))
                         .child(
                             glass(self.blur)

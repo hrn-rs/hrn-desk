@@ -5,8 +5,9 @@ use serde::Serialize;
 use serde::de::DeserializeOwned;
 
 use crate::http::{self, HttpError};
+use crate::ops::MuxOp;
 use crate::protocol::{
-    ApprovalDecision, HealthDto, RunFile, SendPromptRequest, SwitchTransportRequest,
+    ApprovalDecision, HealthDto, MuxConfigDto, RunFile, SendPromptRequest, SwitchTransportRequest,
     TabApproveRequest, TabCommand, TabDto, TabTransport, WorkspaceDto, is_valid_artifact_id,
 };
 
@@ -123,6 +124,35 @@ impl Client {
         })
     }
 
+    pub fn config(&self) -> Result<MuxConfigDto, ClientError> {
+        self.get("/v1/mux/config")
+    }
+
+    /// Runs a fleet operation and returns the daemon's JSON answer (`null` when empty).
+    pub fn mux(&self, op: &MuxOp) -> Result<serde_json::Value, ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly(op.label()));
+        }
+        let req = op.request().map_err(ClientError::Decode)?;
+        let body = req
+            .body
+            .map(|b| serde_json::to_vec(&b))
+            .transpose()
+            .map_err(|e| ClientError::Decode(e.to_string()))?;
+        let resp = http::request(
+            &self.addr,
+            &self.token,
+            req.method,
+            &req.path,
+            body.as_deref(),
+        )?;
+        if resp.body.is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| ClientError::Decode(format!("{}: {e}", req.path)))
+    }
+
     pub fn workspaces(&self) -> Result<Vec<WorkspaceDto>, ClientError> {
         self.get("/v1/mux/workspaces")
     }
@@ -231,6 +261,10 @@ mod tests {
         assert!(matches!(
             client.switch_transport("tab_1", TabTransport::Pty, false),
             Err(ClientError::ReadOnly("switch-transport"))
+        ));
+        assert!(matches!(
+            client.mux(&MuxOp::PruneTabs),
+            Err(ClientError::ReadOnly("prune exited"))
         ));
     }
 }

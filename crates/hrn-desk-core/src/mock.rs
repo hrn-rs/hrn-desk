@@ -4,7 +4,12 @@
 use serde_json::json;
 
 use crate::client::ArtifactBody;
-use crate::protocol::{TabDto, TabEventEnvelope, WorkspaceDto};
+use crate::ops::{MuxOp, is_prunable};
+use crate::protocol::{
+    CreateTabRequest, MuxConfigDto, MuxEvent, RoleAgentConfigDto, TabDto, TabEventEnvelope,
+    TabRole, TabStatus, WorkspaceDto,
+};
+use crate::store::Store;
 
 pub const NOW_MS: u64 = 1_765_400_000_000;
 
@@ -131,6 +136,12 @@ pub fn tabs() -> Vec<TabDto> {
                 {"role": "user", "text": "ok apply iam only", "timestamp_ms": NOW_MS},
                 {"role": "assistant", "text": "Plan for staging is ready. Summary of the drift, grouped by module so it is easy to review before apply:\n\n- **network:** the NAT gateway in eu-central-1b is recreated because `subnet_id` moved to the shared VPC; this causes a 40 second egress gap for the workers, schedule it inside the maintenance window\n- **iam:** `aws_iam_role.ci` and `aws_iam_policy.ci` are new; the policy grants `s3:PutObject` on `arn:aws:s3:::atlas-assets-staging/*` only\n- **edge:** `aws_lambda_function.edge` changes runtime from nodejs18.x to nodejs22.x and memory from 256 to 512 MB\n\nVery long unbreakable token to test wrapping: C:/work/infra/modules/network/very/deep/path/that/keeps/going/and/going/main.tf\n\n```\nterraform apply -target=module.iam\nterraform apply\n```\n\nNothing is destroyed. Say the word and I will apply the IAM module first.", "timestamp_ms": NOW_MS}
             ],
+            "cols": 120, "rows": 32, "created_at_ms": NOW_MS, "updated_at_ms": NOW_MS}),
+        ),
+        tab(
+            json!({"id": "tab_ops_old", "index": 9, "workspace_id": "ws_ops",
+            "title": "old migration", "driver": "shell", "cwd": "C:/work/infra",
+            "pane_id": "", "role": "session", "status": "exited", "exit_code": 0,
             "cols": 120, "rows": 32, "created_at_ms": NOW_MS, "updated_at_ms": NOW_MS}),
         ),
         tab(
@@ -274,3 +285,307 @@ const ERROR_SCRIPT: &str = r#"
 {"seq":3,"generation":1,"turn_id":"t1","step_id":"s1","event":{"type":"tool_done","call_id":"c1","name":"shell","output":"17 passed, 3 failed: timeout waiting for #pay","is_error":true,"duration_ms":91200,"exit_code":1}}
 {"seq":4,"generation":1,"turn_id":"t1","event":{"type":"turn_error","turn_id":"t1","code":"context_window","message":"trace output exceeded the context window"}}
 "#;
+
+/// What `GET /v1/mux/config` answers in the mock fleet.
+pub fn config() -> MuxConfigDto {
+    MuxConfigDto {
+        subdirector: Some(RoleAgentConfigDto {
+            driver: crate::protocol::AgentDriverKind::Claude,
+            model: None,
+        }),
+        default_session_driver: Some(crate::protocol::AgentDriverKind::Claude),
+        detected_drivers: Vec::new(),
+    }
+}
+
+/// Answers fleet operations for `--mock` the way the daemon would, as mux events, so the
+/// UI goes through the same update path as with a live daemon.
+#[derive(Default)]
+pub struct MockDaemon {
+    next_id: u64,
+}
+
+fn basename(path: &str) -> String {
+    path.trim_end_matches(['/', '\\'])
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or(path)
+        .to_owned()
+}
+
+impl MockDaemon {
+    fn fresh_id(&mut self, prefix: &str) -> String {
+        self.next_id += 1;
+        format!("{prefix}_m{}", self.next_id)
+    }
+
+    pub fn apply(
+        &mut self,
+        op: &MuxOp,
+        store: &Store,
+        now_ms: u64,
+    ) -> Result<Vec<MuxEvent>, String> {
+        op.request()?;
+        let find_tab = |id: &str| {
+            store
+                .tab(id)
+                .cloned()
+                .ok_or_else(|| format!("unknown tab {id}"))
+        };
+        let find_ws = |id: &str| {
+            store
+                .workspace(id)
+                .cloned()
+                .ok_or_else(|| format!("unknown workspace {id}"))
+        };
+        let updated = |mut tab: TabDto, f: &dyn Fn(&mut TabDto)| {
+            f(&mut tab);
+            tab.updated_at_ms = now_ms;
+            MuxEvent::TabUpdated { tab: Box::new(tab) }
+        };
+        Ok(match op {
+            MuxOp::CreateWorkspace(req) => {
+                if req.cwd.trim().is_empty() {
+                    return Err("a workspace needs a directory".into());
+                }
+                let index = store
+                    .workspaces
+                    .iter()
+                    .map(|w| w.index + 1)
+                    .max()
+                    .unwrap_or(0);
+                vec![MuxEvent::WorkspaceCreated {
+                    workspace: WorkspaceDto {
+                        id: self.fresh_id("ws"),
+                        index,
+                        name: req.name.clone().unwrap_or_else(|| basename(&req.cwd)),
+                        cwd: req.cwd.clone(),
+                        git_branch: None,
+                        created_at_ms: now_ms,
+                        updated_at_ms: now_ms,
+                    },
+                }]
+            }
+            MuxOp::RenameWorkspace { id, name } => {
+                let mut ws = find_ws(id)?;
+                ws.name.clone_from(name);
+                ws.updated_at_ms = now_ms;
+                vec![MuxEvent::WorkspaceUpdated { workspace: ws }]
+            }
+            MuxOp::CloseWorkspace { id } => {
+                find_ws(id)?;
+                let mut events: Vec<MuxEvent> = store
+                    .tabs
+                    .iter()
+                    .filter(|t| t.workspace_id.as_deref() == Some(id.as_str()))
+                    .map(|t| MuxEvent::TabClosed {
+                        tab_id: t.id.clone(),
+                    })
+                    .collect();
+                events.push(MuxEvent::WorkspaceClosed {
+                    workspace_id: id.clone(),
+                });
+                events
+            }
+            MuxOp::CreateTab(req) => vec![MuxEvent::TabCreated {
+                tab: Box::new(self.new_tab(req, store, now_ms)),
+            }],
+            MuxOp::RenameTab { id, title } => {
+                vec![updated(find_tab(id)?, &|t| t.title.clone_from(title))]
+            }
+            MuxOp::RestartTab { id, .. } => vec![updated(find_tab(id)?, &|t| {
+                t.status = TabStatus::Idle;
+                t.exit_code = None;
+                t.attention = crate::protocol::TabAttention::None;
+            })],
+            MuxOp::CloseTab { id } => {
+                find_tab(id)?;
+                vec![MuxEvent::TabClosed { tab_id: id.clone() }]
+            }
+            MuxOp::PruneTabs => store
+                .tabs
+                .iter()
+                .filter(|t| is_prunable(t))
+                .map(|t| MuxEvent::TabClosed {
+                    tab_id: t.id.clone(),
+                })
+                .collect(),
+            MuxOp::Cancel { id } => vec![updated(find_tab(id)?, &|t| {
+                t.status = TabStatus::Idle;
+            })],
+            MuxOp::PaneInput { pane_id, .. } => {
+                let tab = store
+                    .tabs
+                    .iter()
+                    .find(|t| &t.pane_id == pane_id)
+                    .cloned()
+                    .ok_or_else(|| format!("unknown pane {pane_id}"))?;
+                vec![updated(tab, &|t| t.status = TabStatus::Idle)]
+            }
+        })
+    }
+
+    fn new_tab(&mut self, req: &CreateTabRequest, store: &Store, now_ms: u64) -> TabDto {
+        let workspace_id = req.workspace_id.clone().or_else(|| {
+            store
+                .workspaces
+                .iter()
+                .find(|w| w.cwd == req.cwd)
+                .map(|w| w.id.clone())
+        });
+        let title = req.title.clone().unwrap_or_else(|| match req.role {
+            TabRole::Subdirector => "Sub-director".into(),
+            TabRole::Director => "Director".into(),
+            _ => basename(&req.cwd),
+        });
+        let chat: Vec<serde_json::Value> = req
+            .initial_prompt
+            .iter()
+            .map(|p| json!({"role": "user", "text": p, "timestamp_ms": now_ms}))
+            .collect();
+        let pane = self.fresh_id("pane");
+        tab(json!({
+            "id": self.fresh_id("tab"),
+            "index": store.tabs.iter().map(|t| t.index + 1).max().unwrap_or(0),
+            "workspace_id": workspace_id,
+            "title": title,
+            "driver": req.driver,
+            "cwd": req.cwd,
+            "pane_id": pane,
+            "role": req.role,
+            "status": if chat.is_empty() { "idle" } else { "working" },
+            "model": req.model,
+            "chat_history": chat,
+            "cols": 120, "rows": 32,
+            "created_at_ms": now_ms, "updated_at_ms": now_ms,
+        }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::protocol::{AgentDriverKind, CreateWorkspaceRequest, RestartTabRequest};
+
+    fn store() -> Store {
+        let mut store = Store::default();
+        store.set_snapshot(workspaces(), tabs());
+        store
+    }
+
+    fn run(daemon: &mut MockDaemon, store: &mut Store, op: MuxOp) {
+        for event in daemon.apply(&op, store, NOW_MS).unwrap() {
+            store.apply_mux(&event);
+        }
+    }
+
+    #[test]
+    fn every_operation_changes_the_mock_fleet() {
+        let mut store = store();
+        let mut daemon = MockDaemon::default();
+        run(
+            &mut daemon,
+            &mut store,
+            MuxOp::CreateWorkspace(CreateWorkspaceRequest {
+                cwd: "C:/work/new-thing".into(),
+                name: None,
+            }),
+        );
+        let ws = store.workspaces.last().unwrap().clone();
+        assert_eq!(ws.name, "new-thing");
+
+        for driver in AgentDriverKind::ALL {
+            run(
+                &mut daemon,
+                &mut store,
+                MuxOp::CreateTab(CreateTabRequest {
+                    driver,
+                    cwd: ws.cwd.clone(),
+                    workspace_id: None,
+                    title: None,
+                    model: None,
+                    role: TabRole::Session,
+                    initial_prompt: Some("hi".into()),
+                }),
+            );
+        }
+        let created: Vec<&TabDto> = store
+            .tabs
+            .iter()
+            .filter(|t| t.workspace_id.as_deref() == Some(ws.id.as_str()))
+            .collect();
+        assert_eq!(created.len(), 5);
+        assert!(created.iter().all(|t| t.status == TabStatus::Working));
+        let id = created[0].id.clone();
+
+        run(&mut daemon, &mut store, MuxOp::Cancel { id: id.clone() });
+        assert_eq!(store.tab(&id).unwrap().status, TabStatus::Idle);
+        run(
+            &mut daemon,
+            &mut store,
+            MuxOp::RenameTab {
+                id: id.clone(),
+                title: "renamed".into(),
+            },
+        );
+        assert_eq!(store.tab(&id).unwrap().title, "renamed");
+
+        run(
+            &mut daemon,
+            &mut store,
+            MuxOp::RestartTab {
+                id: "tab_web_e2e".into(),
+                req: RestartTabRequest::default(),
+            },
+        );
+        assert_eq!(store.tab("tab_web_e2e").unwrap().status, TabStatus::Idle);
+
+        assert!(store.tab("tab_ops_old").is_some());
+        run(&mut daemon, &mut store, MuxOp::PruneTabs);
+        assert!(store.tab("tab_ops_old").is_none());
+
+        run(&mut daemon, &mut store, MuxOp::CloseTab { id: id.clone() });
+        assert!(store.tab(&id).is_none());
+
+        run(
+            &mut daemon,
+            &mut store,
+            MuxOp::CloseWorkspace { id: ws.id.clone() },
+        );
+        assert!(store.workspace(&ws.id).is_none());
+        assert!(
+            store
+                .tabs
+                .iter()
+                .all(|t| t.workspace_id.as_deref() != Some(ws.id.as_str()))
+        );
+    }
+
+    #[test]
+    fn unknown_targets_are_errors() {
+        let store = store();
+        let mut daemon = MockDaemon::default();
+        assert!(
+            daemon
+                .apply(
+                    &MuxOp::CloseTab {
+                        id: "tab_nope".into()
+                    },
+                    &store,
+                    0
+                )
+                .is_err()
+        );
+        assert!(
+            daemon
+                .apply(
+                    &MuxOp::CloseWorkspace {
+                        id: "ws_nope".into()
+                    },
+                    &store,
+                    0
+                )
+                .is_err()
+        );
+    }
+}

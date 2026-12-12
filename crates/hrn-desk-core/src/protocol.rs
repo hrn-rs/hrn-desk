@@ -107,6 +107,25 @@ pub enum AgentDriverKind {
 }
 
 impl AgentDriverKind {
+    /// Drivers a new tab can be started with, in picker order.
+    pub const ALL: [Self; 5] = [Self::Claude, Self::Agy, Self::Codex, Self::Hrn, Self::Shell];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Claude => "Claude",
+            Self::Codex => "Codex",
+            Self::Agy => "AGY",
+            Self::Hrn => "HRN",
+            Self::Shell => "Shell",
+            Self::Unknown => "Unknown",
+        }
+    }
+
+    /// Agents keep a conversation that a restart can resume; a shell does not.
+    pub const fn is_agent(self) -> bool {
+        !matches!(self, Self::Shell | Self::Unknown)
+    }
+
     pub const fn badge(self) -> &'static str {
         match self {
             Self::Claude => "claude",
@@ -819,4 +838,80 @@ pub enum TabCommand {
 pub enum PtyWsControl {
     Resize { cols: u16, rows: u16 },
     Input { data: String },
+}
+
+/// Body of `POST /v1/mux/workspaces`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateWorkspaceRequest {
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
+}
+
+/// Body of `POST /v1/mux/tabs`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTabRequest {
+    pub driver: AgentDriverKind,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub role: TabRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_prompt: Option<String>,
+}
+
+/// Body of `POST /v1/mux/tabs/{id}/restart`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RestartTabRequest {
+    /// `false` resumes the driver's saved session in place.
+    #[serde(default)]
+    pub fresh: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+}
+
+/// Response of `POST /v1/mux/tabs/prune`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneTabsResponse {
+    #[serde(default)]
+    pub pruned_tab_ids: Vec<String>,
+}
+
+/// Body of `POST /v1/mux/panes/{id}/input`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PtyInputRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub data_base64: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RoleAgentConfigDto {
+    pub driver: AgentDriverKind,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DriverAvailabilityDto {
+    pub driver: AgentDriverKind,
+    #[serde(default)]
+    pub available: bool,
+    #[serde(default)]
+    pub detail: String,
+}
+
+/// The parts of `GET /v1/mux/config` the desk uses.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MuxConfigDto {
+    #[serde(default)]
+    pub subdirector: Option<RoleAgentConfigDto>,
+    #[serde(default)]
+    pub default_session_driver: Option<AgentDriverKind>,
+    #[serde(default)]
+    pub detected_drivers: Vec<DriverAvailabilityDto>,
 }
