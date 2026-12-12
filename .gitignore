@@ -1,2 +1,12 @@
 /target
 target-*/
+
+# local gpui-hrn override, see README
+/.cargo/config.toml
+
+# hrn-desk runtime and e2e leftovers
+prefs.toml
+*.bak
+framedump/
+frame.bmp
+*.bmp
