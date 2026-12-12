@@ -39,10 +39,16 @@ pub fn reveal(scroll: f32, viewport: f32, top: f32, bottom: f32) -> f32 {
 }
 
 pub enum InputEvent {
-    Submit { to_parent: bool },
+    Submit {
+        to_parent: bool,
+    },
     Cancel,
     Up,
     Down,
+    /// Tab or Shift+Tab: move to the next or previous form field.
+    Tab {
+        back: bool,
+    },
     Changed,
 }
 
@@ -162,6 +168,7 @@ impl TextInput {
                 to_parent: m.control,
             }),
             "escape" => cx.emit(InputEvent::Cancel),
+            "tab" => cx.emit(InputEvent::Tab { back: m.shift }),
             "up" => cx.emit(InputEvent::Up),
             "down" => cx.emit(InputEvent::Down),
             "backspace" => {

@@ -11,6 +11,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
     ScrollHandle, Subscription, Task, Window, actions, px,
 };
+use hrn_desk_core::protocol::MuxConfigDto;
 use hrn_desk_core::protocol::{
     ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
     TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
@@ -20,6 +21,7 @@ use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
 use hrn_desk_term::{TermEvent, TermSource, TerminalView};
 
+use crate::controls::{Control, MenuState, ModalState};
 use crate::input::{InputEvent, TextInput};
 
 actions!(
@@ -36,6 +38,9 @@ actions!(
         Deny,
         FocusComposer,
         Quit,
+        NewTab,
+        NewWorkspace,
+        RenameTab,
         Ws1,
         Ws2,
         Ws3,
@@ -49,7 +54,8 @@ actions!(
 );
 
 pub const ROOT_CONTEXT: &str = "HrnDesk";
-const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal";
+const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal && !Modal";
+const NOT_TERMINAL: &str = "HrnDesk && !Terminal";
 const MAX_TERMINALS: usize = 6;
 const MAX_TRANSCRIPTS: usize = 6;
 
@@ -59,6 +65,9 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", TogglePalette, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-q", Quit, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-t", NewTab, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-shift-n", NewWorkspace, Some(NOT_TERMINAL)),
+        KeyBinding::new("f2", RenameTab, Some(NAV)),
         KeyBinding::new("j", NextTab, Some(NAV)),
         KeyBinding::new("k", PrevTab, Some(NAV)),
         KeyBinding::new("down", NextTab, Some(NAV)),
@@ -137,6 +146,7 @@ pub enum PaletteAction {
     SwitchTransport(TabTransport),
     Command(TabCommand),
     MarkAllSeen,
+    Control(Control),
     Quit,
 }
 
@@ -172,12 +182,17 @@ pub struct Desk {
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) composer: Entity<TextInput>,
     pub(crate) palette: Option<PaletteState>,
+    pub(crate) menu: Option<MenuState>,
+    pub(crate) modal: Option<ModalState>,
+    pub(crate) mock_daemon: mock::MockDaemon,
+    /// Fleet defaults from `/v1/mux/config`; empty until it answers.
+    pub(crate) config: MuxConfigDto,
     pub(crate) blur: bool,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) approval_seen: HashMap<String, Instant>,
     pub(crate) smoke: SmokeStats,
     started: Instant,
-    emit: Emit,
+    pub(crate) emit: Emit,
     mock_seq: u64,
     _pump: Task<()>,
     _subs: Vec<Subscription>,
@@ -292,6 +307,10 @@ impl Desk {
             open_workspaces: HashSet::new(),
             composer,
             palette: None,
+            menu: None,
+            modal: None,
+            mock_daemon: mock::MockDaemon::default(),
+            config: MuxConfigDto::default(),
             toast: None,
             approval_seen: HashMap::new(),
             smoke: SmokeStats::default(),
@@ -312,6 +331,7 @@ impl Desk {
 
     fn load_mock(&mut self, cx: &mut Context<Self>) {
         self.store.set_caps(&mock::capabilities());
+        self.config = mock::config();
         self.store.set_snapshot(mock::workspaces(), mock::tabs());
         for tab in mock::tabs() {
             let mut script = mock::tab_script(&tab.id);
@@ -400,6 +420,8 @@ impl Desk {
                 self.smoke.transcript_updates += 1;
                 self.transcripts.insert(tab_id, turns);
             }
+            CoreMsg::Config(config) => self.config = *config,
+            CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
             CoreMsg::ActionDone { label, error } => {
                 let text = match error {
                     Some(err) => format!("{label}: {err}"),
@@ -781,7 +803,7 @@ impl Desk {
         cx.notify();
     }
 
-    fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn toggle_terminal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.selected_tab().cloned() else {
             return;
         };
@@ -813,6 +835,13 @@ impl Desk {
         let Some(tab) = self.selected_tab().cloned() else {
             return;
         };
+        if !to_parent && tab.status == hrn_desk_core::protocol::TabStatus::Exited {
+            self.show_toast(
+                format!("{} has exited: restart it from its menu", tab.title),
+                cx,
+            );
+            return;
+        }
         let target = if to_parent {
             match self.store.parent_of(&tab.id) {
                 Some(parent) => parent.clone(),
@@ -849,21 +878,8 @@ impl Desk {
     }
 
     pub(crate) fn stop_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(tab) = self.selected_tab().cloned() else {
-            return;
-        };
-        match &self.backend {
-            Backend::Live(client) if client.is_read_only() => {
-                self.show_toast("read-only session: stop not sent".into(), cx);
-            }
-            Backend::Live(client) => {
-                let client = client.clone();
-                let label = format!("stop -> {}", tab.title);
-                streams::spawn_action(label, self.emit.clone(), move || {
-                    client.cancel(&tab.id).map_err(|e| e.to_string())
-                });
-            }
-            Backend::Mock => self.show_toast("demo data: nothing to stop".into(), cx),
+        if let Some(id) = self.selected.clone() {
+            self.stop_tab(&id, cx);
         }
     }
 
@@ -1002,6 +1018,7 @@ impl Desk {
                 }
             }
             PaletteAction::Quit => cx.quit(),
+            PaletteAction::Control(control) => self.run_control(control, window, cx),
             PaletteAction::SwitchTransport(transport) => {
                 self.post_tab_action("switch-transport", cx, move |client, tab| {
                     client.switch_transport(tab, transport, false)
@@ -1048,7 +1065,11 @@ impl Desk {
             items.push(PaletteItem {
                 kind: "tab",
                 label: tab.title.clone(),
-                detail: format!("{ws} · {} · {}", tab.driver.badge(), tab.transport.label()),
+                detail: [ws, tab.driver.badge(), &tab.transport.label()]
+                    .into_iter()
+                    .filter(|p| !p.is_empty())
+                    .collect::<Vec<_>>()
+                    .join(" \u{00B7} "),
                 action: PaletteAction::Tab(tab.id.clone()),
             });
         }
@@ -1066,7 +1087,73 @@ impl Desk {
             detail: detail.into(),
             action,
         };
+        let ctl = |label: &str, detail: &str, control| {
+            cmd(label, detail, PaletteAction::Control(control))
+        };
+        items.push(ctl(
+            "New tab",
+            "Ctrl+T",
+            Control::NewTab {
+                workspace_id: self.selected_workspace(),
+            },
+        ));
+        items.push(ctl("New workspace", "Ctrl+Shift+N", Control::NewWorkspace));
+        let prunable = self.prunable_count();
+        if prunable > 0 {
+            items.push(ctl(
+                "Prune exited",
+                &format!("closes {prunable} exited"),
+                Control::PruneExited,
+            ));
+        }
         if let Some(tab) = self.selected_tab() {
+            let id = tab.id.clone();
+            if tab.status == hrn_desk_core::protocol::TabStatus::Working && self.can_interrupt(tab)
+            {
+                items.push(ctl("Stop", &tab.title, Control::StopTab(id.clone())));
+            }
+            items.push(ctl("Rename tab", "F2", Control::RenameTab(id.clone())));
+            items.push(ctl(
+                "Restart tab",
+                "resume in place",
+                Control::RestartTab(id.clone()),
+            ));
+            items.push(ctl("Close tab", &tab.title, Control::CloseTab(id.clone())));
+            if tab.has_pty() {
+                items.push(ctl(
+                    "Toggle Transcript/Terminal",
+                    "Ctrl+`",
+                    Control::ToggleView(id),
+                ));
+            }
+        }
+        if let Some(ws) = self
+            .selected_workspace()
+            .and_then(|id| self.store.workspace(&id))
+        {
+            let (sub, _) = self.subdirector_action(&ws.id);
+            items.push(ctl(
+                sub.label(),
+                &ws.name,
+                Control::SubDirector(ws.id.clone()),
+            ));
+            items.push(ctl(
+                "Rename workspace",
+                &ws.name,
+                Control::RenameWorkspace(ws.id.clone()),
+            ));
+            items.push(ctl(
+                "Close workspace",
+                &ws.name,
+                Control::CloseWorkspace(ws.id.clone()),
+            ));
+        }
+        // Transport, compact and mode routes arrived with the structured-events daemon.
+        let structured_daemon = self
+            .store
+            .caps
+            .has(hrn_desk_core::protocol::CAP_TAB_EVENTS_SSE);
+        if let Some(tab) = self.selected_tab().filter(|_| structured_daemon) {
             let caps = tab.capabilities.clone().unwrap_or_default();
             if tab.is_structured() && caps.switch_to_pty {
                 items.push(cmd(
@@ -1078,7 +1165,7 @@ impl Desk {
             if tab.transport.is_pty() {
                 items.push(cmd(
                     "Switch transport: structured",
-                    "hrn_acp, needs a W3+ daemon",
+                    "hrn_acp",
                     PaletteAction::SwitchTransport(TabTransport::Structured {
                         protocol: StructuredProtocol::HrnAcp,
                     }),
@@ -1133,6 +1220,7 @@ impl Desk {
                 let query = input.read(cx).text().to_owned();
                 let count = desk.palette_items(&query).len();
                 match event {
+                    InputEvent::Tab { .. } => {}
                     InputEvent::Changed => {
                         if let Some(p) = desk.palette.as_mut() {
                             p.selected = 0;
@@ -1252,6 +1340,8 @@ impl Desk {
 
     pub fn register_actions<E: InteractiveElement>(&self, el: E, cx: &mut Context<Self>) -> E {
         el.on_action(cx.listener(|desk, _: &TogglePalette, window, cx| {
+            desk.modal = None;
+            desk.menu = None;
             if desk.palette.take().is_some() {
                 window.focus(&desk.focus);
                 cx.notify();
@@ -1265,6 +1355,8 @@ impl Desk {
             cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
         )
         .on_action(cx.listener(|desk, _: &Dismiss, window, cx| {
+            desk.modal = None;
+            desk.menu = None;
             desk.palette = None;
             desk.toast = None;
             window.focus(&desk.focus);
@@ -1297,6 +1389,18 @@ impl Desk {
             window.focus(&desk.composer.focus_handle(cx));
         }))
         .on_action(|_: &Quit, _, cx| cx.quit())
+        .on_action(cx.listener(|desk, _: &NewTab, window, cx| {
+            let workspace_id = desk.selected_workspace();
+            desk.run_control(Control::NewTab { workspace_id }, window, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &NewWorkspace, window, cx| {
+            desk.run_control(Control::NewWorkspace, window, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &RenameTab, window, cx| {
+            if let Some(id) = desk.selected.clone() {
+                desk.run_control(Control::RenameTab(id), window, cx);
+            }
+        }))
         .on_action(cx.listener(|d, _: &Ws1, _, cx| d.jump_workspace(0, cx)))
         .on_action(cx.listener(|d, _: &Ws2, _, cx| d.jump_workspace(1, cx)))
         .on_action(cx.listener(|d, _: &Ws3, _, cx| d.jump_workspace(2, cx)))
