@@ -2133,7 +2133,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/hrn-rs/gpui-hrn?tag=v0.2.2-hrn.1#fc4875ae75294106b2dba2dd372e7f41eadb6a33"
+source = "git+https://github.com/hrn-rs/gpui-hrn?tag=v0.2.2-hrn.2#f25d20c81901ca83790ce99f9c2ff8e816dc5482"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
