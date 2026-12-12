@@ -13,7 +13,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
 };
 
-use crate::theme::{W1, W4, ink};
+use crate::theme::{W1, W4, ink, white};
 
 /// Height of one wrapped input line.
 pub const LINE_H: f32 = 22.;
@@ -57,7 +57,13 @@ pub struct TextInput {
     text: String,
     /// Byte offset of the caret.
     caret: usize,
+    /// Byte offset of the other end of the selection; equal to `caret` when nothing is selected.
+    anchor: usize,
     marked: Option<String>,
+    undo: Vec<Snapshot>,
+    redo: Vec<Snapshot>,
+    /// The last edit was typing, so further typing joins its undo step.
+    typing: bool,
     placeholder: SharedString,
     multiline: bool,
     bounds: Option<Bounds<Pixels>>,
@@ -65,6 +71,14 @@ pub struct TextInput {
     /// Height of the wrapped content as last laid out.
     content_height: Rc<Cell<f32>>,
 }
+
+struct Snapshot {
+    text: String,
+    caret: usize,
+    anchor: usize,
+}
+
+const UNDO_LIMIT: usize = 200;
 
 impl EventEmitter<InputEvent> for TextInput {}
 
@@ -89,13 +103,71 @@ fn byte_to_utf16(s: &str, byte: usize) -> usize {
     s[..byte.min(s.len())].encode_utf16().count()
 }
 
+fn prev_char(s: &str, at: usize) -> usize {
+    s[..at].char_indices().next_back().map_or(0, |(i, _)| i)
+}
+
+fn next_char(s: &str, at: usize) -> usize {
+    s[at..].chars().next().map_or(at, |c| at + c.len_utf8())
+}
+
+fn char_class(c: char) -> u8 {
+    if c.is_whitespace() {
+        0
+    } else if c.is_alphanumeric() || c == '_' {
+        1
+    } else {
+        2
+    }
+}
+
+/// Start of the word before `at`: skips whitespace, then one run of word or punctuation chars.
+fn prev_word(s: &str, at: usize) -> usize {
+    let mut chars = s[..at]
+        .char_indices()
+        .rev()
+        .skip_while(|(_, c)| c.is_whitespace());
+    let Some((mut start, first)) = chars.next() else {
+        return 0;
+    };
+    for (i, c) in chars {
+        if char_class(c) != char_class(first) {
+            break;
+        }
+        start = i;
+    }
+    start
+}
+
+/// End of the word after `at`, mirroring [`prev_word`].
+fn next_word(s: &str, at: usize) -> usize {
+    let mut chars = s[at..]
+        .char_indices()
+        .skip_while(|(_, c)| c.is_whitespace());
+    let Some((i, first)) = chars.next() else {
+        return s.len();
+    };
+    let mut end = at + i + first.len_utf8();
+    for (i, c) in chars {
+        if char_class(c) != char_class(first) {
+            break;
+        }
+        end = at + i + c.len_utf8();
+    }
+    end
+}
+
 impl TextInput {
     pub fn new(placeholder: &str, multiline: bool, cx: &mut Context<Self>) -> Self {
         Self {
             focus: cx.focus_handle(),
             text: String::new(),
             caret: 0,
+            anchor: 0,
             marked: None,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            typing: false,
             placeholder: placeholder.to_owned().into(),
             multiline,
             bounds: None,
@@ -117,10 +189,15 @@ impl TextInput {
         &self.text
     }
 
+    /// Replaces the whole text, as a fresh start with nothing to undo.
     pub fn set_text(&mut self, text: &str, cx: &mut Context<Self>) {
         text.clone_into(&mut self.text);
         self.caret = self.text.len();
+        self.anchor = self.caret;
         self.marked = None;
+        self.undo.clear();
+        self.redo.clear();
+        self.typing = false;
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -129,30 +206,96 @@ impl TextInput {
         self.placeholder = placeholder.into();
     }
 
-    fn insert(&mut self, s: &str, cx: &mut Context<Self>) {
-        self.text.insert_str(self.caret, s);
-        self.caret += s.len();
+    fn selection(&self) -> Range<usize> {
+        self.caret.min(self.anchor)..self.caret.max(self.anchor)
+    }
+
+    fn selected_text(&self) -> &str {
+        &self.text[self.selection()]
+    }
+
+    fn move_to(&mut self, at: usize, extend: bool) {
+        self.caret = at;
+        if !extend {
+            self.anchor = at;
+        }
+        self.typing = false;
+    }
+
+    fn snapshot(&self) -> Snapshot {
+        Snapshot {
+            text: self.text.clone(),
+            caret: self.caret,
+            anchor: self.anchor,
+        }
+    }
+
+    fn restore(&mut self, snapshot: Snapshot, cx: &mut Context<Self>) {
+        self.text = snapshot.text;
+        self.caret = snapshot.caret;
+        self.anchor = snapshot.anchor;
+        self.typing = false;
+        cx.emit(InputEvent::Changed);
+    }
+
+    /// Puts `s` in place of `range` and the caret after it. Typed text joins the previous
+    /// typing into one undo step.
+    fn replace(&mut self, range: Range<usize>, s: &str, typed: bool, cx: &mut Context<Self>) {
+        if range.is_empty() && s.is_empty() {
+            return;
+        }
+        if !(typed && self.typing && range.is_empty()) {
+            if self.undo.len() == UNDO_LIMIT {
+                self.undo.remove(0);
+            }
+            self.undo.push(self.snapshot());
+        }
+        self.redo.clear();
+        self.text.replace_range(range.clone(), s);
+        self.caret = range.start + s.len();
+        self.anchor = self.caret;
+        self.typing = typed;
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
 
-    fn prev_boundary(&self) -> usize {
-        self.text[..self.caret]
-            .char_indices()
-            .next_back()
-            .map_or(0, |(i, _)| i)
+    fn insert(&mut self, s: &str, cx: &mut Context<Self>) {
+        self.replace(self.selection(), s, false, cx);
     }
 
-    fn next_boundary(&self) -> usize {
-        self.text[self.caret..]
-            .chars()
-            .next()
-            .map_or(self.caret, |c| self.caret + c.len_utf8())
+    fn undo(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.undo.pop() {
+            self.redo.push(self.snapshot());
+            self.restore(snapshot, cx);
+        }
     }
 
-    fn word_start(&self) -> usize {
-        let head = self.text[..self.caret].trim_end();
-        head.rfind(char::is_whitespace).map_or(0, |i| i + 1)
+    fn redo(&mut self, cx: &mut Context<Self>) {
+        if let Some(snapshot) = self.redo.pop() {
+            self.undo.push(self.snapshot());
+            self.restore(snapshot, cx);
+        }
+    }
+
+    /// Deletes the selection, or the span from the caret to `to` when nothing is selected.
+    fn delete_toward(&mut self, to: usize, cx: &mut Context<Self>) {
+        let range = if self.caret != self.anchor {
+            self.selection()
+        } else {
+            self.caret.min(to)..self.caret.max(to)
+        };
+        self.replace(range, "", false, cx);
+    }
+
+    fn paste(&mut self, cx: &mut Context<Self>) {
+        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+            let text = if self.multiline {
+                text.replace("\r\n", "\n")
+            } else {
+                text.replace(['\r', '\n'], " ")
+            };
+            self.insert(&text, cx);
+        }
     }
 
     fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
@@ -161,6 +304,8 @@ impl TextInput {
         }
         let ks = &event.keystroke;
         let m = ks.modifiers;
+        let word = m.control;
+        let has_selection = self.caret != self.anchor;
         let mut handled = true;
         match ks.key.as_str() {
             "enter" if m.shift && self.multiline => self.insert("\n", cx),
@@ -172,41 +317,64 @@ impl TextInput {
             "up" => cx.emit(InputEvent::Up),
             "down" => cx.emit(InputEvent::Down),
             "backspace" => {
-                let start = if m.control {
-                    self.word_start()
+                let to = if word {
+                    prev_word(&self.text, self.caret)
                 } else {
-                    self.prev_boundary()
+                    prev_char(&self.text, self.caret)
                 };
-                if start < self.caret {
-                    self.text.replace_range(start..self.caret, "");
-                    self.caret = start;
-                    cx.emit(InputEvent::Changed);
-                }
+                self.delete_toward(to, cx);
             }
             "delete" => {
-                let end = self.next_boundary();
-                if end > self.caret {
-                    self.text.replace_range(self.caret..end, "");
-                    cx.emit(InputEvent::Changed);
-                }
+                let to = if word {
+                    next_word(&self.text, self.caret)
+                } else {
+                    next_char(&self.text, self.caret)
+                };
+                self.delete_toward(to, cx);
             }
-            "left" => self.caret = self.prev_boundary(),
-            "right" => self.caret = self.next_boundary(),
-            "home" => self.caret = 0,
-            "end" => self.caret = self.text.len(),
-            "v" if m.control => {
-                if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
-                    let text = if self.multiline {
-                        text.replace("\r\n", "\n")
-                    } else {
-                        text.replace(['\r', '\n'], " ")
-                    };
-                    self.insert(&text, cx);
-                }
+            "left" => {
+                let to = if word {
+                    prev_word(&self.text, self.caret)
+                } else if has_selection && !m.shift {
+                    self.selection().start
+                } else {
+                    prev_char(&self.text, self.caret)
+                };
+                self.move_to(to, m.shift);
             }
+            "right" => {
+                let to = if word {
+                    next_word(&self.text, self.caret)
+                } else if has_selection && !m.shift {
+                    self.selection().end
+                } else {
+                    next_char(&self.text, self.caret)
+                };
+                self.move_to(to, m.shift);
+            }
+            "home" => self.move_to(0, m.shift),
+            "end" => self.move_to(self.text.len(), m.shift),
+            "a" if m.control => {
+                self.anchor = 0;
+                self.move_to(self.text.len(), true);
+            }
+            // With nothing selected Ctrl+C copies the whole text.
             "c" if m.control && !self.text.is_empty() => {
-                cx.write_to_clipboard(ClipboardItem::new_string(self.text.clone()));
+                let copied = if has_selection {
+                    self.selected_text()
+                } else {
+                    &self.text
+                };
+                cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
             }
+            "x" if m.control && has_selection => {
+                cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text().to_owned()));
+                self.insert("", cx);
+            }
+            "v" if m.control => self.paste(cx),
+            "z" if m.control && m.shift => self.redo(cx),
+            "z" if m.control => self.undo(cx),
+            "y" if m.control => self.redo(cx),
             _ => handled = false,
         }
         if handled {
@@ -232,20 +400,34 @@ impl Render for TextInput {
                 ..text_style.to_run(placeholder.len())
             };
             (placeholder, 0, vec![run])
+        } else if marked.is_empty() {
+            let selection = self.selection();
+            let runs = vec![
+                text_style.to_run(selection.start),
+                TextRun {
+                    background_color: Some(white(0.22)),
+                    ..text_style.to_run(selection.len())
+                },
+                text_style.to_run(self.text.len() - selection.end),
+            ]
+            .into_iter()
+            .filter(|r| r.len > 0)
+            .collect();
+            (self.text.clone(), caret_at, runs)
         } else {
             let (before, after) = self.text.split_at(caret_at);
-            let mut runs = vec![text_style.to_run(before.len())];
-            if !marked.is_empty() {
-                runs.push(TextRun {
+            let mut runs = vec![
+                text_style.to_run(before.len()),
+                TextRun {
                     underline: Some(UnderlineStyle {
                         thickness: px(1.),
                         color: None,
                         wavy: false,
                     }),
                     ..text_style.to_run(marked.len())
-                });
-            }
-            runs.push(text_style.to_run(after.len()));
+                },
+                text_style.to_run(after.len()),
+            ];
             runs.retain(|r| r.len > 0);
             (
                 format!("{before}{marked}{after}"),
@@ -424,10 +606,11 @@ impl gpui::EntityInputHandler for TextInput {
         _: &mut Window,
         _: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
-        let at = byte_to_utf16(&self.text, self.caret);
+        let selection = self.selection();
         Some(UTF16Selection {
-            range: at..at,
-            reversed: false,
+            range: byte_to_utf16(&self.text, selection.start)
+                ..byte_to_utf16(&self.text, selection.end),
+            reversed: self.caret < self.anchor,
         })
     }
 
@@ -455,7 +638,7 @@ impl gpui::EntityInputHandler for TextInput {
             .filter(|c| !c.is_control() || (*c == '\n' && self.multiline))
             .collect();
         if !text.is_empty() {
-            self.insert(&text, cx);
+            self.replace(self.selection(), &text, true, cx);
         }
         cx.notify();
     }
@@ -468,6 +651,9 @@ impl gpui::EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.marked.is_none() && self.caret != self.anchor {
+            self.insert("", cx);
+        }
         self.marked = (!new_text.is_empty()).then(|| new_text.to_owned());
         cx.notify();
     }
@@ -591,5 +777,92 @@ mod tests {
         assert_eq!(utf16_to_byte(s, 1), 2);
         assert_eq!(utf16_to_byte(s, 3), 6);
         assert_eq!(utf16_to_byte(s, 9), s.len());
+    }
+
+    #[test]
+    fn word_moves_skip_space_then_one_run_in_any_script() {
+        let s = "say привет, мир  now";
+        let comma = s.find(',').unwrap();
+        assert_eq!(prev_word(s, s.len()), s.len() - 3);
+        assert_eq!(prev_word(s, s.find("now").unwrap()), s.find("мир").unwrap());
+        assert_eq!(prev_word(s, comma + 1), comma);
+        assert_eq!(prev_word(s, comma), s.find("привет").unwrap());
+        assert_eq!(prev_word(s, 2), 0);
+        assert_eq!(prev_word("   ", 3), 0);
+        assert_eq!(next_word(s, 0), 3);
+        assert_eq!(next_word(s, 3), comma);
+        assert_eq!(next_word(s, comma), comma + 1);
+        assert_eq!(
+            next_word(s, s.find("мир").unwrap() + 2),
+            s.find("  now").unwrap()
+        );
+        assert_eq!(next_word("a  ", 1), 3);
+    }
+
+    fn state(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> (String, String) {
+        input.read_with(cx, |i, _| (i.text.clone(), i.selected_text().to_owned()))
+    }
+
+    #[gpui::test]
+    fn ctrl_shortcuts_select_copy_cut_paste_and_undo(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        cx.simulate_input("hello world");
+        cx.simulate_keystrokes("ctrl-a");
+        assert_eq!(state(&input, cx).1, "hello world");
+
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("hello world")
+        );
+
+        cx.simulate_keystrokes("end ctrl-shift-left ctrl-x");
+        assert_eq!(state(&input, cx), ("hello ".into(), "".into()));
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("world")
+        );
+
+        cx.simulate_keystrokes("home ctrl-v");
+        assert_eq!(state(&input, cx).0, "worldhello ");
+
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(state(&input, cx).0, "hello ");
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(state(&input, cx).0, "hello world");
+        cx.simulate_keystrokes("ctrl-y");
+        assert_eq!(state(&input, cx).0, "hello ");
+        cx.simulate_keystrokes("ctrl-shift-z");
+        assert_eq!(state(&input, cx).0, "worldhello ");
+    }
+
+    #[gpui::test]
+    fn typing_is_one_undo_step_and_replaces_the_selection(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        cx.simulate_input("привет мир");
+        cx.simulate_keystrokes("ctrl-shift-left");
+        assert_eq!(state(&input, cx).1, "мир");
+        cx.simulate_input("всем");
+        assert_eq!(state(&input, cx), ("привет всем".into(), "".into()));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(state(&input, cx), ("привет мир".into(), "мир".into()));
+        cx.simulate_keystrokes("ctrl-z");
+        assert_eq!(state(&input, cx).0, "");
+    }
+
+    #[gpui::test]
+    fn ctrl_word_moves_and_deletes(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        cx.simulate_input("alpha beta gamma");
+        cx.simulate_keystrokes("ctrl-backspace");
+        assert_eq!(state(&input, cx).0, "alpha beta ");
+        cx.simulate_keystrokes("ctrl-left ctrl-left right ctrl-shift-right");
+        assert_eq!(state(&input, cx).1, "lpha");
+        cx.simulate_keystrokes("left");
+        assert_eq!(input.read_with(cx, |i, _| i.caret), 1);
+        cx.simulate_keystrokes("ctrl-delete");
+        assert_eq!(state(&input, cx).0, "a beta ");
+        cx.simulate_keystrokes("ctrl-right shift-end backspace");
+        assert_eq!(state(&input, cx).0, "a beta");
     }
 }
