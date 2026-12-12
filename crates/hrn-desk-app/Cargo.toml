@@ -18,5 +18,8 @@ serde_json.workspace = true
 futures.workspace = true
 chrono.workspace = true
 
+[dev-dependencies]
+gpui = { workspace = true, features = ["test-support"] }
+
 [lints]
 workspace = true

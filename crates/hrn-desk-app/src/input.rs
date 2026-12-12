@@ -1,17 +1,42 @@
 //! Plain-text input used by the composer and the palette. Text arrives through the platform
 //! input handler, so keyboard layouts and IME composition work; editing keys are handled here.
 
+use std::cell::Cell;
 use std::ops::Range;
+use std::rc::Rc;
 
-use gpui::prelude::FluentBuilder;
 use gpui::{
     App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
     EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement,
     IntoElement, KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels, Point, Render,
-    SharedString, Style, Styled, UTF16Selection, Window, div, px, relative,
+    ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled, StyledText, TextRun,
+    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
 };
 
 use crate::theme::{W1, W4, ink};
+
+/// Height of one wrapped input line.
+pub const LINE_H: f32 = 22.;
+/// The composer grows to this many lines, then scrolls.
+pub const MAX_LINES: usize = 9;
+const CARET_H: f32 = 18.;
+
+/// Visible height for wrapped content `content` px tall, capped at `max_lines`.
+pub fn visible_height(content: f32, max_lines: usize) -> f32 {
+    content.clamp(LINE_H, LINE_H * max_lines as f32)
+}
+
+/// Scroll distance from the top that keeps `top..bottom` of the content inside a viewport
+/// `viewport` px tall that currently starts `scroll` px down.
+pub fn reveal(scroll: f32, viewport: f32, top: f32, bottom: f32) -> f32 {
+    if top < scroll {
+        top
+    } else if bottom > scroll + viewport {
+        bottom - viewport
+    } else {
+        scroll
+    }
+}
 
 pub enum InputEvent {
     Submit { to_parent: bool },
@@ -30,6 +55,9 @@ pub struct TextInput {
     placeholder: SharedString,
     multiline: bool,
     bounds: Option<Bounds<Pixels>>,
+    scroll: ScrollHandle,
+    /// Height of the wrapped content as last laid out.
+    content_height: Rc<Cell<f32>>,
 }
 
 impl EventEmitter<InputEvent> for TextInput {}
@@ -65,7 +93,18 @@ impl TextInput {
             placeholder: placeholder.to_owned().into(),
             multiline,
             bounds: None,
+            scroll: ScrollHandle::new(),
+            content_height: Rc::new(Cell::new(LINE_H)),
         }
+    }
+
+    fn max_lines(&self) -> usize {
+        if self.multiline { MAX_LINES } else { 1 }
+    }
+
+    /// How much taller than one line the input currently draws.
+    pub fn extra_height(&self) -> f32 {
+        visible_height(self.content_height.get(), self.max_lines()) - LINE_H
     }
 
     pub fn text(&self) -> &str {
@@ -173,10 +212,46 @@ impl TextInput {
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let focused = self.focus.is_focused(window);
-        let caret_on = focused;
-        let (before, after) = self.text.split_at(self.caret.min(self.text.len()));
-        let empty = self.text.is_empty() && self.marked.is_none();
+        let caret_at = self.caret.min(self.text.len());
         let marked = self.marked.clone().unwrap_or_default();
+        let empty = self.text.is_empty() && marked.is_empty();
+        let text_style = window.text_style();
+
+        // One wrapped text for everything typed, so long lines break inside the input.
+        let (shown, caret_ix, runs) = if empty {
+            let placeholder = self.placeholder.to_string();
+            let run = TextRun {
+                color: ink(W4),
+                ..text_style.to_run(placeholder.len())
+            };
+            (placeholder, 0, vec![run])
+        } else {
+            let (before, after) = self.text.split_at(caret_at);
+            let mut runs = vec![text_style.to_run(before.len())];
+            if !marked.is_empty() {
+                runs.push(TextRun {
+                    underline: Some(UnderlineStyle {
+                        thickness: px(1.),
+                        color: None,
+                        wavy: false,
+                    }),
+                    ..text_style.to_run(marked.len())
+                });
+            }
+            runs.push(text_style.to_run(after.len()));
+            runs.retain(|r| r.len > 0);
+            (
+                format!("{before}{marked}{after}"),
+                before.len() + marked.len(),
+                runs,
+            )
+        };
+        let text = StyledText::new(shown).with_runs(runs);
+        let layout = text.layout().clone();
+        let scroll = self.scroll.clone();
+        let content_height = self.content_height.clone();
+        let max_h = LINE_H * self.max_lines() as f32;
+
         div()
             .id("text-input")
             .key_context(if self.multiline {
@@ -196,39 +271,56 @@ impl Render for TextInput {
             .child(InputHandlerHost { view: cx.entity() })
             .child(
                 div()
+                    .id("text-input-scroll")
                     .w_full()
-                    .text_color(ink(W1))
-                    .when(empty, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .child(caret(caret_on))
-                                .child(div().text_color(ink(W4)).child(self.placeholder.clone())),
-                        )
-                    })
-                    .when(!empty, |d| {
-                        d.child(
-                            div()
-                                .flex()
-                                .flex_wrap()
-                                .child(before.to_owned())
-                                .when(!marked.is_empty(), |d| {
-                                    d.child(div().underline().child(marked.clone()))
-                                })
-                                .child(caret(caret_on))
-                                .child(after.to_owned()),
-                        )
-                    }),
+                    .max_h(px(max_h))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .child(
+                        div()
+                            .relative()
+                            .w_full()
+                            .line_height(px(LINE_H))
+                            .text_color(ink(W1))
+                            .child(text)
+                            .child(
+                                canvas(
+                                    move |bounds, window, _| {
+                                        content_height.set(f32::from(bounds.size.height));
+                                        let at = layout
+                                            .position_for_index(caret_ix)
+                                            .unwrap_or(bounds.origin);
+                                        // Keep the caret line inside the scrolled viewport.
+                                        let top = f32::from(at.y - bounds.origin.y);
+                                        let viewport = f32::from(scroll.bounds().size.height);
+                                        let current = -f32::from(scroll.offset().y);
+                                        if focused && viewport > 0. {
+                                            let wanted =
+                                                reveal(current, viewport, top, top + LINE_H);
+                                            if (wanted - current).abs() >= 0.5 {
+                                                scroll.set_offset(point(px(0.), px(-wanted)));
+                                                window.request_animation_frame();
+                                            }
+                                        }
+                                        at + point(px(0.), px((LINE_H - CARET_H) / 2.))
+                                    },
+                                    move |_, at, window, _| {
+                                        if focused {
+                                            window.paint_quad(fill(
+                                                Bounds::new(at, size(px(1.5), px(CARET_H))),
+                                                ink(W1),
+                                            ));
+                                        }
+                                    },
+                                )
+                                .absolute()
+                                .top_0()
+                                .left_0()
+                                .size_full(),
+                            ),
+                    ),
             )
     }
-}
-
-fn caret(on: bool) -> impl IntoElement {
-    div()
-        .w(px(1.5))
-        .h(px(18.))
-        .mx(px(0.5))
-        .when(on, |d| d.bg(ink(W1)))
 }
 
 /// Zero-size element that registers the platform input handler while focused.
@@ -400,6 +492,90 @@ impl gpui::EntityInputHandler for TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+
+    #[test]
+    fn height_grows_by_line_then_caps() {
+        assert_eq!(visible_height(0., MAX_LINES), LINE_H);
+        assert_eq!(visible_height(LINE_H * 3., MAX_LINES), LINE_H * 3.);
+        assert_eq!(
+            visible_height(LINE_H * 40., MAX_LINES),
+            LINE_H * MAX_LINES as f32
+        );
+        assert_eq!(visible_height(LINE_H * 4., 1), LINE_H);
+    }
+
+    #[test]
+    fn reveal_scrolls_only_as_far_as_the_caret_needs() {
+        // Caret below the viewport: bring its line to the bottom edge.
+        assert_eq!(reveal(0., 198., 300., 322.), 124.);
+        // Above: bring it to the top.
+        assert_eq!(reveal(124., 198., 44., 66.), 44.);
+        // Already visible: stay.
+        assert_eq!(reveal(124., 198., 200., 222.), 124.);
+    }
+
+    struct Host(Entity<TextInput>);
+
+    impl Render for Host {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            div().w(px(240.)).text_size(px(14.)).child(self.0.clone())
+        }
+    }
+
+    fn composer(cx: &mut TestAppContext) -> (Entity<TextInput>, &mut VisualTestContext) {
+        let (host, cx) =
+            cx.add_window_view(|_, cx| Host(cx.new(|cx| TextInput::new("Message", true, cx))));
+        let input = cx.read(|cx| host.read(cx).0.clone());
+        cx.update(|window, cx| window.focus(&input.focus_handle(cx)));
+        (input, cx)
+    }
+
+    fn type_text(input: &Entity<TextInput>, text: &str, cx: &mut VisualTestContext) {
+        input.update(cx, |input, cx| input.insert(text, cx));
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn long_input_wraps_inside_its_width_and_grows(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        type_text(&input, "short", cx);
+        assert_eq!(input.read_with(cx, |i, _| i.extra_height()), 0.);
+
+        let words = "wrap these words inside the composer instead of running off ".repeat(2);
+        type_text(&input, &words, cx);
+        let (content, bounds) = input.read_with(cx, |i, _| (i.content_height.get(), i.bounds));
+        assert!(
+            content >= LINE_H * 3.,
+            "expected wrapped lines, got {content}px"
+        );
+        let bounds = bounds.unwrap();
+        assert!(
+            bounds.size.width <= px(240.),
+            "input widened to {:?}",
+            bounds.size
+        );
+        let extra = input.read_with(cx, |i, _| i.extra_height());
+        assert_eq!(extra, content - LINE_H);
+    }
+
+    #[gpui::test]
+    fn tall_input_stops_growing_and_scrolls_to_the_caret(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        type_text(&input, &"line\n".repeat(30), cx);
+        cx.run_until_parked();
+        let (content, extra, offset) = input.read_with(cx, |i, _| {
+            (
+                i.content_height.get(),
+                i.extra_height(),
+                i.scroll.offset().y,
+            )
+        });
+        assert!(content > LINE_H * MAX_LINES as f32);
+        assert_eq!(extra, LINE_H * (MAX_LINES - 1) as f32);
+        // The caret sits on the last line, so the view scrolled to the end.
+        assert_eq!(-f32::from(offset), content - LINE_H * MAX_LINES as f32);
+    }
 
     #[test]
     fn utf16_offsets_round_trip_through_cyrillic_and_astral() {

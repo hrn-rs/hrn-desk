@@ -20,9 +20,10 @@ use crate::theme::{
 const COMPOSER_HEIGHT: f32 = 112.;
 const TRAY_HEIGHT: f32 = 112.;
 
-/// Space under the last feed row: the composer, its 18 px offset and some air.
-fn feed_bottom_inset(tray: bool) -> f32 {
-    COMPOSER_HEIGHT + 30. + if tray { TRAY_HEIGHT + 12. } else { 0. }
+/// Space under the last feed row: the composer as tall as it has grown, its 18 px offset
+/// and some air.
+fn feed_bottom_inset(tray: bool, composer_extra: f32) -> f32 {
+    COMPOSER_HEIGHT + composer_extra + 30. + if tray { TRAY_HEIGHT + 12. } else { 0. }
 }
 
 fn status_level(tab: &TabDto) -> f32 {
@@ -737,8 +738,6 @@ impl Desk {
                         div()
                             .px(px(18.))
                             .text_size(px(14.))
-                            .min_h(px(24.))
-                            .max_h(px(180.))
                             .child(self.composer.clone()),
                     )
                     .child(
@@ -852,7 +851,10 @@ impl Desk {
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(20. + COMPOSER_HEIGHT + 12.))
+            .bottom(px(20.
+                + COMPOSER_HEIGHT
+                + self.composer.read(cx).extra_height()
+                + 12.))
             .flex()
             .justify_center()
             .px(px(24.))
@@ -1081,7 +1083,10 @@ impl Render for Desk {
                 .child(
                     list(self.list.clone(), cx.processor(Self::render_row))
                         .size_full()
-                        .pb(px(feed_bottom_inset(tray.is_some()))),
+                        .pb(px(feed_bottom_inset(
+                            tray.is_some(),
+                            self.composer.read(cx).extra_height(),
+                        ))),
                 )
                 .into_any_element(),
         };
@@ -1167,8 +1172,12 @@ mod tests {
 
     #[test]
     fn feed_inset_clears_the_composer_and_tray() {
-        assert!(feed_bottom_inset(false) >= COMPOSER_HEIGHT + 18.);
-        assert!(feed_bottom_inset(true) >= feed_bottom_inset(false) + TRAY_HEIGHT);
+        assert!(feed_bottom_inset(false, 0.) >= COMPOSER_HEIGHT + 18.);
+        assert!(feed_bottom_inset(true, 0.) >= feed_bottom_inset(false, 0.) + TRAY_HEIGHT);
+        assert_eq!(
+            feed_bottom_inset(false, 44.),
+            feed_bottom_inset(false, 0.) + 44.
+        );
     }
 
     #[test]
