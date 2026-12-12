@@ -82,6 +82,11 @@ pub fn ambient() -> Div {
         )
 }
 
+/// Dims the whole window under a modal or the palette.
+pub fn scrim() -> Hsla {
+    hsla(0., 0., 0., 0.45)
+}
+
 /// Rail surface, a touch denser than the base.
 pub fn rail_fill() -> Hsla {
     slate(0.08, 0.42)
