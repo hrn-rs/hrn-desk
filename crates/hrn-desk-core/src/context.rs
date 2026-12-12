@@ -38,12 +38,25 @@ pub fn indicator(
     turns: &[Turn],
     model_table: Option<u64>,
 ) -> Option<(u64, Option<u64>)> {
-    let window = timeline.and_then(|t| t.context_window).or(model_table);
-    if let Some(used) = timeline.and_then(|t| t.context_used) {
-        return Some((used, window));
+    let reported = timeline.and_then(|t| t.context_window);
+    let used = match timeline.and_then(|t| t.context_used) {
+        Some(used) => used,
+        None => Some(turns.iter().rev().find_map(|t| t.usage)?.prompt_tokens).filter(|&n| n > 0)?,
+    };
+    let window = reported.or_else(|| model_table.and_then(|table| table_window(table, used)));
+    Some((used, window))
+}
+
+/// The table only knows the model family. A Claude session already past 200k is on the
+/// 1M beta; any other guess below the usage is dropped.
+fn table_window(table: u64, used: u64) -> Option<u64> {
+    if used <= table {
+        Some(table)
+    } else if table == CLAUDE_WINDOW && used <= CLAUDE_1M_WINDOW {
+        Some(CLAUDE_1M_WINDOW)
+    } else {
+        None
     }
-    let used = turns.iter().rev().find_map(|t| t.usage)?.prompt_tokens;
-    (used > 0).then_some((used, window))
 }
 
 #[cfg(test)]
@@ -158,6 +171,39 @@ mod tests {
         assert_eq!(
             indicator(Some(&tl), &turns, Some(200_000)),
             Some((7_000, Some(1_000_000)))
+        );
+    }
+
+    #[test]
+    fn table_guess_below_usage_is_promoted_or_dropped() {
+        let turns = |n| {
+            [Turn {
+                usage: Some(Usage {
+                    prompt_tokens: n,
+                    ..Usage::default()
+                }),
+                ..Turn::default()
+            }]
+        };
+        assert_eq!(
+            indicator(None, &turns(253_000), Some(CLAUDE_WINDOW)),
+            Some((253_000, Some(CLAUDE_1M_WINDOW)))
+        );
+        assert_eq!(
+            indicator(None, &turns(1_200_000), Some(GEMINI_WINDOW)),
+            Some((1_200_000, None))
+        );
+        // A window the daemon reported is never second-guessed.
+        let mut tl = Timeline::default();
+        apply(
+            &mut tl,
+            1,
+            serde_json::json!({"type": "llm_call", "model": "m",
+            "context_used": 250_000, "context_window": 200_000}),
+        );
+        assert_eq!(
+            indicator(Some(&tl), &[], Some(CLAUDE_WINDOW)),
+            Some((250_000, Some(200_000)))
         );
     }
 
