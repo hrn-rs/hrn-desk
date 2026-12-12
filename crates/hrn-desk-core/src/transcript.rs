@@ -316,6 +316,7 @@ impl TranscriptBuilder {
                     Item::Diagnostic {
                         severity: DiagnosticSeverity::Error,
                         message,
+                        artifact: None,
                     },
                 );
             }
@@ -708,11 +709,15 @@ fn tool_item(call_id: &str, name: &str, args: &Value) -> Item {
             .map(|(old, new)| unified_diff(old, new, 3))
             .collect::<Vec<_>>()
             .join("\n");
+        let (added, removed) = crate::protocol::diff_line_counts(&diff);
         return Item::Diff {
             call_id: call_id.to_owned(),
             path,
             diff,
             state: DiffState::Proposed,
+            added,
+            removed,
+            artifact: None,
         };
     }
     let todos = match name {

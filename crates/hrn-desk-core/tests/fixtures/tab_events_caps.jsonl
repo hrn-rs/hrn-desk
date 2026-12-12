@@ -1,0 +1,13 @@
+{"tab_id":"tab_7","seq":1,"generation":2,"turn_id":"t1","event":{"type":"turn_start","turn_id":"t1","user_text":"fix it"}}
+{"tab_id":"tab_7","seq":2,"generation":2,"turn_id":"t1","step_id":"s1","event":{"type":"tool_start","call_id":"c1","name":"Edit","arguments":"{\"file_path\":\"src/a.rs\"}"}}
+{"tab_id":"tab_7","seq":3,"generation":2,"turn_id":"t1","step_id":"s1","event":{"type":"tool_update","call_id":"c1","status":"running","title":"Edit src/a.rs","kind":"edit"}}
+{"tab_id":"tab_7","seq":4,"generation":2,"turn_id":"t1","step_id":"s1","event":{"type":"file_diff","call_id":"c1","path":"C:/w/src/a.rs","unified_diff":"@@ -1 +1,2 @@\n-a\n+b\n+c\n","state":"applied","added":2,"removed":1}}
+{"tab_id":"tab_7","seq":5,"generation":2,"turn_id":"t1","step_id":"s1","event":{"type":"tool_update","call_id":"c1","status":"ok"}}
+{"tab_id":"tab_7","seq":6,"generation":2,"turn_id":"t1","step_id":"s1","event":{"type":"tool_done","call_id":"c1","name":"Edit","output":"ok","is_error":false,"duration_ms":41}}
+{"tab_id":"tab_7","seq":7,"generation":2,"turn_id":"t1","step_id":"s2","event":{"type":"tool_start","call_id":"c2","name":"Bash","arguments":"{\"command\":\"cargo test\"}"}}
+{"tab_id":"tab_7","seq":8,"generation":2,"turn_id":"t1","step_id":"s2","event":{"type":"tool_update","call_id":"c2","status":"error","future_field":true}}
+{"tab_id":"tab_7","seq":9,"generation":2,"turn_id":"t1","step_id":"s2","event":{"type":"tool_done","call_id":"c2","name":"Bash","output":"...tail of 2 MB log","is_error":true,"duration_ms":90210,"exit_code":101,"artifact":{"id":"out_c2.txt","bytes":2097152,"mime":"text/plain"}}}
+{"tab_id":"tab_7","seq":10,"generation":2,"turn_id":"t1","step_id":"s2","event":{"type":"file_diff","call_id":"c3","path":"src/b.rs","unified_diff":"--- a/src/b.rs\n+++ b/src/b.rs\n@@ -3,2 +3,2 @@\n-x\n+y\n z\n","state":"proposed"}}
+{"tab_id":"tab_7","seq":11,"generation":2,"turn_id":"t1","event":{"type":"tool_update","call_id":"c4","status":"telepathic"}}
+{"tab_id":"tab_7","seq":12,"generation":2,"turn_id":"t1","event":{"type":"llm_call","model":"claude-opus-5-5","duration_ms":900,"usage":{"prompt_tokens":120000},"context_window":1000000}}
+{"tab_id":"tab_7","seq":13,"generation":2,"turn_id":"t1","event":{"type":"turn_done","turn_id":"t1","text":"done"}}

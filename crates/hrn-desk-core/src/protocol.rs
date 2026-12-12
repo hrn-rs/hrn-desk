@@ -18,6 +18,8 @@ pub struct RunFile {
     /// Absent before W0; such daemons speak protocol 1.
     #[serde(default = "default_protocol_version")]
     pub protocol_version: u32,
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 const fn default_protocol_version() -> u32 {
@@ -33,6 +35,47 @@ pub struct HealthDto {
     pub version: String,
     #[serde(default)]
     pub sessions: u64,
+    /// Additive daemon feature flags; missing on daemons that predate them.
+    #[serde(default)]
+    pub capabilities: Vec<String>,
+}
+
+pub const CAP_FILE_DIFF: &str = "file_diff";
+pub const CAP_TOOL_DURATION: &str = "tool_duration";
+pub const CAP_TOOL_STATUS: &str = "tool_status";
+pub const CAP_PTY_JSONL_TRANSCRIPT: &str = "pty_jsonl_transcript";
+pub const CAP_ARTIFACTS: &str = "artifacts";
+pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
+pub const CAP_CONTEXT_WINDOW: &str = "context_window";
+
+/// Feature flags of the connected daemon. An old daemon advertises none.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DaemonCaps(std::collections::BTreeSet<String>);
+
+impl DaemonCaps {
+    pub fn from_list(list: &[String]) -> Self {
+        Self(list.iter().map(|s| s.trim().to_owned()).collect())
+    }
+
+    pub fn has(&self, cap: &str) -> bool {
+        self.0.contains(cap)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &str> {
+        self.0.iter().map(String::as_str)
+    }
+
+    /// Whether this tab should get a typed event stream from the daemon.
+    pub fn streams_tab(&self, tab: &TabDto) -> bool {
+        tab.is_structured()
+            || (self.has(CAP_PTY_JSONL_TRANSCRIPT)
+                && tab.transport.is_pty()
+                && matches!(tab.driver, AgentDriverKind::Claude | AgentDriverKind::Agy))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -494,6 +537,62 @@ pub enum DiffState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ToolStatus {
+    Pending,
+    Running,
+    Ok,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+/// `(added, removed)` lines of a unified diff, skipping `---` / `+++` file headers. Same
+/// rule as the daemon's `diff_line_counts`, for diffs that arrive without counts.
+pub fn diff_line_counts(unified_diff: &str) -> (u64, u64) {
+    let (mut added, mut removed) = (0u64, 0u64);
+    let (mut old_left, mut new_left) = (0u64, 0u64);
+    for line in unified_diff.lines() {
+        if old_left == 0 && new_left == 0 {
+            if let Some((o, n)) = hunk_lengths(line) {
+                old_left = o;
+                new_left = n;
+            }
+            continue;
+        }
+        if line.starts_with('+') {
+            added += 1;
+            new_left = new_left.saturating_sub(1);
+        } else if line.starts_with('-') {
+            removed += 1;
+            old_left = old_left.saturating_sub(1);
+        } else if !line.starts_with('\\') {
+            old_left = old_left.saturating_sub(1);
+            new_left = new_left.saturating_sub(1);
+        }
+    }
+    (added, removed)
+}
+
+fn hunk_lengths(line: &str) -> Option<(u64, u64)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let (ranges, _) = rest.split_once(" @@")?;
+    let (old, new) = ranges.split_once(" +")?;
+    let len = |r: &str| r.split_once(',').map_or(Some(1), |(_, n)| n.parse().ok());
+    Some((len(old)?, len(new)?))
+}
+
+/// Same rule the daemon enforces on `/artifacts/{id}`, checked before a request is built.
+pub fn is_valid_artifact_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DiagnosticSeverity {
     Info,
@@ -561,6 +660,18 @@ pub enum TabEvent {
         state: DiffState,
         #[serde(default)]
         artifact: Option<ArtifactRef>,
+        #[serde(default)]
+        added: Option<u64>,
+        #[serde(default)]
+        removed: Option<u64>,
+    },
+    ToolUpdate {
+        call_id: String,
+        status: ToolStatus,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        kind: Option<String>,
     },
     ApprovalRequested {
         request: ApprovalRequest,

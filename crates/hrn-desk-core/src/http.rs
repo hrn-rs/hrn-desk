@@ -9,6 +9,9 @@ use std::time::Duration;
 pub struct HttpResponse {
     pub status: u16,
     pub body: Vec<u8>,
+    pub content_type: Option<String>,
+    /// The body was cut at the caller's byte limit.
+    pub truncated: bool,
 }
 
 #[derive(Debug)]
@@ -40,6 +43,7 @@ pub struct Head {
     pub status: u16,
     pub chunked: bool,
     pub content_length: Option<usize>,
+    pub content_type: Option<String>,
 }
 
 fn connect(addr: &str, timeout: Option<Duration>) -> Result<TcpStream, HttpError> {
@@ -87,6 +91,7 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HttpError> {
         .ok_or_else(|| HttpError::Protocol(format!("bad status line {line:?}")))?;
     let mut chunked = false;
     let mut content_length = None;
+    let mut content_type = None;
     loop {
         line.clear();
         if reader.read_line(&mut line)? == 0 {
@@ -102,6 +107,8 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HttpError> {
                 chunked = value.to_ascii_lowercase().contains("chunked");
             } else if name.eq_ignore_ascii_case("content-length") {
                 content_length = value.parse().ok();
+            } else if name.eq_ignore_ascii_case("content-type") {
+                content_type = Some(value.to_owned());
             }
         }
     }
@@ -109,6 +116,7 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HttpError> {
         status,
         chunked,
         content_length,
+        content_type,
     })
 }
 
@@ -171,27 +179,58 @@ pub fn request(
     path: &str,
     body: Option<&[u8]>,
 ) -> Result<HttpResponse, HttpError> {
-    let mut stream = connect(addr, Some(Duration::from_secs(10)))?;
-    write_request(
-        &mut stream,
-        method,
+    send(
         addr,
-        path,
         token,
+        method,
+        path,
         "application/json",
         body,
-    )?;
+        usize::MAX,
+    )
+}
+
+/// GET that keeps at most `max_bytes` of the body and drops the connection after that.
+pub fn get_bounded(
+    addr: &str,
+    token: &str,
+    path: &str,
+    accept: &str,
+    max_bytes: usize,
+) -> Result<HttpResponse, HttpError> {
+    send(addr, token, "GET", path, accept, None, max_bytes)
+}
+
+fn send(
+    addr: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    accept: &str,
+    body: Option<&[u8]>,
+    max_bytes: usize,
+) -> Result<HttpResponse, HttpError> {
+    let mut stream = connect(addr, Some(Duration::from_secs(10)))?;
+    write_request(&mut stream, method, addr, path, token, accept, body)?;
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;
+    let limit = max_bytes.saturating_add(1) as u64;
     let mut body = Vec::new();
     if head.chunked {
-        ChunkedReader::new(reader).read_to_end(&mut body)?;
+        ChunkedReader::new(reader)
+            .take(limit)
+            .read_to_end(&mut body)?;
     } else if let Some(len) = head.content_length {
-        body.resize(len, 0);
-        reader.read_exact(&mut body)?;
+        reader.take(limit.min(len as u64)).read_to_end(&mut body)?;
+        if body.len() < len.min(max_bytes) {
+            return Err(HttpError::Protocol("short body".into()));
+        }
     } else {
-        reader.read_to_end(&mut body)?;
+        reader.take(limit).read_to_end(&mut body)?;
     }
+    let truncated =
+        body.len() > max_bytes || head.content_length.is_some_and(|len| len > max_bytes);
+    body.truncate(max_bytes);
     if !(200..300).contains(&head.status) {
         return Err(HttpError::Status(
             head.status,
@@ -201,6 +240,8 @@ pub fn request(
     Ok(HttpResponse {
         status: head.status,
         body,
+        content_type: head.content_type,
+        truncated,
     })
 }
 
@@ -356,6 +397,46 @@ mod tests {
                 }
             ]
         );
+    }
+
+    fn serve_once(response: &'static [u8]) -> String {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = sock.write_all(response);
+            // Closing with unread input resets the connection on Windows; let the client hang up.
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = sock.read(&mut buf);
+        });
+        addr
+    }
+
+    #[test]
+    fn bounded_get_cuts_the_body_and_keeps_the_mime() {
+        let addr = serve_once(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/x-diff; charset=utf-8\r\nContent-Length: 10\r\n\r\n0123456789",
+        );
+        let resp = get_bounded(&addr, "t", "/a", "*/*", 4).unwrap();
+        assert_eq!(resp.body, b"0123");
+        assert!(resp.truncated);
+        assert_eq!(
+            resp.content_type.as_deref(),
+            Some("text/x-diff; charset=utf-8")
+        );
+        let addr = serve_once(b"HTTP/1.1 404 Not Found\r\nContent-Length: 7\r\n\r\nunknown");
+        assert!(matches!(
+            get_bounded(&addr, "t", "/a", "*/*", 4),
+            Err(HttpError::Status(404, _))
+        ));
     }
 
     #[test]

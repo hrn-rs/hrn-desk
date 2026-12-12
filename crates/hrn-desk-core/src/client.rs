@@ -7,7 +7,7 @@ use serde::de::DeserializeOwned;
 use crate::http::{self, HttpError};
 use crate::protocol::{
     ApprovalDecision, HealthDto, RunFile, SendPromptRequest, SwitchTransportRequest,
-    TabApproveRequest, TabCommand, TabDto, TabTransport, WorkspaceDto,
+    TabApproveRequest, TabCommand, TabDto, TabTransport, WorkspaceDto, is_valid_artifact_id,
 };
 
 #[derive(Debug)]
@@ -33,6 +33,15 @@ impl From<HttpError> for ClientError {
     fn from(err: HttpError) -> Self {
         Self::Http(err)
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ArtifactBody {
+    pub mime: String,
+    pub text: String,
+    /// Bytes received, at most the requested limit.
+    pub bytes: usize,
+    pub truncated: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -82,6 +91,36 @@ impl Client {
 
     pub fn health(&self) -> Result<HealthDto, ClientError> {
         self.get("/v1/health")
+    }
+
+    /// Full body of a spilled tool output or diff, cut at `max_bytes`.
+    pub fn artifact(
+        &self,
+        tab_id: &str,
+        artifact_id: &str,
+        max_bytes: usize,
+    ) -> Result<ArtifactBody, ClientError> {
+        if !is_valid_artifact_id(artifact_id) || !is_valid_artifact_id(tab_id) {
+            return Err(ClientError::Decode(format!(
+                "refusing artifact path {tab_id}/{artifact_id}"
+            )));
+        }
+        let resp = http::get_bounded(
+            &self.addr,
+            &self.token,
+            &format!("/v1/mux/tabs/{tab_id}/artifacts/{artifact_id}"),
+            "*/*",
+            max_bytes,
+        )?;
+        Ok(ArtifactBody {
+            mime: resp
+                .content_type
+                .map(|c| c.split(';').next().unwrap_or("").trim().to_owned())
+                .unwrap_or_default(),
+            text: String::from_utf8_lossy(&resp.body).into_owned(),
+            bytes: resp.body.len(),
+            truncated: resp.truncated,
+        })
     }
 
     pub fn workspaces(&self) -> Result<Vec<WorkspaceDto>, ClientError> {
@@ -172,6 +211,7 @@ mod tests {
             host_key: String::new(),
             started_at_ms: 0,
             protocol_version: 2,
+            capabilities: Vec::new(),
         };
         let client = Client::new(&run, true);
         assert!(matches!(

@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use crate::client::Client;
+use crate::client::{ArtifactBody, Client};
 use crate::http::{self, SseEvent};
 use crate::protocol::{HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto};
 use crate::store::Turn;
@@ -36,6 +36,11 @@ pub enum CoreMsg {
     ActionDone {
         label: String,
         error: Option<String>,
+    },
+    Artifact {
+        tab_id: String,
+        artifact_id: String,
+        result: Result<ArtifactBody, String>,
     },
     /// Turns rebuilt from the agent's own session log.
     Transcript {
@@ -210,6 +215,37 @@ pub fn spawn_action(
         let error = action().err();
         emit(CoreMsg::ActionDone { label, error });
     });
+}
+
+/// Fetches one artifact body off the UI thread, bounded by `max_bytes`.
+pub fn spawn_artifact_fetch(
+    client: Client,
+    tab_id: String,
+    artifact_id: String,
+    max_bytes: usize,
+    emit: Emit,
+) {
+    let ids = (tab_id.clone(), artifact_id.clone());
+    let worker_emit = emit.clone();
+    let spawned = std::thread::Builder::new()
+        .name(format!("artifact-{artifact_id}"))
+        .spawn(move || {
+            let result = client
+                .artifact(&tab_id, &artifact_id, max_bytes)
+                .map_err(|e| e.to_string());
+            worker_emit(CoreMsg::Artifact {
+                tab_id,
+                artifact_id,
+                result,
+            });
+        });
+    if let Err(err) = spawned {
+        emit(CoreMsg::Artifact {
+            tab_id: ids.0,
+            artifact_id: ids.1,
+            result: Err(err.to_string()),
+        });
+    }
 }
 
 /// Follows a tab's session log on disk and emits its turns whenever it grows.

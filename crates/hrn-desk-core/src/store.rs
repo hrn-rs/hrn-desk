@@ -1,12 +1,14 @@
 //! Normalized client store: `Workspace -> Tab -> Turn -> Step -> Item`, plus the Inbox
 //! projection and the fleet tree. Pure data, no IO, so every rule here is unit tested.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::sync::Arc;
 
+use crate::client::ArtifactBody;
 use crate::protocol::{
-    ApprovalDecision, ApprovalRequest, ChatTurnEntry, DiagnosticSeverity, DiffState, MuxEvent,
-    SubagentStatus, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabRole, TabStatus,
-    TodoPhase, Usage, WorkspaceDto,
+    ApprovalDecision, ApprovalRequest, ArtifactRef, ChatTurnEntry, DaemonCaps, DiagnosticSeverity,
+    DiffState, MuxEvent, SubagentStatus, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabRole,
+    TabStatus, TodoPhase, ToolStatus, Usage, WorkspaceDto, diff_line_counts,
 };
 
 const TOOL_TAIL_BYTES: usize = 4096;
@@ -21,6 +23,35 @@ pub struct ToolCall {
     pub is_error: bool,
     pub duration_ms: Option<u64>,
     pub exit_code: Option<i32>,
+    /// Last `tool_update` status; `None` from daemons that do not send it.
+    pub status: Option<ToolStatus>,
+    pub title: Option<String>,
+    pub kind: Option<String>,
+    /// Full output lives here; `output` is the daemon's preview.
+    pub artifact: Option<ArtifactRef>,
+}
+
+impl ToolCall {
+    pub fn state(&self) -> ToolStatus {
+        if self.done {
+            return if self.is_error || self.exit_code.is_some_and(|c| c != 0) {
+                ToolStatus::Error
+            } else {
+                ToolStatus::Ok
+            };
+        }
+        match self.status {
+            Some(s @ (ToolStatus::Pending | ToolStatus::Running)) => s,
+            _ => ToolStatus::Running,
+        }
+    }
+
+    fn placeholder(call_id: &str) -> Self {
+        Self {
+            call_id: call_id.to_owned(),
+            ..Self::default()
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -40,6 +71,9 @@ pub enum Item {
         path: String,
         diff: String,
         state: DiffState,
+        added: u64,
+        removed: u64,
+        artifact: Option<ArtifactRef>,
     },
     Approval {
         request: ApprovalRequest,
@@ -59,6 +93,7 @@ pub enum Item {
     Diagnostic {
         severity: DiagnosticSeverity,
         message: String,
+        artifact: Option<ArtifactRef>,
     },
     Note(String),
 }
@@ -117,6 +152,9 @@ impl Timeline {
         }
         if env.generation > self.generation {
             self.generation = env.generation;
+        }
+        if env.event == TabEvent::Unknown {
+            return false;
         }
         self.version += 1;
         let version = self.version;
@@ -199,30 +237,85 @@ impl Timeline {
                 is_error,
                 duration_ms,
                 exit_code,
-                ..
+                artifact,
             } => {
-                if let Some(tool) = find_tool(turn, call_id) {
+                let fill = |tool: &mut ToolCall| {
                     tool.done = true;
                     tool.is_error = *is_error;
-                    tool.duration_ms = *duration_ms;
+                    if duration_ms.is_some() {
+                        tool.duration_ms = *duration_ms;
+                    }
                     tool.exit_code = *exit_code;
+                    if tool.name.is_empty() {
+                        tool.name.clone_from(name);
+                    }
                     if !output.is_empty() {
                         tool.output.clone_from(output);
                     }
+                    if artifact.is_some() {
+                        tool.artifact.clone_from(artifact);
+                    }
+                };
+                if let Some(tool) = find_tool(turn, call_id) {
+                    fill(tool);
                     bump_step_of_tool(turn, call_id, version);
                     return true;
                 }
-                let step = step_for(turn, env.step_id.as_deref(), version);
-                step.items.push(Item::Tool(ToolCall {
-                    call_id: call_id.clone(),
-                    name: name.clone(),
-                    arguments: String::new(),
-                    output: output.clone(),
-                    done: true,
-                    is_error: *is_error,
-                    duration_ms: *duration_ms,
-                    exit_code: *exit_code,
-                }));
+                let mut tool = ToolCall::placeholder(call_id);
+                fill(&mut tool);
+                step_for(turn, env.step_id.as_deref(), version)
+                    .items
+                    .push(Item::Tool(tool));
+                return true;
+            }
+            TabEvent::ToolUpdate {
+                call_id,
+                status,
+                title,
+                kind,
+            } => {
+                let apply = |tool: &mut ToolCall| {
+                    tool.status = Some(*status);
+                    if title.is_some() {
+                        tool.title.clone_from(title);
+                    }
+                    if kind.is_some() {
+                        tool.kind.clone_from(kind);
+                    }
+                    // ToolDone may still follow with output and duration.
+                    match status {
+                        ToolStatus::Ok => tool.done = true,
+                        ToolStatus::Error => {
+                            tool.done = true;
+                            tool.is_error = true;
+                        }
+                        _ => {}
+                    }
+                };
+                if let Some(tool) = find_tool(turn, call_id) {
+                    apply(tool);
+                    bump_step_of_tool(turn, call_id, version);
+                    return true;
+                }
+                let mut tool = ToolCall::placeholder(call_id);
+                apply(&mut tool);
+                step_for(turn, env.step_id.as_deref(), version)
+                    .items
+                    .push(Item::Tool(tool));
+                return true;
+            }
+            TabEvent::ToolStart {
+                call_id,
+                name,
+                arguments,
+            } if has_tool(turn, call_id) => {
+                if let Some(tool) = find_tool(turn, call_id) {
+                    tool.name.clone_from(name);
+                    if !arguments.is_empty() {
+                        tool.arguments.clone_from(arguments);
+                    }
+                }
+                bump_step_of_tool(turn, call_id, version);
                 return true;
             }
             TabEvent::ApprovalResolved {
@@ -306,19 +399,21 @@ impl Timeline {
                 call_id: call_id.clone(),
                 name: name.clone(),
                 arguments: arguments.clone(),
-                output: String::new(),
-                done: false,
-                is_error: false,
-                duration_ms: None,
-                exit_code: None,
+                ..ToolCall::default()
             })),
             TabEvent::FileDiff {
                 call_id,
                 path,
                 unified_diff,
                 state,
-                ..
+                artifact,
+                added,
+                removed,
             } => {
+                let (local_added, local_removed) = match (added, removed) {
+                    (Some(a), Some(r)) => (*a, *r),
+                    _ => diff_line_counts(unified_diff),
+                };
                 let existing = step.items.iter_mut().find(|item| {
                     matches!(item, Item::Diff { call_id: c, path: p, .. } if c == call_id && p == path)
                 });
@@ -327,6 +422,9 @@ impl Timeline {
                     path: path.clone(),
                     diff: unified_diff.clone(),
                     state: *state,
+                    added: added.unwrap_or(local_added),
+                    removed: removed.unwrap_or(local_removed),
+                    artifact: artifact.clone(),
                 };
                 match existing {
                     Some(slot) => *slot = diff,
@@ -370,10 +468,13 @@ impl Timeline {
                 }
             }
             TabEvent::Diagnostic {
-                severity, message, ..
+                severity,
+                message,
+                artifact,
             } => step.items.push(Item::Diagnostic {
                 severity: *severity,
                 message: message.clone(),
+                artifact: artifact.clone(),
             }),
             TabEvent::TransportSwitched {
                 from,
@@ -491,6 +592,13 @@ fn find_tool<'a>(turn: &'a mut Turn, call_id: &str) -> Option<&'a mut ToolCall> 
             Item::Tool(tool) if tool.call_id == call_id => Some(tool),
             _ => None,
         })
+}
+
+fn has_tool(turn: &Turn, call_id: &str) -> bool {
+    turn.steps
+        .iter()
+        .flat_map(|s| &s.items)
+        .any(|i| matches!(i, Item::Tool(t) if t.call_id == call_id))
 }
 
 fn bump_step_of_tool(turn: &mut Turn, call_id: &str, version: u64) {
@@ -631,9 +739,97 @@ pub struct FleetGroup {
     pub tabs: Vec<FleetTab>,
 }
 
+/// Largest artifact body kept per fetch.
+pub const ARTIFACT_FETCH_MAX_BYTES: usize = 4 << 20;
+const ARTIFACT_CACHE_MAX_BYTES: usize = 24 << 20;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ArtifactState {
+    Loading,
+    Ready(Arc<ArtifactBody>),
+    Failed(String),
+}
+
+/// Fetched artifact bodies for this session, keyed by `(tab_id, artifact_id)` and evicted
+/// oldest first once their total passes a byte budget.
+#[derive(Default)]
+pub struct ArtifactCache {
+    entries: HashMap<(String, String), ArtifactState>,
+    order: VecDeque<(String, String)>,
+    bytes: usize,
+}
+
+impl ArtifactCache {
+    pub fn get(&self, tab_id: &str, artifact_id: &str) -> Option<&ArtifactState> {
+        self.entries
+            .get(&(tab_id.to_owned(), artifact_id.to_owned()))
+    }
+
+    /// Marks a fetch as started. `false` when one is loading or already done.
+    pub fn begin(&mut self, tab_id: &str, artifact_id: &str) -> bool {
+        let key = (tab_id.to_owned(), artifact_id.to_owned());
+        match self.entries.get(&key) {
+            Some(ArtifactState::Loading | ArtifactState::Ready(_)) => false,
+            _ => {
+                self.entries.insert(key, ArtifactState::Loading);
+                true
+            }
+        }
+    }
+
+    pub fn finish(
+        &mut self,
+        tab_id: &str,
+        artifact_id: &str,
+        result: Result<ArtifactBody, String>,
+    ) {
+        let key = (tab_id.to_owned(), artifact_id.to_owned());
+        let state = match result {
+            Ok(body) => {
+                self.bytes += body.text.len();
+                self.order.retain(|k| k != &key);
+                self.order.push_back(key.clone());
+                ArtifactState::Ready(Arc::new(body))
+            }
+            Err(err) => ArtifactState::Failed(err),
+        };
+        if let Some(ArtifactState::Ready(old)) = self.entries.insert(key.clone(), state) {
+            self.bytes -= old.text.len();
+        }
+        while self.bytes > ARTIFACT_CACHE_MAX_BYTES && self.order.len() > 1 {
+            let Some(old) = self.order.pop_front() else {
+                break;
+            };
+            if let Some(ArtifactState::Ready(body)) = self.entries.remove(&old) {
+                self.bytes -= body.text.len();
+            }
+        }
+    }
+
+    pub fn forget_tab(&mut self, tab_id: &str) {
+        self.order.retain(|(t, _)| t != tab_id);
+        let mut freed = 0;
+        self.entries.retain(|(t, _), state| {
+            let keep = t != tab_id;
+            if let (false, ArtifactState::Ready(body)) = (keep, &*state) {
+                freed += body.text.len();
+            }
+            keep
+        });
+        self.bytes -= freed;
+    }
+
+    pub const fn bytes(&self) -> usize {
+        self.bytes
+    }
+}
+
 #[derive(Default)]
 pub struct Store {
     pub connection: Connection,
+    /// Empty until the daemon's health answers, and for daemons without the field.
+    pub caps: DaemonCaps,
+    pub artifacts: ArtifactCache,
     pub workspaces: Vec<WorkspaceDto>,
     pub tabs: Vec<TabDto>,
     pub timelines: HashMap<String, Timeline>,
@@ -667,6 +863,16 @@ impl Store {
         }
         self.timelines
             .retain(|id, _| self.tabs.iter().any(|t| &t.id == id));
+        let gone: Vec<String> = self
+            .artifacts
+            .order
+            .iter()
+            .map(|(t, _)| t.clone())
+            .filter(|id| self.tabs.iter().all(|t| &t.id != id))
+            .collect();
+        for id in gone {
+            self.artifacts.forget_tab(&id);
+        }
         self.sort();
         self.revision += 1;
     }
@@ -691,6 +897,7 @@ impl Store {
             MuxEvent::TabClosed { tab_id } => {
                 self.tabs.retain(|t| &t.id != tab_id);
                 self.timelines.remove(tab_id);
+                self.artifacts.forget_tab(tab_id);
             }
             MuxEvent::SubagentUpdated { tab_id, subagent } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == tab_id) {
@@ -721,6 +928,33 @@ impl Store {
             self.revision += 1;
         }
         changed
+    }
+
+    /// Replaces the capability set; `true` when it changed.
+    pub fn set_caps(&mut self, list: &[String]) -> bool {
+        let caps = DaemonCaps::from_list(list);
+        if caps == self.caps {
+            return false;
+        }
+        self.caps = caps;
+        self.revision += 1;
+        true
+    }
+
+    /// Tabs that should have a typed event stream under the current capabilities.
+    pub fn streamed_tabs(&self) -> Vec<String> {
+        self.tabs
+            .iter()
+            .filter(|t| self.caps.streams_tab(t))
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
+    /// The daemon has produced turns for this tab.
+    pub fn has_events(&self, tab_id: &str) -> bool {
+        self.timelines
+            .get(tab_id)
+            .is_some_and(|t| !t.turns.is_empty())
     }
 
     pub fn mark_seen(&mut self, tab_id: &str) {
@@ -995,6 +1229,239 @@ mod tests {
         assert_eq!(splice_for(&old, &new), Some((0..old.len(), new.len())));
         let (range, count) = splice_for(&old[1..], &new[1..]).unwrap();
         assert_eq!((range.start, count), (old.len() - 2, 1));
+    }
+
+    fn env(seq: u64, event: TabEvent) -> TabEventEnvelope {
+        TabEventEnvelope {
+            tab_id: "t".into(),
+            seq,
+            generation: 1,
+            timestamp_ms: 0,
+            turn_id: Some("t1".into()),
+            step_id: Some("s1".into()),
+            sub_id: None,
+            event,
+        }
+    }
+
+    fn tools(timeline: &Timeline) -> Vec<&ToolCall> {
+        timeline
+            .turns
+            .iter()
+            .flat_map(|t| &t.steps)
+            .flat_map(|s| &s.items)
+            .filter_map(|i| match i {
+                Item::Tool(t) => Some(t),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn update(call_id: &str, status: ToolStatus, title: Option<&str>) -> TabEvent {
+        TabEvent::ToolUpdate {
+            call_id: call_id.into(),
+            status,
+            title: title.map(Into::into),
+            kind: None,
+        }
+    }
+
+    #[test]
+    fn tool_update_drives_status_and_tool_done_keeps_duration() {
+        let mut tl = Timeline::default();
+        tl.apply(&env(
+            1,
+            TabEvent::ToolStart {
+                call_id: "c1".into(),
+                name: "Bash".into(),
+                arguments: "{}".into(),
+            },
+        ));
+        assert_eq!(tools(&tl)[0].state(), ToolStatus::Running);
+        tl.apply(&env(
+            2,
+            update("c1", ToolStatus::Pending, Some("cargo test")),
+        ));
+        let tool = tools(&tl)[0];
+        assert_eq!(tool.state(), ToolStatus::Pending);
+        assert_eq!(tool.title.as_deref(), Some("cargo test"));
+        tl.apply(&env(3, update("c1", ToolStatus::Error, None)));
+        let tool = tools(&tl)[0];
+        assert!(tool.done && tool.is_error);
+        assert_eq!(tool.state(), ToolStatus::Error);
+        assert_eq!(tool.title.as_deref(), Some("cargo test"));
+        tl.apply(&env(
+            4,
+            TabEvent::ToolDone {
+                call_id: "c1".into(),
+                name: "Bash".into(),
+                output: "boom".into(),
+                is_error: true,
+                duration_ms: Some(1234),
+                exit_code: Some(1),
+                artifact: None,
+            },
+        ));
+        let tool = tools(&tl)[0];
+        assert_eq!(
+            (tool.duration_ms, tool.output.as_str()),
+            (Some(1234), "boom")
+        );
+        assert_eq!(tools(&tl).len(), 1);
+    }
+
+    #[test]
+    fn tool_update_before_tool_start_makes_one_card() {
+        let mut tl = Timeline::default();
+        tl.apply(&env(
+            1,
+            update("c9", ToolStatus::Pending, Some("Edit a.rs")),
+        ));
+        tl.apply(&env(
+            2,
+            TabEvent::ToolStart {
+                call_id: "c9".into(),
+                name: "Edit".into(),
+                arguments: r#"{"file_path":"a.rs"}"#.into(),
+            },
+        ));
+        let all = tools(&tl);
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].name, "Edit");
+        assert_eq!(all[0].state(), ToolStatus::Pending);
+    }
+
+    #[test]
+    fn file_diff_takes_daemon_counts_or_counts_locally() {
+        let mut tl = Timeline::default();
+        let diff = |seq, added, removed, artifact: Option<ArtifactRef>| {
+            env(
+                seq,
+                TabEvent::FileDiff {
+                    call_id: "c1".into(),
+                    path: "C:/w/a.rs".into(),
+                    unified_diff: "--- a/a.rs\n+++ b/a.rs\n@@ -1,2 +1,2 @@\n-a\n+b\n c\n".into(),
+                    state: DiffState::Applied,
+                    artifact,
+                    added,
+                    removed,
+                },
+            )
+        };
+        tl.apply(&diff(1, None, None, None));
+        let counts = |tl: &Timeline| match &tl.turns[0].steps[0].items[0] {
+            Item::Diff {
+                added,
+                removed,
+                path,
+                artifact,
+                ..
+            } => (*added, *removed, path.clone(), artifact.clone()),
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(counts(&tl), (1, 1, "C:/w/a.rs".into(), None));
+        let art = ArtifactRef {
+            id: "d1".into(),
+            bytes: 90_000,
+            mime: "text/x-diff".into(),
+        };
+        tl.apply(&diff(2, Some(300), Some(12), Some(art.clone())));
+        assert_eq!(tl.turns[0].steps[0].items.len(), 1);
+        assert_eq!(counts(&tl), (300, 12, "C:/w/a.rs".into(), Some(art)));
+    }
+
+    #[test]
+    fn tool_done_keeps_artifact_ref_with_preview() {
+        let store = mock_store();
+        let tl = &store.timelines["tab_web_sd"];
+        let tsc = tools(tl).into_iter().find(|t| t.call_id == "c1").unwrap();
+        let art = tsc.artifact.as_ref().unwrap();
+        assert_eq!(art.id, "art_tsc_1");
+        assert!(tsc.output.ends_with("Found 0 errors."));
+        assert_eq!(tsc.title.as_deref(), Some("pnpm tsc --noEmit"));
+        assert_eq!(tsc.state(), ToolStatus::Ok);
+        let full = mock::artifact("tab_web_sd", &art.id).unwrap();
+        assert_eq!(full.bytes as u64, art.bytes);
+        let edit = tools(tl).into_iter().find(|t| t.call_id == "c2").unwrap();
+        assert_eq!((edit.state(), edit.duration_ms), (ToolStatus::Ok, Some(38)));
+        let diff_art = tl.turns[0]
+            .steps
+            .iter()
+            .flat_map(|s| &s.items)
+            .find_map(|i| match i {
+                Item::Diff { artifact, .. } => artifact.clone(),
+                _ => None,
+            })
+            .unwrap();
+        let full = mock::artifact("tab_web_sd", &diff_art.id).unwrap();
+        assert_eq!(full.bytes as u64, diff_art.bytes);
+        assert_eq!(diff_line_counts(&full.text), (42, 17));
+        assert_eq!(tl.context_window, None);
+    }
+
+    #[test]
+    fn artifact_cache_fetches_once_retries_failures_and_evicts() {
+        let body = |n: usize| ArtifactBody {
+            mime: "text/plain".into(),
+            text: "x".repeat(n),
+            bytes: n,
+            truncated: false,
+        };
+        let mut cache = ArtifactCache::default();
+        assert!(cache.begin("t", "a"));
+        assert!(!cache.begin("t", "a"));
+        cache.finish("t", "a", Err("HTTP 404".into()));
+        assert!(matches!(
+            cache.get("t", "a"),
+            Some(ArtifactState::Failed(_))
+        ));
+        assert!(cache.begin("t", "a"));
+        cache.finish("t", "a", Ok(body(10 << 20)));
+        assert!(!cache.begin("t", "a"));
+        cache.finish("t", "b", Ok(body(10 << 20)));
+        cache.finish("u", "c", Ok(body(10 << 20)));
+        assert!(cache.get("t", "a").is_none());
+        assert_eq!(cache.bytes(), 20 << 20);
+        cache.forget_tab("t");
+        assert_eq!(cache.bytes(), 10 << 20);
+        assert!(cache.get("u", "c").is_some());
+    }
+
+    #[test]
+    fn pty_tabs_stream_only_when_the_daemon_tails_transcripts() {
+        let mut store = mock_store();
+        let structured: Vec<String> = store
+            .tabs
+            .iter()
+            .filter(|t| t.is_structured())
+            .map(|t| t.id.clone())
+            .collect();
+        // Old daemon: no capabilities, structured tabs only.
+        assert!(store.caps.is_empty());
+        assert_eq!(store.streamed_tabs(), structured);
+        assert!(store.set_caps(&mock::capabilities()));
+        assert!(!store.set_caps(&mock::capabilities()));
+        let streamed = store.streamed_tabs();
+        // Claude PTY tabs join; the shell PTY tab does not.
+        for id in ["tab_ops_log", "tab_ops_tf", "tab_ops_pty"] {
+            assert!(streamed.iter().any(|s| s == id), "{id}");
+        }
+        assert!(!streamed.iter().any(|s| s == "tab_core_shell"));
+        assert!(store.has_events("tab_ops_pty"));
+        assert!(!store.has_events("tab_ops_tf"));
+        assert!(store.set_caps(&[]));
+        assert_eq!(store.streamed_tabs(), structured);
+    }
+
+    #[test]
+    fn unknown_tab_events_are_ignored() {
+        let mut tl = Timeline::default();
+        let raw = r#"{"tab_id":"t","seq":1,"event":{"type":"hologram","x":1}}"#;
+        let env: TabEventEnvelope = serde_json::from_str(raw).unwrap();
+        assert_eq!(env.event, TabEvent::Unknown);
+        assert!(!tl.apply(&env));
+        assert!(tl.turns.is_empty());
+        assert_eq!(tl.last_seq, 1);
     }
 
     #[test]

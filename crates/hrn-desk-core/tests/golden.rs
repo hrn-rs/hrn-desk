@@ -1,7 +1,7 @@
 use hrn_desk_core::protocol::{
-    AgentDriverKind, ApprovalDecision, ApprovalGrantScope, DiffState, MuxEventEnvelope,
-    StructuredProtocol, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabRole, TabStatus,
-    TabTransport,
+    AgentDriverKind, ApprovalDecision, ApprovalGrantScope, CAP_PTY_JSONL_TRANSCRIPT, DiffState,
+    HealthDto, MuxEventEnvelope, RunFile, StructuredProtocol, TabAttention, TabDto, TabEvent,
+    TabEventEnvelope, TabRole, TabStatus, TabTransport, ToolStatus,
 };
 use hrn_desk_core::store::{Item, Priority, Store, TurnState};
 
@@ -146,4 +146,130 @@ fn mux_envelope_tab_updated_round_trips() {
             .unwrap();
     store.apply_mux(&unknown.event);
     assert_eq!(store.tabs.len(), 1);
+}
+
+fn caps_events() -> Vec<TabEventEnvelope> {
+    include_str!("fixtures/tab_events_caps.jsonl")
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+#[test]
+fn health_and_run_file_capabilities_default_to_empty() {
+    let old: HealthDto =
+        serde_json::from_str(r#"{"status":"ok","pid":7,"version":"0.4.0","sessions":2}"#).unwrap();
+    assert!(old.capabilities.is_empty());
+    let new: HealthDto = serde_json::from_str(
+        r#"{"status":"ok","pid":7,"version":"0.5.0","host_key":"SHA256:x","sessions":2,
+            "protocol_version":1,"capabilities":["file_diff","pty_jsonl_transcript","warp_drive"]}"#,
+    )
+    .unwrap();
+    assert!(
+        new.capabilities
+            .iter()
+            .any(|c| c == CAP_PTY_JSONL_TRANSCRIPT)
+    );
+    let run: RunFile =
+        serde_json::from_str(r#"{"pid":1,"addr":"127.0.0.1:1","token":"t"}"#).unwrap();
+    assert!(run.capabilities.is_empty());
+}
+
+#[test]
+fn new_event_shapes_decode_and_old_shapes_fill_defaults() {
+    let events = caps_events();
+    assert_eq!(
+        events[2].event,
+        TabEvent::ToolUpdate {
+            call_id: "c1".into(),
+            status: ToolStatus::Running,
+            title: Some("Edit src/a.rs".into()),
+            kind: Some("edit".into()),
+        }
+    );
+    assert!(matches!(
+        &events[3].event,
+        TabEvent::FileDiff {
+            added: Some(2),
+            removed: Some(1),
+            artifact: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[7].event,
+        TabEvent::ToolUpdate {
+            status: ToolStatus::Error,
+            title: None,
+            kind: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[8].event,
+        TabEvent::ToolDone { duration_ms: Some(90_210), artifact: Some(a), .. } if a.id == "out_c2.txt"
+    ));
+    // Pre-capability FileDiff: no counts on the wire.
+    assert!(matches!(
+        &events[9].event,
+        TabEvent::FileDiff {
+            added: None,
+            removed: None,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &events[10].event,
+        TabEvent::ToolUpdate {
+            status: ToolStatus::Unknown,
+            ..
+        }
+    ));
+    let round: TabEvent =
+        serde_json::from_value(serde_json::to_value(&events[2].event).unwrap()).unwrap();
+    assert_eq!(round, events[2].event);
+}
+
+#[test]
+fn store_projects_capability_events() {
+    let mut store = Store::default();
+    store.apply_tab_events("tab_7", &caps_events());
+    let timeline = &store.timelines["tab_7"];
+    assert_eq!(timeline.context_window, Some(1_000_000));
+    let items: Vec<&Item> = timeline.turns[0]
+        .steps
+        .iter()
+        .flat_map(|s| &s.items)
+        .collect();
+    let tool = |id: &str| {
+        items
+            .iter()
+            .find_map(|i| match i {
+                Item::Tool(t) if t.call_id == id => Some(t),
+                _ => None,
+            })
+            .unwrap()
+    };
+    let edit = tool("c1");
+    assert_eq!(edit.state(), ToolStatus::Ok);
+    assert_eq!(edit.duration_ms, Some(41));
+    assert_eq!(edit.kind.as_deref(), Some("edit"));
+    let bash = tool("c2");
+    assert_eq!(bash.state(), ToolStatus::Error);
+    assert_eq!(bash.artifact.as_ref().unwrap().bytes, 2_097_152);
+    // A status this build does not know still leaves a running card.
+    assert_eq!(tool("c4").state(), ToolStatus::Running);
+    let diffs: Vec<(u64, u64, &str)> = items
+        .iter()
+        .filter_map(|i| match i {
+            Item::Diff {
+                added,
+                removed,
+                path,
+                ..
+            } => Some((*added, *removed, path.as_str())),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(diffs, [(2, 1, "C:/w/src/a.rs"), (1, 1, "src/b.rs")]);
 }
