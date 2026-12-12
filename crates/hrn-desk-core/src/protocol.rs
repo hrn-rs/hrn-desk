@@ -69,6 +69,18 @@ impl DaemonCaps {
         self.0.iter().map(String::as_str)
     }
 
+    /// The structured-events daemon: `transport` on tab create and the `ask` route.
+    pub fn structured_daemon(&self) -> bool {
+        self.has(CAP_TAB_EVENTS_SSE)
+    }
+
+    /// Whether an `ask` form of this tab can be answered from the desk.
+    pub fn answers_asks(&self, tab: &TabDto) -> bool {
+        self.structured_daemon()
+            && tab.is_structured()
+            && tab.capabilities.as_ref().is_some_and(|c| c.ask_form)
+    }
+
     /// Whether this tab should get a typed event stream from the daemon.
     pub fn streams_tab(&self, tab: &TabDto) -> bool {
         tab.is_structured()
@@ -94,7 +106,7 @@ pub struct WorkspaceDto {
     pub updated_at_ms: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AgentDriverKind {
     Claude,
@@ -174,6 +186,17 @@ pub enum StructuredProtocol {
 }
 
 impl StructuredProtocol {
+    /// The structured backend the daemon runs for `driver`; a shell has none.
+    pub const fn for_driver(driver: AgentDriverKind) -> Option<Self> {
+        match driver {
+            AgentDriverKind::Claude => Some(Self::ClaudeStreamJson),
+            AgentDriverKind::Codex => Some(Self::CodexAppServer),
+            AgentDriverKind::Agy => Some(Self::AgyAcp),
+            AgentDriverKind::Hrn => Some(Self::HrnAcp),
+            AgentDriverKind::Shell | AgentDriverKind::Unknown => None,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::HrnAcp => "hrn_acp",
@@ -414,6 +437,10 @@ pub enum MuxEvent {
         tab_id: String,
         entry: ChatTurnEntry,
     },
+    /// The whole `[mux]` section after someone saved it.
+    ConfigUpdated {
+        config: serde_json::Value,
+    },
     #[serde(other)]
     Unknown,
 }
@@ -491,6 +518,174 @@ pub struct AskRequest {
     pub session_id: String,
     #[serde(default)]
     pub form: serde_json::Value,
+}
+
+impl AskRequest {
+    /// The kernel's parsed form, or `None` when this build cannot read its shape.
+    pub fn parsed_form(&self) -> Option<AskForm> {
+        serde_json::from_value(self.form.clone()).ok()
+    }
+}
+
+/// `hrn_kernel::form::Form`, serialized with serde's default external tagging.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskForm {
+    #[serde(default)]
+    pub items: Vec<AskItem>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AskItem {
+    Text {
+        kind: AskTextKind,
+        text: String,
+    },
+    Table {
+        #[serde(default)]
+        header: bool,
+        #[serde(default)]
+        rows: Vec<Vec<String>>,
+    },
+    Image {
+        #[serde(default)]
+        alt: String,
+    },
+    Field(AskField),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AskTextKind {
+    Heading,
+    Legend,
+    Para,
+    List,
+    Pre,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum AskKind {
+    One,
+    Many,
+    Flag,
+    Text(Box<AskTextSpec>),
+    Hidden(String),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskField {
+    pub name: String,
+    #[serde(default)]
+    pub question: String,
+    #[serde(default)]
+    pub required: bool,
+    pub kind: AskKind,
+    #[serde(default)]
+    pub options: Vec<AskChoice>,
+    #[serde(default)]
+    pub other: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskChoice {
+    pub label: String,
+    pub value: String,
+    #[serde(default)]
+    pub checked: bool,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AskTextSpec {
+    #[serde(default)]
+    pub input: String,
+    #[serde(default)]
+    pub multiline: bool,
+    #[serde(default)]
+    pub value: String,
+    #[serde(default)]
+    pub placeholder: String,
+    #[serde(default)]
+    pub min_len: Option<usize>,
+    #[serde(default)]
+    pub max_len: Option<usize>,
+}
+
+impl AskForm {
+    pub fn fields(&self) -> impl Iterator<Item = &AskField> {
+        self.items.iter().filter_map(|item| match item {
+            AskItem::Field(field) => Some(field),
+            _ => None,
+        })
+    }
+
+    /// Starting choices per field: whatever the form marks `checked`.
+    pub fn default_picks(&self) -> Vec<Vec<usize>> {
+        self.fields()
+            .map(|f| {
+                let picked = f.options.iter().enumerate().filter(|(_, c)| c.checked);
+                match f.kind {
+                    AskKind::One => picked.map(|(i, _)| i).next_back().into_iter().collect(),
+                    _ => picked.map(|(i, _)| i).collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// The `{name: value}` object the daemon passes back to the agent, or the first unanswered
+    /// required question. `picks` and `texts` are indexed like [`AskForm::fields`].
+    pub fn answers(
+        &self,
+        picks: &[Vec<usize>],
+        texts: &[String],
+    ) -> Result<serde_json::Value, String> {
+        let mut map = serde_json::Map::new();
+        for (i, field) in self.fields().enumerate() {
+            let picked = picks.get(i).map_or(&[][..], Vec::as_slice);
+            let text = texts.get(i).map_or("", |t| t.trim());
+            let chosen = |i: &usize| {
+                field
+                    .options
+                    .get(*i)
+                    .map(|c| serde_json::Value::String(c.value.clone()))
+            };
+            let value = match &field.kind {
+                AskKind::One | AskKind::Flag => picked.first().and_then(chosen),
+                AskKind::Many if picked.is_empty() => None,
+                AskKind::Many => Some(serde_json::Value::Array(
+                    picked.iter().filter_map(chosen).collect(),
+                )),
+                AskKind::Text(_) if text.is_empty() => None,
+                AskKind::Text(spec) if spec.input == "number" => Some(
+                    text.parse::<serde_json::Number>()
+                        .map_or_else(|_| text.into(), serde_json::Value::Number),
+                ),
+                AskKind::Text(_) => Some(text.into()),
+                AskKind::Hidden(v) => Some(v.clone().into()),
+            };
+            match value {
+                Some(v) => {
+                    map.insert(field.name.clone(), v);
+                }
+                None if field.required && !matches!(field.kind, AskKind::Flag) => {
+                    return Err(format!("Answer \"{}\" first.", field.question));
+                }
+                None => {}
+            }
+        }
+        Ok(serde_json::Value::Object(map))
+    }
+
+    pub fn question(&self) -> String {
+        self.fields()
+            .find(|f| !matches!(f.kind, AskKind::Hidden(_)))
+            .map(|f| f.question.clone())
+            .or_else(|| {
+                self.items.iter().find_map(|item| match item {
+                    AskItem::Text { text, .. } => Some(text.clone()),
+                    _ => None,
+                })
+            })
+            .unwrap_or_default()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -816,6 +1011,14 @@ pub struct TabApproveRequest {
     pub decision: ApprovalDecision,
 }
 
+/// Body of `POST /v1/mux/tabs/{id}/ask`; `answers: None` dismisses the form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TabAskAnswerRequest {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answers: Option<serde_json::Value>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SwitchTransportRequest {
     pub transport: TabTransport,
@@ -863,6 +1066,9 @@ pub struct CreateTabRequest {
     pub role: TabRole,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub initial_prompt: Option<String>,
+    /// Omitted: the daemon picks the driver's default. Only the structured-events daemon reads it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<TabTransport>,
 }
 
 /// Body of `POST /v1/mux/tabs/{id}/restart`.
@@ -914,4 +1120,62 @@ pub struct MuxConfigDto {
     pub default_session_driver: Option<AgentDriverKind>,
     #[serde(default)]
     pub detected_drivers: Vec<DriverAvailabilityDto>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn lead_ask() -> AskRequest {
+        crate::mock::tab_script("tab_core_sd")
+            .into_iter()
+            .find_map(|env| match env.event {
+                TabEvent::AskRequested { request } => Some(request),
+                _ => None,
+            })
+            .expect("mock ask")
+    }
+
+    #[test]
+    fn kernel_form_shape_parses() {
+        let form = lead_ask().parsed_form().expect("form");
+        assert_eq!(form.question(), "Which fix should land first?");
+        assert_eq!(form.fields().count(), 2);
+        assert_eq!(form.default_picks(), [vec![0], vec![]]);
+        let junk = AskRequest {
+            id: "a".into(),
+            session_id: String::new(),
+            form: serde_json::json!({"items": [{"Weird": 1}]}),
+        };
+        assert!(junk.parsed_form().is_none());
+    }
+
+    #[test]
+    fn answers_follow_the_kernel_value_rules() {
+        let form = lead_ask().parsed_form().unwrap();
+        assert_eq!(
+            form.answers(&[vec![1], vec![]], &[String::new(), "  ship it ".into()]),
+            Ok(serde_json::json!({"first": "replay", "note": "ship it"}))
+        );
+        assert_eq!(
+            form.answers(&[vec![0], vec![]], &[]),
+            Ok(serde_json::json!({"first": "caps"}))
+        );
+        let err = form.answers(&[vec![], vec![]], &[]).unwrap_err();
+        assert!(err.contains("Which fix"), "{err}");
+    }
+
+    #[test]
+    fn ask_gating_needs_the_new_daemon_and_a_form_backend() {
+        let tabs = crate::mock::tabs();
+        let lead = tabs.iter().find(|t| t.id == "tab_core_sd").unwrap();
+        let pty = tabs.iter().find(|t| t.id == "tab_ops_tf").unwrap();
+        let new = DaemonCaps::from_list(&[CAP_TAB_EVENTS_SSE.into()]);
+        assert!(new.answers_asks(lead));
+        assert!(!new.answers_asks(pty));
+        assert!(!DaemonCaps::from_list(&[CAP_ARTIFACTS.into()]).answers_asks(lead));
+        let mut no_forms = lead.clone();
+        no_forms.capabilities.as_mut().unwrap().ask_form = false;
+        assert!(!new.answers_asks(&no_forms));
+    }
 }

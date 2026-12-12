@@ -5,9 +5,51 @@ use base64::Engine;
 use serde_json::Value;
 
 use crate::protocol::{
-    CAP_TAB_EVENTS_SSE, CreateTabRequest, CreateWorkspaceRequest, DaemonCaps, PtyInputRequest,
-    RestartTabRequest, TabDto, TabRole, TabStatus, is_valid_artifact_id,
+    AgentDriverKind, CAP_TAB_EVENTS_SSE, CreateTabRequest, CreateWorkspaceRequest, DaemonCaps,
+    PtyInputRequest, RestartTabRequest, StructuredProtocol, TabDto, TabRole, TabStatus,
+    TabTransport, is_valid_artifact_id,
 };
+
+/// The New tab "Transport" choice.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TransportChoice {
+    #[default]
+    Auto,
+    Pty,
+    Structured,
+}
+
+impl TransportChoice {
+    pub const ALL: [Self; 3] = [Self::Auto, Self::Pty, Self::Structured];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Auto => "Auto",
+            Self::Pty => "Terminal",
+            Self::Structured => "Structured",
+        }
+    }
+
+    pub const fn available(self, driver: AgentDriverKind) -> bool {
+        !matches!(self, Self::Structured) || StructuredProtocol::for_driver(driver).is_some()
+    }
+
+    /// What goes into `CreateTabRequest::transport`; `Auto` leaves it to the daemon.
+    pub fn transport(self, driver: AgentDriverKind) -> Result<Option<TabTransport>, &'static str> {
+        match self {
+            Self::Auto => Ok(None),
+            Self::Pty => Ok(Some(TabTransport::Pty)),
+            Self::Structured => StructuredProtocol::for_driver(driver)
+                .map(|protocol| Some(TabTransport::Structured { protocol }))
+                .ok_or("A shell has no structured transport."),
+        }
+    }
+}
+
+/// Only the structured-events daemon reads `transport` on create; the old one would ignore it.
+pub fn offers_transport(caps: &DaemonCaps, mock: bool) -> bool {
+    mock || caps.structured_daemon()
+}
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MuxOp {
@@ -197,6 +239,7 @@ mod tests {
             model: optional("gemini-3"),
             role: TabRole::Session,
             initial_prompt: None,
+            transport: None,
         });
         let req = op.request().unwrap();
         assert_eq!((req.method, req.path.as_str()), ("POST", "/v1/mux/tabs"));
@@ -205,6 +248,50 @@ mod tests {
             serde_json::json!({"driver": "agy", "cwd": "C:/work/x", "workspace_id": "ws_1",
                 "model": "gemini-3", "role": "session"})
         );
+    }
+
+    #[test]
+    fn transport_choice_becomes_the_create_field() {
+        assert_eq!(
+            TransportChoice::Auto.transport(AgentDriverKind::Codex),
+            Ok(None)
+        );
+        assert_eq!(
+            TransportChoice::Pty.transport(AgentDriverKind::Shell),
+            Ok(Some(TabTransport::Pty))
+        );
+        let op = MuxOp::CreateTab(CreateTabRequest {
+            driver: AgentDriverKind::Hrn,
+            cwd: "C:/w".into(),
+            workspace_id: None,
+            title: None,
+            model: None,
+            role: TabRole::Session,
+            initial_prompt: None,
+            transport: TransportChoice::Structured
+                .transport(AgentDriverKind::Hrn)
+                .unwrap(),
+        });
+        assert_eq!(
+            op.request().unwrap().body.unwrap()["transport"],
+            serde_json::json!({"kind": "structured", "protocol": "hrn_acp"})
+        );
+        assert!(
+            TransportChoice::Structured
+                .transport(AgentDriverKind::Shell)
+                .is_err()
+        );
+        assert!(!TransportChoice::Structured.available(AgentDriverKind::Shell));
+        assert!(TransportChoice::Structured.available(AgentDriverKind::Agy));
+    }
+
+    #[test]
+    fn transport_is_offered_only_by_the_structured_daemon() {
+        let old = DaemonCaps::from_list(&["file_diff".into()]);
+        let new = DaemonCaps::from_list(&[CAP_TAB_EVENTS_SSE.into()]);
+        assert!(!offers_transport(&old, false));
+        assert!(offers_transport(&new, false));
+        assert!(offers_transport(&DaemonCaps::default(), true));
     }
 
     #[test]

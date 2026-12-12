@@ -7,18 +7,21 @@ use gpui::{
     Render, SharedString, Stateful, Window, WindowControlArea, div, hsla, list, px,
 };
 use hrn_desk_core::Connection;
-use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus};
+use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
 use hrn_desk_core::store::Priority;
 
 use crate::controls::{
-    Control, GLYPH_ADD, GLYPH_MORE, GLYPH_SEARCH, GLYPH_STOP, MenuTarget, below, icon, icon_button,
+    Control, GLYPH_ADD, GLYPH_MORE, GLYPH_SEARCH, GLYPH_SETTINGS, GLYPH_STOP, MenuTarget, below,
+    icon, icon_button,
 };
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
+use crate::settings::Section;
 use crate::theme::{
     ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient,
     base, chip, glass, ink, mono, rail_fill, red, scrim, white,
 };
+use crate::widgets::tip;
 
 const COMPOSER_HEIGHT: f32 = 112.;
 const TRAY_HEIGHT: f32 = 112.;
@@ -103,6 +106,15 @@ fn scroll_thumb(viewport: f32, max_offset: f32, offset: f32) -> Option<(f32, f32
     Some((progress * (viewport - height), height))
 }
 
+/// How the tab talks to its agent, in words.
+fn transport_words(tab: &TabDto) -> String {
+    match &tab.transport {
+        TabTransport::Pty => "terminal (PTY)".into(),
+        TabTransport::Structured { protocol } => format!("structured ({})", protocol.as_str()),
+        other => other.label(),
+    }
+}
+
 /// Whether a tab deserves attention in the rail: busy, blocked or broken.
 fn is_active(tab: &TabDto) -> bool {
     matches!(
@@ -136,53 +148,64 @@ impl Desk {
                 .window_control_area(area)
                 .child(glyph)
         };
-        let crumbs = self.selected_tab().map(|tab| {
-            let ws = tab
-                .workspace_id
-                .as_deref()
-                .and_then(|id| self.store.workspace(id))
-                .map(|w| w.name.clone());
-            let mut parts = Vec::new();
-            if let Some(parent) = self.store.parent_of(&tab.id) {
-                parts.push(parent.title.clone());
-            }
-            if let Some(ws) = ws {
-                parts.push(ws);
-            }
-            parts.push(tab.title.clone());
-            let mut line = parts.join("  \u{2192}  ");
-            if let Some(model) = &tab.model {
-                line.push_str(&format!("  \u{00B7}  {model}"));
-            }
-            if let Some(tl) = self.store.timelines.get(&tab.id)
-                && tl.generation > 0
-            {
-                line.push_str(&format!("  \u{00B7}  gen {}", tl.generation));
-            }
-            line
-        });
-        let (conn, conn_level) = match &self.store.connection {
-            Connection::Connecting => ("connecting".to_owned(), W4),
-            Connection::Live {
-                addr,
-                protocol_version,
-                version,
-            } => (
-                format!(
-                    "\u{25CF} live {addr} \u{00B7} v{version} \u{00B7} p{protocol_version}{}",
-                    if self.read_only() {
-                        " \u{00B7} read-only"
-                    } else {
-                        ""
-                    }
-                ),
-                W3,
+        let crumbs = self
+            .selected_tab()
+            .filter(|_| self.settings.is_none())
+            .map(|tab| {
+                let ws = tab
+                    .workspace_id
+                    .as_deref()
+                    .and_then(|id| self.store.workspace(id))
+                    .map(|w| w.name.clone());
+                let mut parts = Vec::new();
+                if let Some(parent) = self.store.parent_of(&tab.id) {
+                    parts.push(parent.title.clone());
+                }
+                if let Some(ws) = ws {
+                    parts.push(ws);
+                }
+                parts.push(tab.title.clone());
+                let mut line = parts.join("  \u{2192}  ");
+                if let Some(model) = &tab.model {
+                    line.push_str(&format!("  \u{00B7}  {model}"));
+                }
+                line
+            });
+        let read_only = self.read_only();
+        let (dot, tooltip) = match &self.store.connection {
+            Connection::Connecting => (
+                div().border_1().border_color(white(0.35)),
+                "Connecting to the daemon".to_owned(),
             ),
-            Connection::Offline(err) => {
-                (format!("\u{25CB} offline \u{00B7} {}", short(err, 60)), W2)
-            }
-            Connection::Demo => ("\u{25CC} demo data".to_owned(), W3),
+            Connection::Live { .. } if read_only => (
+                div().border_1().border_color(white(0.7)),
+                "Connected \u{00B7} read-only".to_owned(),
+            ),
+            Connection::Live { .. } => (div().bg(white(0.72)), "Connected".to_owned()),
+            Connection::Offline(err) => (
+                div().border_1().border_color(red(0.95)),
+                format!("Offline: {}", short(err, 80)),
+            ),
+            Connection::Demo => (
+                div().bg(white(0.3)),
+                "Demo data: nothing is sent".to_owned(),
+            ),
         };
+        let conn = div()
+            .id("conn")
+            .occlude()
+            .size(px(22.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(6.))
+            .cursor_pointer()
+            .hover(|d| d.bg(white(0.05)))
+            .tooltip(tip(format!("{tooltip} \u{00B7} details in Settings")))
+            .on_click(cx.listener(|desk, _: &ClickEvent, window, cx| {
+                desk.open_settings(Section::Connection, window, cx);
+            }))
+            .child(dot.size(px(7.)).rounded_full());
         div()
             .h(px(TITLEBAR_HEIGHT))
             .w_full()
@@ -253,7 +276,7 @@ impl Desk {
                                     }))
                                     .child("Ctrl K"),
                             )
-                            .child(mono(11., conn_level).child(conn)),
+                            .child(conn),
                     ),
             )
             .child(
@@ -341,7 +364,10 @@ impl Desk {
             .when(selected, |d| d.bg(white(0.065)))
             .when(!selected, |d| d.hover(|d| d.bg(white(0.035))))
             .cursor_pointer()
-            .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| desk.select_tab(&tab_id, cx)))
+            .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                desk.settings = None;
+                desk.select_tab(&tab_id, cx);
+            }))
             .child(
                 div()
                     .w(px(8.))
@@ -653,7 +679,7 @@ impl Desk {
             .gap(px(14.))
             .px(px(8.))
             .pt(px(4.))
-            .pb(px(16.))
+            .pb(px(10.))
             .bg(rail_fill())
             .border_r_1()
             .border_color(white(0.055))
@@ -667,6 +693,32 @@ impl Desk {
                     .child(self.fleet_list(fleet, cx))
                     .children(self.fleet_thumb()),
             )
+            .child(self.settings_entry())
+    }
+
+    fn settings_entry(&self) -> impl IntoElement {
+        let open = self.settings.is_some();
+        div()
+            .id("rail-settings")
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(30.))
+            .px(px(10.))
+            .rounded(px(8.))
+            .cursor_pointer()
+            .text_color(ink(if open { W1 } else { W3 }))
+            .when(open, |d| d.bg(white(0.065)))
+            .when(!open, |d| {
+                d.hover(|d| d.bg(white(0.035)).text_color(ink(W2)))
+            })
+            .on_click(|_, window, cx| {
+                window.dispatch_action(Box::new(crate::desk::OpenSettings), cx);
+            })
+            .child(icon(GLYPH_SETTINGS, 13.))
+            .child(div().flex_1().text_size(px(12.5)).child("Settings"))
+            .child(mono(10., W5).child("Ctrl+,"))
     }
 
     fn fleet_list(&self, fleet: Div, cx: &mut Context<Self>) -> impl IntoElement {
@@ -765,8 +817,16 @@ impl Desk {
                     .truncate()
                     .child(tab.title.clone()),
             )
-            .child(chip(W3).child(tab.driver.badge()))
-            .child(chip(W4).child(tab.transport.label()))
+            .child(
+                chip(W3)
+                    .id("header-driver")
+                    .tooltip(tip(format!(
+                        "{} \u{00B7} {}",
+                        tab.driver.label(),
+                        transport_words(tab)
+                    )))
+                    .child(tab.driver.badge()),
+            )
             .when_some(tab.model.clone(), |d, m| d.child(chip(W4).child(m)))
             .child(chip(status_level(tab).max(W4)).child(status_word(tab)))
             .child(div().flex_1())
@@ -1228,7 +1288,9 @@ impl Render for Desk {
         self.schedule_tick(interval, cx);
 
         let stage_width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
+        let in_settings = self.settings.is_some();
         let stage_body: AnyElement = match (&tab, mode) {
+            _ if in_settings => self.settings_page(window, cx),
             (None, _) => div()
                 .flex_1()
                 .flex()
@@ -1291,11 +1353,11 @@ impl Render for Desk {
         root.size_full()
             .relative()
             .font_family(SANS)
-            .bg(base(window.backdrop_blurs()))
+            .bg(base(window.backdrop_blurs(), self.prefs.tint))
             .text_color(ink(W1))
             .flex()
             .flex_col()
-            .child(ambient())
+            .child(ambient(self.prefs.gradient))
             .child(self.titlebar(cx))
             .child(
                 div()
@@ -1312,12 +1374,16 @@ impl Render for Desk {
                             .relative()
                             .flex()
                             .flex_col()
-                            .when_some(tab.clone(), |d, t| d.child(self.stage_header(&t, cx)))
+                            .when_some(tab.clone().filter(|_| !in_settings), |d, t| {
+                                d.child(self.stage_header(&t, cx))
+                            })
                             .child(stage_body)
-                            .when_some(tray, |d, (_, request)| {
+                            .when_some(tray.filter(|_| !in_settings), |d, (_, request)| {
                                 d.child(self.tray_layer(&request, cx))
                             })
-                            .child(self.composer_layer(stage_width, cx)),
+                            .when(!in_settings, |d| {
+                                d.child(self.composer_layer(stage_width, cx))
+                            }),
                     ),
             )
             .children(self.palette_layer(cx))

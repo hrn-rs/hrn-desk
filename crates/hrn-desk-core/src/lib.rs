@@ -8,6 +8,7 @@ pub mod mock;
 pub mod ops;
 pub mod pane_ws;
 pub mod protocol;
+pub mod settings;
 pub mod store;
 pub mod streams;
 pub mod transcript;

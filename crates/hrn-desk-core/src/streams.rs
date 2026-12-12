@@ -8,9 +8,7 @@ use std::time::Duration;
 
 use crate::client::{ArtifactBody, Client};
 use crate::http::{self, SseEvent};
-use crate::protocol::{
-    HealthDto, MuxConfigDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto,
-};
+use crate::protocol::{HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto};
 use crate::store::Turn;
 use crate::transcript::TranscriptTail;
 
@@ -27,8 +25,13 @@ pub enum CoreMsg {
         tabs: Vec<TabDto>,
     },
     Mux(Box<MuxEventEnvelope>),
-    /// Fleet defaults (sub-director driver, preselected session driver).
-    Config(Box<MuxConfigDto>),
+    /// `GET /v1/mux/config` as the daemon sent it; the desk patches and returns it on save.
+    Config(Box<serde_json::Value>),
+    /// What `PUT /v1/mux/config` and the approval-mode write came back with.
+    SettingsSaved {
+        config: Option<Box<serde_json::Value>>,
+        error: Option<String>,
+    },
     TabEvents {
         tab_id: String,
         events: Vec<TabEventEnvelope>,
@@ -128,7 +131,7 @@ fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle) -> Result<(
     let workspaces = client.workspaces().map_err(|e| e.to_string())?;
     let tabs = client.tabs().map_err(|e| e.to_string())?;
     emit(CoreMsg::Snapshot { workspaces, tabs });
-    if let Ok(config) = client.config() {
+    if let Ok(config) = client.config_raw() {
         emit(CoreMsg::Config(Box::new(config)));
     }
     let stream_emit = emit.clone();

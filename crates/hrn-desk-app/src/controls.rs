@@ -7,7 +7,9 @@ use gpui::{
     ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
     MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window, div, hsla, px,
 };
-use hrn_desk_core::ops::{MuxOp, interrupt_op, is_busy, is_prunable, optional};
+use hrn_desk_core::ops::{
+    MuxOp, TransportChoice, interrupt_op, is_busy, is_prunable, offers_transport, optional,
+};
 use hrn_desk_core::protocol::{
     AgentDriverKind, CreateTabRequest, CreateWorkspaceRequest, MuxEvent, RestartTabRequest, TabDto,
     TabRole, TabStatus,
@@ -90,6 +92,9 @@ pub struct ModalState {
     pub kind: ModalKind,
     pub fields: Vec<Field>,
     pub driver: AgentDriverKind,
+    pub transport: TransportChoice,
+    /// The New tab "Advanced" disclosure is open.
+    pub advanced: bool,
     /// Focus stop of the driver picker and of field-less dialogs.
     pub focus: FocusHandle,
     pub error: Option<String>,
@@ -151,6 +156,8 @@ pub const GLYPH_MORE: &str = "\u{E712}";
 pub const GLYPH_ADD: &str = "\u{E710}";
 pub const GLYPH_STOP: &str = "\u{E71A}";
 pub const GLYPH_SEARCH: &str = "\u{E721}";
+pub const GLYPH_SETTINGS: &str = "\u{E713}";
+pub const GLYPH_CLOSE: &str = "\u{E711}";
 
 impl Desk {
     // ---- intents ----
@@ -431,6 +438,7 @@ impl Desk {
                         model: role.and_then(|r| r.model),
                         role: TabRole::Subdirector,
                         initial_prompt: None,
+                        transport: None,
                     }),
                     cx,
                 );
@@ -743,8 +751,13 @@ impl Desk {
                     .and_then(|id| self.store.workspace(id))
                     .map(|w| w.cwd.clone())
                     .unwrap_or_default();
+                let model = self
+                    .prefs
+                    .model_for(self.default_driver())
+                    .unwrap_or_default()
+                    .to_owned();
                 specs.push(("Title", "Optional".into(), String::new(), false));
-                specs.push(("Model", "Driver default".into(), String::new(), false));
+                specs.push(("Model", "Driver default".into(), model, false));
                 specs.push((
                     "Working directory",
                     "C:\\path\\to\\project".into(),
@@ -774,11 +787,7 @@ impl Desk {
             fields.push(field);
             subs.push(sub);
         }
-        let driver = self
-            .config
-            .default_session_driver
-            .filter(|d| AgentDriverKind::ALL.contains(d))
-            .unwrap_or(AgentDriverKind::Claude);
+        let driver = self.default_driver();
         let focus = cx.focus_handle();
         let first_is_picker = matches!(kind, ModalKind::NewTab { .. });
         match fields.first() {
@@ -789,11 +798,48 @@ impl Desk {
             kind,
             fields,
             driver,
+            transport: TransportChoice::Auto,
+            advanced: false,
             focus,
             error: None,
             _subs: subs,
         });
         cx.notify();
+    }
+
+    fn default_driver(&self) -> AgentDriverKind {
+        self.config
+            .default_session_driver
+            .filter(|d| AgentDriverKind::ALL.contains(d))
+            .unwrap_or(AgentDriverKind::Claude)
+    }
+
+    /// Picks the New tab driver. A model that was still the previous driver's preset follows
+    /// the switch; one the user typed stays.
+    pub(crate) fn set_modal_driver(&mut self, driver: AgentDriverKind, cx: &mut Context<Self>) {
+        let Some(modal) = self.modal.as_mut() else {
+            return;
+        };
+        let old = std::mem::replace(&mut modal.driver, driver);
+        if !TransportChoice::Structured.available(driver)
+            && modal.transport == TransportChoice::Structured
+        {
+            modal.transport = TransportChoice::Auto;
+        }
+        let Some(model) = modal
+            .fields
+            .get(1)
+            .filter(|_| matches!(modal.kind, ModalKind::NewTab { .. }))
+        else {
+            return;
+        };
+        let typed = model.input.read(cx).text().trim().to_owned();
+        if typed.is_empty() || Some(typed.as_str()) == self.prefs.model_for(old) {
+            let next = self.prefs.model_for(driver).unwrap_or_default().to_owned();
+            model
+                .input
+                .update(cx, |input, cx| input.set_text(&next, cx));
+        }
     }
 
     fn confirm(
@@ -872,11 +918,11 @@ impl Desk {
             "escape" => self.close_modal(window, cx),
             "enter" => self.submit_modal(window, cx),
             "tab" => self.focus_modal_stop(0, event.keystroke.modifiers.shift, window, cx),
-            "left" if picker => modal.driver = AgentDriverKind::ALL[(at + 4) % 5],
-            "right" if picker => modal.driver = AgentDriverKind::ALL[(at + 1) % 5],
+            "left" if picker => self.set_modal_driver(AgentDriverKind::ALL[(at + 4) % 5], cx),
+            "right" if picker => self.set_modal_driver(AgentDriverKind::ALL[(at + 1) % 5], cx),
             "1" | "2" | "3" | "4" | "5" if picker => {
                 let n: usize = key.parse().unwrap_or(1);
-                modal.driver = AgentDriverKind::ALL[n - 1];
+                self.set_modal_driver(AgentDriverKind::ALL[n - 1], cx);
             }
             _ => return,
         }
@@ -933,6 +979,18 @@ impl Desk {
                 if !self.driver_available(modal.driver) {
                     return self.modal_error("That driver is not installed on this machine.", cx);
                 }
+                let model = self.field_text(1, cx);
+                if let Err(err) = hrn_desk_core::settings::check_model(&model) {
+                    return self.modal_error(&err, cx);
+                }
+                let transport = if modal.advanced && self.offers_transport() {
+                    match modal.transport.transport(modal.driver) {
+                        Ok(t) => t,
+                        Err(err) => return self.modal_error(err, cx),
+                    }
+                } else {
+                    None
+                };
                 MuxOp::CreateTab(CreateTabRequest {
                     driver: modal.driver,
                     cwd,
@@ -941,6 +999,7 @@ impl Desk {
                     model: optional(&self.field_text(1, cx)),
                     role: TabRole::Session,
                     initial_prompt: optional(&self.field_text(3, cx)),
+                    transport,
                 })
             }
             ModalKind::Rename(target) => {
@@ -963,6 +1022,83 @@ impl Desk {
         };
         self.close_modal(window, cx);
         self.run_op(op, cx);
+    }
+
+    pub(crate) fn offers_transport(&self) -> bool {
+        offers_transport(&self.store.caps, self.client().is_none())
+    }
+
+    /// "Advanced" disclosure of New tab: the transport the tab starts on.
+    fn advanced_block(&self, modal: &ModalState, cx: &mut Context<Self>) -> impl IntoElement {
+        let open = modal.advanced;
+        let driver = modal.driver;
+        let hint = match modal.transport {
+            TransportChoice::Auto => "The daemon picks the driver's default.",
+            TransportChoice::Pty => "The agent's own terminal UI, shown in Terminal.",
+            TransportChoice::Structured => "Typed events: transcript, approvals and forms.",
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .id("modal-advanced")
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(20.))
+                    .cursor_pointer()
+                    .text_size(px(11.5))
+                    .text_color(ink(W4))
+                    .hover(|d| d.text_color(ink(W2)))
+                    .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                        if let Some(m) = desk.modal.as_mut() {
+                            m.advanced = !m.advanced;
+                        }
+                        cx.notify();
+                    }))
+                    .child(
+                        div()
+                            .w(px(10.))
+                            .font_family(ICONS)
+                            .text_size(px(7.5))
+                            .child(if open { "\u{E70D}" } else { "\u{E76C}" }),
+                    )
+                    .child("Advanced"),
+            )
+            .when(open, |d| {
+                d.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(ink(W4))
+                                .child("Transport"),
+                        )
+                        .child(crate::widgets::segmented(
+                            "transport",
+                            TransportChoice::ALL
+                                .iter()
+                                .map(|t| {
+                                    crate::widgets::Segment::new(t.label(), *t == modal.transport)
+                                        .enabled(t.available(driver))
+                                })
+                                .collect(),
+                            |desk, i, _, _| {
+                                if let Some(m) = desk.modal.as_mut() {
+                                    m.transport = TransportChoice::ALL[i];
+                                    m.error = None;
+                                }
+                            },
+                            cx,
+                        ))
+                        .child(div().text_size(px(11.5)).text_color(ink(W4)).child(hint)),
+                )
+            })
     }
 
     pub(crate) fn driver_available(&self, driver: AgentDriverKind) -> bool {
@@ -1006,8 +1142,8 @@ impl Desk {
                     .when(!active, |d| d.hover(|d| d.bg(white(0.05))))
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
-                        if let Some(modal) = desk.modal.as_mut() {
-                            modal.driver = driver;
+                        desk.set_modal_driver(driver, cx);
+                        if let Some(modal) = desk.modal.as_ref() {
                             window.focus(&modal.focus);
                         }
                         cx.notify();
@@ -1181,6 +1317,11 @@ impl Desk {
                             )
                         })
                         .children(fields)
+                        .when(
+                            matches!(modal.kind, ModalKind::NewTab { .. })
+                                && self.offers_transport(),
+                            |d| d.child(self.advanced_block(modal, cx)),
+                        )
                         .when_some(modal.error.clone(), |d, err| {
                             d.child(div().text_size(px(12.)).text_color(red(0.95)).child(err))
                         })
