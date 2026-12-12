@@ -495,11 +495,13 @@ impl Desk {
                         div()
                             .px(px(10.))
                             .h(px(22.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .child(section_label("Fleet")),
                     )
-                    .child(fleet),
+                    // Without this the column squeezes its children once it overflows.
+                    .child(fleet.flex_shrink_0()),
             )
     }
 
