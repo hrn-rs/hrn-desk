@@ -6,10 +6,13 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, FontWeight, Hsla, SharedString, Stateful, Window, div,
     hsla, px,
 };
+use std::sync::Arc;
+
+use hrn_desk_core::client::ArtifactBody;
 use hrn_desk_core::protocol::{
-    DiagnosticSeverity, DiffState, SubagentStatus, TabStatus, TodoStatus,
+    ArtifactRef, DiagnosticSeverity, DiffState, SubagentStatus, TabStatus, TodoStatus, ToolStatus,
 };
-use hrn_desk_core::store::{Item, ToolCall};
+use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
 
 use crate::desk::Desk;
@@ -29,6 +32,8 @@ const COLLAPSED_PROMPT_LINES: usize = 10;
 const DIFF_PREVIEW_LINES: usize = 14;
 const DIFF_FULL_LINES: usize = 400;
 const TOOL_OUTPUT_LINES: usize = 40;
+const ARTIFACT_VIEW_LINES: usize = 1200;
+const DIFF_ARTIFACT_LINES: usize = 2000;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -107,6 +112,21 @@ impl ToolKind {
             Self::Agent
         } else {
             Self::Other
+        }
+    }
+
+    /// Name first; the ACP `kind` only fills in for names this table does not know.
+    pub fn of_tool(tool: &ToolCall) -> Self {
+        let by_name = Self::of(&tool.name);
+        if by_name != Self::Other {
+            return by_name;
+        }
+        match tool.kind.as_deref() {
+            Some("read") => Self::Read,
+            Some("search") => Self::Search,
+            Some("execute") => Self::Shell,
+            Some("fetch") => Self::Web,
+            _ => by_name,
         }
     }
 
@@ -250,6 +270,16 @@ fn path_parts(path: &str) -> (String, String) {
     }
 }
 
+pub fn bytes_label(n: u64) -> String {
+    if n >= 1 << 20 {
+        format!("{:.1} MB", n as f64 / f64::from(1u32 << 20))
+    } else if n >= 1024 {
+        format!("{} KB", n.div_ceil(1024))
+    } else {
+        format!("{n} B")
+    }
+}
+
 fn icon(glyph: &'static str, size: f32, level: f32) -> Div {
     div()
         .font_family(ICONS)
@@ -261,6 +291,16 @@ fn icon(glyph: &'static str, size: f32, level: f32) -> Div {
 
 fn hit(id: String) -> Stateful<Div> {
     div().id(SharedString::from(id))
+}
+
+/// A hollow ring: announced, not executing yet.
+fn pending_mark() -> Div {
+    div()
+        .size(px(7.))
+        .rounded_full()
+        .border_1()
+        .border_color(white(0.45))
+        .flex_shrink_0()
 }
 
 /// Status mark of a tool: a breathing dot while it runs, a check or a cross after.
@@ -586,8 +626,19 @@ impl Desk {
                 path,
                 diff: body,
                 state,
+                added,
+                removed,
+                artifact,
                 ..
-            } => self.diff_card(key, path, body, *state, cx),
+            } => self.diff_card(
+                key,
+                path,
+                body,
+                *state,
+                (*added, *removed),
+                artifact.as_ref(),
+                cx,
+            ),
             Item::Approval {
                 request,
                 resolution,
@@ -724,9 +775,9 @@ impl Desk {
                     )
                     .into_any_element()
             }
-            Item::Diagnostic { severity, message } => {
-                diagnostic(message, *severity == DiagnosticSeverity::Error).into_any_element()
-            }
+            Item::Diagnostic {
+                severity, message, ..
+            } => diagnostic(message, *severity == DiagnosticSeverity::Error).into_any_element(),
             Item::Note(text) => {
                 let open = self.is_open(key, false);
                 let multi = text.lines().count() > 1 || text.len() > 120;
@@ -871,14 +922,24 @@ impl Desk {
         nested: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
-        let kind = ToolKind::of(&tool.name);
-        let failed = tool.is_error || tool.exit_code.is_some_and(|c| c != 0);
+        let kind = ToolKind::of_tool(tool);
+        let state = tool.state();
+        let failed = state == ToolStatus::Error;
         // Failures open by default so the error is in view.
         let open = self.is_open(key, failed && !nested);
-        let subject = tool_subject(tool);
+        let mut subject = tool_subject(tool);
+        if subject.is_empty()
+            && let Some(title) = &tool.title
+        {
+            subject = first_line(title, 160);
+        }
         let pulse = self.pulse();
-        let has_output = !tool.output.trim().is_empty() || subject.chars().count() > 80;
-        let label = if kind == ToolKind::Other || kind == ToolKind::Mcp {
+        let has_output = !tool.output.trim().is_empty()
+            || subject.chars().count() > 80
+            || tool.artifact.is_some();
+        let label = if tool.name.is_empty() {
+            kind.label().to_owned()
+        } else if kind == ToolKind::Other || kind == ToolKind::Mcp {
             tool.name
                 .rsplit("__")
                 .next()
@@ -887,20 +948,28 @@ impl Desk {
         } else {
             kind.label().to_owned()
         };
+        let full = tool.artifact.as_ref().and_then(|a| self.artifact_body(a));
         let exit = tool
             .exit_code
             .filter(|c| *c != 0)
             .map(|c| format!("exit {c}"));
-        let output: Vec<String> = {
-            let lines: Vec<&str> = tool.output.lines().collect();
-            let skip = lines.len().saturating_sub(TOOL_OUTPUT_LINES);
-            lines[skip..].iter().map(|l| (*l).to_owned()).collect()
+        let (text, keep) = match &full {
+            Some(body) => (body.text.as_str(), ARTIFACT_VIEW_LINES),
+            None => (tool.output.as_str(), TOOL_OUTPUT_LINES),
         };
-        let hidden_lines = tool
-            .output
-            .lines()
-            .count()
-            .saturating_sub(TOOL_OUTPUT_LINES);
+        let output: Vec<String> = if open {
+            let lines: Vec<&str> = text.lines().collect();
+            let skip = lines.len().saturating_sub(keep);
+            lines[skip..].iter().map(|l| (*l).to_owned()).collect()
+        } else {
+            Vec::new()
+        };
+        let hidden_lines = text.lines().count().saturating_sub(keep);
+        let artifact_bar = tool
+            .artifact
+            .as_ref()
+            .filter(|_| open)
+            .map(|a| self.artifact_bar(key, a, "output", cx));
         hit(format!("tool-{}-{}-{}", key.0, key.1, key.2))
             .flex()
             .flex_col()
@@ -952,18 +1021,21 @@ impl Desk {
                                 .child(e),
                         )
                     })
+                    .when(state == ToolStatus::Pending, |d| {
+                        d.child(mono(10.5, W3).flex_shrink_0().child("pending"))
+                    })
                     .child(
                         mono(10.5, W5)
                             .flex_shrink_0()
                             .child(duration(tool.duration_ms)),
                     )
-                    .child(
-                        div()
-                            .w(px(12.))
-                            .flex()
-                            .justify_center()
-                            .child(status_mark(tool.done, failed, pulse)),
-                    ),
+                    .child(div().w(px(12.)).flex().justify_center().child(
+                        if state == ToolStatus::Pending {
+                            pending_mark()
+                        } else {
+                            status_mark(tool.done, failed, pulse)
+                        },
+                    )),
             )
             .when(open, |d| {
                 d.child(
@@ -988,6 +1060,7 @@ impl Desk {
                                 )))
                             },
                         )
+                        .when_some(artifact_bar, |d, bar| d.child(bar))
                         .when(hidden_lines > 0, |d| {
                             d.child(mono(10.5, W5).child(format!("{hidden_lines} earlier lines")))
                         })
@@ -1022,13 +1095,13 @@ impl Desk {
         let running = run.iter().filter(|(_, t)| !t.done).count();
         let failed = run
             .iter()
-            .filter(|(_, t)| t.is_error || t.exit_code.is_some_and(|c| c != 0))
+            .filter(|(_, t)| t.state() == ToolStatus::Error)
             .count();
         let key = (ti, si, GROUP_BASE + run[0].0);
         let open = self.is_open(key, running > 0 || failed > 0);
         let mut counts: Vec<(ToolKind, usize)> = Vec::new();
         for (_, tool) in run {
-            let kind = ToolKind::of(&tool.name);
+            let kind = ToolKind::of_tool(tool);
             match counts.iter_mut().find(|(k, _)| *k == kind) {
                 Some((_, n)) => *n += 1,
                 None => counts.push((kind, 1)),
@@ -1107,21 +1180,30 @@ impl Desk {
         el.into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn diff_card(
         &self,
         key: Key,
         path: &str,
         body: &str,
         state: DiffState,
+        (added, removed): (u64, u64),
+        artifact: Option<&ArtifactRef>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (lines, stat) = diff::parse(body);
         let open = self.is_open(key, false);
-        let limit = if open {
-            DIFF_FULL_LINES
-        } else {
-            DIFF_PREVIEW_LINES
+        let full = artifact
+            .and_then(|a| self.artifact_body(a))
+            .filter(|_| open);
+        let (lines, _) = diff::parse(full.as_ref().map_or(body, |b| b.text.as_str()));
+        let limit = match (open, &full) {
+            (true, Some(_)) => DIFF_ARTIFACT_LINES,
+            (true, None) => DIFF_FULL_LINES,
+            (false, _) => DIFF_PREVIEW_LINES,
         };
+        let artifact_bar = artifact
+            .filter(|_| open)
+            .map(|a| self.artifact_bar(key, a, "diff", cx));
         let shown = lines.len().min(limit);
         let hidden = lines.len() - shown;
         let (file, dir) = path_parts(path);
@@ -1177,12 +1259,12 @@ impl Desk {
                     .child(
                         mono(11., W1)
                             .text_color(green(0.95))
-                            .child(format!("+{}", stat.added)),
+                            .child(format!("+{added}")),
                     )
                     .child(
                         mono(11., W1)
                             .text_color(red(0.95))
-                            .child(format!("\u{2212}{}", stat.removed)),
+                            .child(format!("\u{2212}{removed}")),
                     )
                     .when(!state_word.is_empty(), |d| {
                         d.child(mono(10.5, state_level).child(state_word))
@@ -1220,7 +1302,10 @@ impl Desk {
                             ))
                     })),
             )
-            .when(hidden > 0 || open, |d| {
+            .when_some(artifact_bar, |d, bar| {
+                d.child(div().px(px(14.)).pb(px(6.)).child(bar))
+            })
+            .when(hidden > 0 || open || artifact.is_some(), |d| {
                 d.child(
                     hit(format!("diff-more-{}-{}-{}", key.0, key.1, key.2))
                         .px(px(14.))
@@ -1238,6 +1323,8 @@ impl Desk {
                                 .text_color(ink(W4))
                                 .child(if open {
                                     "Collapse".to_owned()
+                                } else if hidden == 0 {
+                                    "Show full diff".to_owned()
                                 } else {
                                     format!("Show {hidden} more lines")
                                 }),
@@ -1245,6 +1332,67 @@ impl Desk {
                 )
             })
             .into_any_element()
+    }
+}
+
+impl Desk {
+    fn artifact_body(&self, artifact: &ArtifactRef) -> Option<Arc<ArtifactBody>> {
+        let tab = self.selected.as_deref()?;
+        match self.store.artifacts.get(tab, &artifact.id)? {
+            ArtifactState::Ready(body) => Some(body.clone()),
+            _ => None,
+        }
+    }
+
+    /// "Preview of N KB" with an action that loads the full body once, off the UI thread.
+    fn artifact_bar(
+        &self,
+        key: Key,
+        artifact: &ArtifactRef,
+        what: &str,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let tab = self.selected.clone().unwrap_or_default();
+        let size = bytes_label(artifact.bytes);
+        let (note, action) = match self.store.artifacts.get(&tab, &artifact.id) {
+            None => (
+                format!("preview \u{00B7} full {what} {size}"),
+                Some("Open full"),
+            ),
+            Some(ArtifactState::Loading) => (format!("loading {size}\u{2026}"), None),
+            Some(ArtifactState::Failed(err)) => (first_line(err, 120), Some("Retry")),
+            Some(ArtifactState::Ready(body)) if body.truncated => (
+                format!(
+                    "first {} of {size} \u{00B7} the rest stays on the daemon",
+                    bytes_label(body.bytes as u64)
+                ),
+                None,
+            ),
+            Some(ArtifactState::Ready(_)) => (format!("full {what} \u{00B7} {size}"), None),
+        };
+        let artifact = artifact.clone();
+        hit(format!("art-{}-{}-{}", key.0, key.1, key.2))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(22.))
+            .child(icon("\u{E8E5}", 10., W5))
+            .child(mono(10.5, W5).truncate().child(note))
+            .when_some(action, |d, label| {
+                d.child(
+                    mono(10.5, W2)
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(white(0.06))
+                        .hover(|d| d.bg(white(0.1)))
+                        .cursor_pointer()
+                        .child(label),
+                )
+                .cursor_pointer()
+                .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                    desk.request_artifact(&tab, &artifact, cx);
+                }))
+            })
     }
 }
 
@@ -1340,10 +1488,28 @@ mod tests {
         assert_eq!(tokens(210_400), "211k");
         assert_eq!(tokens(1_048_576), "1M");
         assert_eq!(tokens(1_500_000), "1.5M");
+        assert_eq!(bytes_label(18_259), "18 KB");
+        assert_eq!(bytes_label(2_097_152), "2.0 MB");
         assert_eq!(
             path_parts("C:\\Users\\x\\src\\a.rs"),
             ("a.rs".into(), "x/src".into())
         );
+    }
+
+    #[test]
+    fn acp_kind_fills_in_for_unknown_tool_names() {
+        let tool = ToolCall {
+            name: "terminal".into(),
+            kind: Some("execute".into()),
+            ..ToolCall::default()
+        };
+        assert_eq!(ToolKind::of_tool(&tool), ToolKind::Shell);
+        let tool = ToolCall {
+            name: "Grep".into(),
+            kind: Some("execute".into()),
+            ..ToolCall::default()
+        };
+        assert_eq!(ToolKind::of_tool(&tool), ToolKind::Search);
     }
 
     #[test]

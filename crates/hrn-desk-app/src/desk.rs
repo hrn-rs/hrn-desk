@@ -12,10 +12,10 @@ use gpui::{
     Subscription, Task, Window, actions, px,
 };
 use hrn_desk_core::protocol::{
-    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, StructuredProtocol, TabCommand, TabDto,
-    TabEvent, TabEventEnvelope, TabTransport,
+    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
+    TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
 };
-use hrn_desk_core::store::{RowKey, legacy_turns, row_keys, splice_for};
+use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
 use hrn_desk_term::{TermEvent, TermSource, TerminalView};
@@ -309,6 +309,7 @@ impl Desk {
     }
 
     fn load_mock(&mut self, cx: &mut Context<Self>) {
+        self.store.set_caps(&mock::capabilities());
         self.store.set_snapshot(mock::workspaces(), mock::tabs());
         for tab in mock::tabs() {
             let mut script = mock::tab_script(&tab.id);
@@ -343,11 +344,15 @@ impl Desk {
                 protocol_version,
                 health,
             } => {
+                let changed = self.store.set_caps(&health.capabilities);
                 self.store.connection = Connection::Live {
                     addr,
                     protocol_version,
                     version: health.version,
                 };
+                if changed {
+                    self.sync_tab_streams();
+                }
             }
             CoreMsg::Disconnected(err) => self.store.connection = Connection::Offline(err),
             CoreMsg::Snapshot { workspaces, tabs } => {
@@ -373,6 +378,16 @@ impl Desk {
             CoreMsg::TabEvents { tab_id, events } => {
                 self.smoke.tab_events += events.len() as u64;
                 self.store.apply_tab_events(&tab_id, &events);
+                if self.store.has_events(&tab_id) {
+                    self.drop_transcript(&tab_id);
+                }
+            }
+            CoreMsg::Artifact {
+                tab_id,
+                artifact_id,
+                result,
+            } => {
+                self.store.artifacts.finish(&tab_id, &artifact_id, result);
             }
             CoreMsg::TabStreamClosed { error, .. } => {
                 if error.is_some() {
@@ -394,25 +409,29 @@ impl Desk {
         self.sync_list();
     }
 
-    /// One typed event stream per structured tab, replayed from the start.
+    /// One typed event stream per structured tab, and per PTY agent tab when the daemon
+    /// tails their transcripts; replayed from the start.
     fn sync_tab_streams(&mut self) {
         let Backend::Live(client) = &self.backend else {
             return;
         };
-        let wanted: HashSet<String> = self
-            .store
-            .tabs
-            .iter()
-            .filter(|t| t.is_structured())
-            .map(|t| t.id.clone())
-            .collect();
+        let wanted: HashSet<String> = self.store.streamed_tabs().into_iter().collect();
+        let mut dropped = Vec::new();
         self.tab_streams.retain(|id, handle| {
             let keep = wanted.contains(id);
             if !keep {
                 handle.cancel();
+                dropped.push(id.clone());
             }
             keep
         });
+        // A PTY timeline stops updating once its stream goes (an older daemon came back), so
+        // it must not keep shadowing the local transcript.
+        for id in dropped {
+            if self.store.tab(&id).is_some_and(|t| !t.is_structured()) {
+                self.store.timelines.remove(&id);
+            }
+        }
         for id in wanted {
             if !self.tab_streams.contains_key(&id) {
                 let handle =
@@ -482,7 +501,10 @@ impl Desk {
         let Some(path) = tab.transcript_path.clone() else {
             return;
         };
-        if tab.is_structured() || !std::path::Path::new(&path).is_file() {
+        if tab.is_structured()
+            || self.store.has_events(&tab.id)
+            || !std::path::Path::new(&path).is_file()
+        {
             return;
         }
         self.transcript_order.retain(|id| id != &tab.id);
@@ -500,8 +522,45 @@ impl Desk {
         }
     }
 
+    /// The daemon now streams this tab, so the local log reader is redundant.
+    fn drop_transcript(&mut self, tab_id: &str) {
+        if let Some(handle) = self.transcript_watches.remove(tab_id) {
+            handle.cancel();
+        }
+        self.transcript_order.retain(|id| id != tab_id);
+        self.transcripts.remove(tab_id);
+    }
+
+    /// Starts a lazy fetch of an artifact body for the selected tab.
+    pub(crate) fn request_artifact(
+        &mut self,
+        tab_id: &str,
+        artifact: &ArtifactRef,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.store.artifacts.begin(tab_id, &artifact.id) {
+            return;
+        }
+        match &self.backend {
+            Backend::Live(client) => streams::spawn_artifact_fetch(
+                client.clone(),
+                tab_id.to_owned(),
+                artifact.id.clone(),
+                ARTIFACT_FETCH_MAX_BYTES,
+                self.emit.clone(),
+            ),
+            Backend::Mock => {
+                let result = mock::artifact(tab_id, &artifact.id)
+                    .ok_or_else(|| "not in the mock fleet".to_owned());
+                self.store.artifacts.finish(tab_id, &artifact.id, result);
+            }
+        }
+        cx.notify();
+    }
+
     pub(crate) fn has_transcript(&self, tab: &TabDto) -> bool {
         tab.is_structured()
+            || self.store.has_events(&tab.id)
             || !tab.chat_history.is_empty()
             || tab
                 .transcript_path
@@ -1165,6 +1224,9 @@ impl Desk {
             "connection": connection,
             "addr": addr,
             "protocol_version": protocol,
+            "capabilities": self.store.caps.iter().collect::<Vec<_>>(),
+            "streamed_tabs": self.tab_streams.len(),
+            "artifact_cache_bytes": self.store.artifacts.bytes(),
             "read_only": self.read_only(),
             "workspaces": self.store.workspaces.len(),
             "tabs": self.store.tabs.len(),

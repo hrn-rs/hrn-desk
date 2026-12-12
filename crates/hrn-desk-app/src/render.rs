@@ -532,7 +532,7 @@ impl Desk {
                 }))
                 .child(label)
         };
-        let feed_label = if tab.is_structured() {
+        let feed_label = if tab.is_structured() || self.store.has_events(&tab.id) {
             "Structured"
         } else {
             "Transcript"
