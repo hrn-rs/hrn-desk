@@ -231,6 +231,19 @@ pub fn duration(ms: Option<u64>) -> String {
     }
 }
 
+/// Time a running turn has taken, or None when the start can't be a live turn's:
+/// mock and replayed logs carry relative or long-past timestamps.
+pub fn turn_elapsed(started_ms: Option<u64>, now_ms: u64) -> Option<u64> {
+    const MAX_TURN_MS: u64 = 24 * 3_600_000;
+    const SKEW_MS: u64 = 5_000;
+    let start = started_ms.filter(|s| *s > 1_600_000_000_000)?;
+    if start > now_ms + SKEW_MS {
+        return None;
+    }
+    let elapsed = now_ms.saturating_sub(start);
+    (elapsed <= MAX_TURN_MS).then_some(elapsed)
+}
+
 fn clock(ms: u64) -> String {
     i64::try_from(ms)
         .ok()
@@ -561,12 +574,7 @@ impl Desk {
 
     fn working_row(&self, turn: &Turn) -> Div {
         let pulse = self.pulse();
-        // Mock and replayed logs can carry relative timestamps; only wall-clock starts get a timer.
-        let elapsed = turn
-            .started_ms
-            .filter(|s| *s > 1_600_000_000_000)
-            .map(|s| duration(Some(crate::desk::now_ms().saturating_sub(s))))
-            .unwrap_or_default();
+        let elapsed = duration(turn_elapsed(turn.started_ms, crate::desk::now_ms()));
         div()
             .flex()
             .items_center()
@@ -1525,6 +1533,21 @@ fn diagnostic(message: &str, error: bool) -> Div {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn working_timer_shows_only_plausible_turns() {
+        let now = 1_765_600_000_000;
+        assert_eq!(turn_elapsed(Some(now - 95_000), now), Some(95_000));
+        assert_eq!(duration(turn_elapsed(Some(now - 95_000), now)), "1m35s");
+        // a year-old start, as in the mock fixtures
+        assert_eq!(turn_elapsed(Some(now - 8806 * 3_600_000), now), None);
+        assert_eq!(turn_elapsed(Some(0), now), None);
+        assert_eq!(turn_elapsed(Some(42), now), None);
+        assert_eq!(turn_elapsed(None, now), None);
+        assert_eq!(turn_elapsed(Some(now + 60_000), now), None);
+        assert_eq!(turn_elapsed(Some(now + 2_000), now), Some(0));
+        assert_eq!(duration(turn_elapsed(Some(0), now)), "");
+    }
 
     #[test]
     fn diff_line_runs_cover_the_text_and_style_tokens() {
