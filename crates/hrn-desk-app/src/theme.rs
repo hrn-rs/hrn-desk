@@ -71,3 +71,12 @@ pub fn chip(level: f32) -> Div {
         .border_1()
         .border_color(white(0.08))
 }
+
+/// Muted diff and failure tints, the only hues in the palette.
+pub fn green(alpha: f32) -> Hsla {
+    hsla(145. / 360., 0.38, 0.62, alpha)
+}
+
+pub fn red(alpha: f32) -> Hsla {
+    hsla(355. / 360., 0.55, 0.66, alpha)
+}

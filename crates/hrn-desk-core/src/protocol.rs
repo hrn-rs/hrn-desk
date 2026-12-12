@@ -278,6 +278,8 @@ pub struct TabDto {
     #[serde(default)]
     pub chat_history: Vec<ChatTurnEntry>,
     #[serde(default)]
+    pub transcript_path: Option<String>,
+    #[serde(default)]
     pub capabilities: Option<BackendCaps>,
     #[serde(default)]
     pub last_seq: u64,

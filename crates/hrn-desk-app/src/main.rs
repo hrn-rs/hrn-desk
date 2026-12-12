@@ -2,7 +2,9 @@
 
 mod desk;
 mod diff;
+mod feed;
 mod input;
+mod markdown;
 mod render;
 mod theme;
 

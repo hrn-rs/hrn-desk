@@ -9,6 +9,8 @@ use std::time::Duration;
 use crate::client::Client;
 use crate::http::{self, SseEvent};
 use crate::protocol::{HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto};
+use crate::store::Turn;
+use crate::transcript::TranscriptTail;
 
 #[derive(Clone, Debug)]
 pub enum CoreMsg {
@@ -34,6 +36,11 @@ pub enum CoreMsg {
     ActionDone {
         label: String,
         error: Option<String>,
+    },
+    /// Turns rebuilt from the agent's own session log.
+    Transcript {
+        tab_id: String,
+        turns: Arc<Vec<Turn>>,
     },
 }
 
@@ -203,4 +210,33 @@ pub fn spawn_action(
         let error = action().err();
         emit(CoreMsg::ActionDone { label, error });
     });
+}
+
+/// Follows a tab's session log on disk and emits its turns whenever it grows.
+pub fn spawn_transcript_watch(tab_id: String, path: String, emit: Emit) -> StreamHandle {
+    let handle = StreamHandle::default();
+    let h = handle.clone();
+    std::thread::Builder::new()
+        .name(format!("transcript-{tab_id}"))
+        .spawn(move || {
+            let mut tail = TranscriptTail::new(path);
+            let mut quiet = 0u32;
+            while !h.is_cancelled() {
+                match tail.poll() {
+                    Ok(true) => {
+                        quiet = 0;
+                        emit(CoreMsg::Transcript {
+                            tab_id: tab_id.clone(),
+                            turns: Arc::new(tail.builder().turns().to_vec()),
+                        });
+                    }
+                    Ok(false) | Err(_) => quiet = quiet.saturating_add(1),
+                }
+                // Fast while the agent writes, slower once the log has been still for a while.
+                let wait = if quiet < 20 { 150 } else { 600 };
+                sleep_unless_cancelled(&h, Duration::from_millis(wait));
+            }
+        })
+        .expect("spawn transcript thread");
+    handle
 }

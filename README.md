@@ -14,6 +14,22 @@ Flags: `--profile NAME` (HRN_PROFILE layout), `--no-blur`, `--select TAB` (id or
 fragment), `--view feed|terminal`, `--window X,Y,W,H`, `--smoke SECONDS [--smoke-report PATH]`
 (read-only run that prints a JSON report and exits).
 
+## Transcript
+
+The Transcript view is the default for every tab with history. It takes turns from, in order:
+
+1. typed `tab_events` of structured tabs (ACP / `-p` daemons),
+2. the agent's own session log at the tab's `transcript_path` (antigravity
+   `transcript_full.jsonl` or a Claude Code project JSONL), tailed from disk, so PTY tabs of the
+   ec4ffe7 daemon get thinking, tool calls with output and exit codes, edit diffs and plans,
+3. the flat `chat_history`.
+
+Only the last 3 MiB of a session log are read on attach. The raw PTY stays one click away in the
+Terminal segment.
+
+`cargo run --release -p hrn-desk-core --example transcript_dump -- <path.jsonl>` prints what the
+parser makes of a log.
+
 ## Keys
 
 | Key | Action |

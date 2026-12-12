@@ -134,6 +134,15 @@ impl Client {
         )
     }
 
+    /// Interrupts the active turn of a structured tab.
+    pub fn cancel(&self, tab_id: &str) -> Result<(), ClientError> {
+        self.post(
+            "cancel",
+            &format!("/v1/mux/tabs/{tab_id}/cancel"),
+            &serde_json::json!({}),
+        )
+    }
+
     pub fn switch_transport(
         &self,
         tab_id: &str,

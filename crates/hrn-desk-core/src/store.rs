@@ -11,7 +11,7 @@ use crate::protocol::{
 
 const TOOL_TAIL_BYTES: usize = 4096;
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ToolCall {
     pub call_id: String,
     pub name: String,
@@ -28,6 +28,7 @@ pub enum Item {
     Thinking {
         text: String,
         live: bool,
+        duration_ms: Option<u64>,
     },
     Message {
         text: String,
@@ -87,6 +88,9 @@ pub struct Turn {
     pub usage: Option<Usage>,
     pub error: Option<String>,
     pub version: u64,
+    pub started_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+    pub attachments: usize,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -116,6 +120,7 @@ impl Timeline {
         }
         self.version += 1;
         let version = self.version;
+        let at = (env.timestamp_ms > 0).then_some(env.timestamp_ms);
 
         if let TabEvent::TurnStart {
             turn_id, user_text, ..
@@ -125,6 +130,7 @@ impl Timeline {
                 id: turn_id.clone(),
                 user_text: user_text.clone(),
                 version,
+                started_ms: at,
                 ..Turn::default()
             });
             return true;
@@ -159,6 +165,7 @@ impl Timeline {
                 model, usage, text, ..
             } => {
                 turn.state = TurnState::Done;
+                turn.ended_ms = at;
                 turn.model.clone_from(model);
                 turn.usage = *usage;
                 finalize_live(turn, text);
@@ -166,6 +173,7 @@ impl Timeline {
             }
             TabEvent::TurnError { code, message, .. } => {
                 turn.state = TurnState::Error;
+                turn.ended_ms = at;
                 turn.error = Some(format!("{code}: {message}"));
                 finalize_live(turn, "");
                 return true;
@@ -268,10 +276,13 @@ impl Timeline {
         let step = step_for(turn, env.step_id.as_deref(), version);
         match &env.event {
             TabEvent::ThinkingDelta { delta, .. } => match step.items.last_mut() {
-                Some(Item::Thinking { text, live: true }) => text.push_str(delta),
+                Some(Item::Thinking {
+                    text, live: true, ..
+                }) => text.push_str(delta),
                 _ => step.items.push(Item::Thinking {
                     text: delta.clone(),
                     live: true,
+                    duration_ms: None,
                 }),
             },
             TabEvent::TextDelta { delta, .. } => match step.items.last_mut() {
@@ -431,6 +442,7 @@ fn replace_live(step: &mut Step, thinking: bool, final_text: &str) {
         Item::Thinking {
             text: final_text.to_owned(),
             live: false,
+            duration_ms: None,
         }
     } else {
         Item::Message {

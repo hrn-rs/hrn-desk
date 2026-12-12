@@ -3,24 +3,21 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, Hsla, Render, SharedString,
-    Stateful, Window, WindowControlArea, div, hsla, list, px,
+    AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, Render, SharedString, Stateful,
+    Window, WindowControlArea, div, hsla, list, px,
 };
-use hrn_desk_core::protocol::{
-    ApprovalRequest, DiagnosticSeverity, DiffState, SubagentStatus, TabDto, TabRole, TabStatus,
-    TodoStatus,
-};
-use hrn_desk_core::store::{Item, ItemGroup, Priority, ToolCall, group_items};
-use hrn_desk_core::{Connection, TurnState};
+use hrn_desk_core::Connection;
+use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus};
+use hrn_desk_core::store::Priority;
 
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
-use crate::diff::{self, LineKind};
+use crate::feed::tokens;
 use crate::theme::{
     ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, base,
-    chip, glass, ink, mono, white,
+    chip, glass, ink, mono, red, white,
 };
 
-const COMPOSER_HEIGHT: f32 = 96.;
+const COMPOSER_HEIGHT: f32 = 112.;
 const TRAY_HEIGHT: f32 = 112.;
 
 fn status_level(tab: &TabDto) -> f32 {
@@ -56,53 +53,20 @@ fn short(text: &str, max: usize) -> String {
     }
 }
 
-/// The most telling argument of a tool call: a command, a path or a pattern.
-fn tool_subject(tool: &ToolCall) -> String {
-    let parsed: Option<serde_json::Value> = serde_json::from_str(&tool.arguments).ok();
-    let pick = parsed.as_ref().and_then(|v| {
-        [
-            "command",
-            "cmd",
-            "path",
-            "file_path",
-            "pattern",
-            "query",
-            "url",
-        ]
-        .iter()
-        .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_owned))
-        .or_else(|| {
-            v.as_object()?
-                .values()
-                .find_map(|x| x.as_str().map(str::to_owned))
-        })
-    });
-    short(&pick.unwrap_or_else(|| tool.arguments.clone()), 90)
-}
-
-fn duration(ms: Option<u64>) -> String {
-    match ms {
-        Some(ms) if ms >= 60_000 => format!("{}m{:02}s", ms / 60_000, (ms % 60_000) / 1000),
-        Some(ms) if ms >= 1000 => format!("{:.1}s", ms as f32 / 1000.),
-        Some(ms) => format!("{ms}ms"),
-        None => String::new(),
-    }
-}
-
-fn tool_glyph(tool: &ToolCall) -> (&'static str, f32) {
-    match (tool.done, tool.is_error) {
-        (false, _) => ("\u{25CF}", W1),
-        (true, true) => ("\u{00D7}", W2),
-        (true, false) => ("\u{2713}", W4),
-    }
-}
-
 fn section_label(text: &str) -> Div {
     div()
-        .text_size(px(10.5))
+        .text_size(px(10.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink(W5))
         .child(text.to_uppercase())
+}
+
+/// Whether a tab deserves attention in the rail: busy, blocked or broken.
+fn is_active(tab: &TabDto) -> bool {
+    matches!(
+        tab.status,
+        TabStatus::Working | TabStatus::WaitingInput | TabStatus::Error | TabStatus::Starting
+    )
 }
 
 impl Desk {
@@ -242,6 +206,22 @@ impl Desk {
             )
     }
 
+    /// Status dot: breathing while working, a ring when blocked, tinted on error.
+    fn status_dot(&self, tab: &TabDto, priority: Priority) -> Div {
+        let dot = div().size(px(6.)).rounded_full().flex_shrink_0();
+        match (tab.status, priority) {
+            (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => {
+                dot.size(px(7.)).border_1().border_color(ink(W1))
+            }
+            (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(red(0.9)),
+            (TabStatus::Working, _) => dot.bg(white(0.88)),
+            (TabStatus::Starting, _) => dot.bg(white(0.5)),
+            (_, Priority::Done) => dot.bg(white(0.55)),
+            (TabStatus::Idle, _) => dot.bg(white(0.2)),
+            _ => dot.border_1().border_color(white(0.16)),
+        }
+    }
+
     fn tab_row(
         &self,
         tab: &TabDto,
@@ -251,35 +231,39 @@ impl Desk {
     ) -> Stateful<Div> {
         let selected = self.selected.as_deref() == Some(tab.id.as_str());
         let priority = self.store.priority(tab);
-        let glyph = match tab.effective_role() {
-            TabRole::Director => "\u{25C8}",
-            TabRole::Subdirector => "\u{25C7}",
-            _ => "\u{00B7}",
-        };
-        let marker = match priority {
-            Priority::Waiting => Some(("\u{25C6}", W1)),
-            Priority::Error => Some(("\u{00D7}", W2)),
-            Priority::Done => Some(("\u{2713}", W3)),
-            Priority::Quiet => None,
+        let lead = matches!(
+            tab.effective_role(),
+            TabRole::Director | TabRole::Subdirector
+        );
+        let state = match (tab.status, priority) {
+            (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => Some(("needs you", ink(W1))),
+            (TabStatus::Error, _) => Some(("error", red(0.95))),
+            (TabStatus::Working, _) => Some(("working", ink(W3))),
+            _ => None,
         };
         let tab_id = tab.id.clone();
         div()
             .id(id)
+            .w_full()
             .flex()
             .items_center()
-            .gap(px(8.))
-            .h(px(26.))
-            .pl(px(8. + f32::from(depth) * 14.))
+            .gap(px(9.))
+            .h(px(28.))
+            .pl(px(10. + f32::from(depth) * 14.))
             .pr(px(8.))
-            .rounded(px(7.))
-            .when(selected, |d| d.bg(white(0.075)))
-            .hover(|d| d.bg(white(0.045)))
+            .rounded(px(8.))
+            .border_1()
+            .border_color(if selected { white(0.07) } else { white(0.) })
+            .when(selected, |d| d.bg(white(0.065)))
+            .when(!selected, |d| d.hover(|d| d.bg(white(0.035))))
             .cursor_pointer()
             .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| desk.select_tab(&tab_id, cx)))
             .child(
-                mono(11., if selected { W1 } else { W4 })
-                    .w(px(10.))
-                    .child(glyph),
+                div()
+                    .w(px(8.))
+                    .flex()
+                    .justify_center()
+                    .child(self.status_dot(tab, priority)),
             )
             .child(
                 div()
@@ -287,108 +271,95 @@ impl Desk {
                     .min_w(px(0.))
                     .truncate()
                     .text_size(px(13.))
-                    .text_color(ink(if selected { W1 } else { W2 }))
+                    .when(lead, |d| d.font_weight(FontWeight::MEDIUM))
+                    .text_color(ink(if selected {
+                        W1
+                    } else if is_active(tab) {
+                        W2
+                    } else {
+                        W3
+                    }))
                     .child(tab.title.clone()),
             )
-            .when_some(marker, |d, (g, level)| d.child(mono(11., level).child(g)))
-            .child(mono(10., W5).flex_shrink_0().child(format!(
-                "{} {}",
-                tab.driver.badge(),
-                status_word(tab)
-            )))
+            .when_some(state, |d, (word, color)| {
+                d.child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(11.))
+                        .text_color(color)
+                        .child(word),
+                )
+            })
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .font_family(MONO)
+                    .text_size(px(9.5))
+                    .text_color(ink(if selected { W4 } else { W5 }))
+                    .child(tab.driver.badge()),
+            )
     }
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let inbox = self.store.inbox();
         let labels = [
-            (
-                "\u{25C6}",
-                "\u{0416}\u{0434}\u{0443}\u{0442} \u{0442}\u{0435}\u{0431}\u{044F}",
-                W1,
-            ),
-            (
-                "\u{00D7}",
-                "\u{041E}\u{0448}\u{0438}\u{0431}\u{043A}\u{0438}",
-                W2,
-            ),
-            (
-                "\u{2713}",
-                "\u{0413}\u{043E}\u{0442}\u{043E}\u{0432}\u{043E}",
-                W3,
-            ),
+            "\u{0416}\u{0434}\u{0443}\u{0442} \u{0442}\u{0435}\u{0431}\u{044F}",
+            "\u{041E}\u{0448}\u{0438}\u{0431}\u{043A}\u{0438}",
+            "\u{0413}\u{043E}\u{0442}\u{043E}\u{0432}\u{043E}",
         ];
-        let mut inbox_el = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(section_label("Inbox").mb(px(4.)));
-        let mut any = false;
-        for (bucket, ((_, tabs), (glyph, label, level))) in inbox.iter().zip(labels).enumerate() {
+        let inbox_total: usize = inbox.iter().map(|(_, tabs)| tabs.len()).sum();
+        let mut inbox_el = div().flex().flex_col().gap(px(1.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .h(px(22.))
+                .child(section_label("Inbox"))
+                .when(inbox_total > 0, |d| {
+                    d.child(mono(10., W3).child(inbox_total.to_string()))
+                }),
+        );
+        for (bucket, ((_, tabs), label)) in inbox.iter().zip(labels).enumerate() {
             if tabs.is_empty() {
                 continue;
             }
-            any = true;
             inbox_el = inbox_el.child(
                 div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .px(px(8.))
+                    .px(px(10.))
                     .pt(px(6.))
                     .pb(px(2.))
-                    .child(mono(11., level).child(glyph))
-                    .child(div().text_size(px(12.)).text_color(ink(level)).child(label))
-                    .child(chip(W4).child(tabs.len().to_string())),
+                    .text_size(px(11.))
+                    .text_color(ink(W4))
+                    .child(label),
             );
             for (i, tab) in tabs.iter().take(6).enumerate() {
                 inbox_el =
-                    inbox_el.child(self.tab_row(tab, 1, format!("inbox-{bucket}-{i}").into(), cx));
+                    inbox_el.child(self.tab_row(tab, 0, format!("inbox-{bucket}-{i}").into(), cx));
             }
         }
-        if !any {
-            inbox_el = inbox_el.child(mono(11., W5).px(px(8.)).child("nothing needs you"));
+        if inbox_total == 0 {
+            inbox_el = inbox_el.child(
+                div()
+                    .px(px(10.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(ink(W5))
+                    .child("All clear"),
+            );
         }
 
         let mut fleet = div().flex().flex_col().gap(px(1.));
         for (gi, group) in self.store.fleet().into_iter().enumerate() {
             let director_group =
                 group.workspace.is_none() && gi == 0 && group.tabs.iter().all(|t| t.depth == 0);
-            let (name, branch, ws_id) = match &group.workspace {
-                Some(ws) => (
-                    ws.name.clone(),
-                    ws.git_branch.clone().unwrap_or_default(),
-                    Some(ws.id.clone()),
-                ),
-                None if gi == 0 && group.tabs.iter().all(|t| t.depth == 0) => {
-                    ("Director".into(), String::new(), None)
-                }
-                None => ("unassigned".into(), String::new(), None),
-            };
-            let open = ws_id
-                .as_ref()
-                .is_none_or(|id| self.open_workspaces.contains(id));
             let tabs: Vec<&TabDto> = group
                 .tabs
                 .iter()
                 .filter_map(|t| self.store.tab(&t.tab_id))
                 .collect();
-            let barcode =
-                div()
-                    .flex()
-                    .items_end()
-                    .gap(px(1.5))
-                    .h(px(12.))
-                    .children(tabs.iter().map(|t| {
-                        let level = status_level(t);
-                        div()
-                            .w(px(2.))
-                            .h(px(if t.status == TabStatus::Error {
-                                7.
-                            } else {
-                                12.
-                            }))
-                            .bg(ink(level))
-                    }));
             if director_group {
                 for (ti, tab) in tabs.iter().enumerate() {
                     fleet =
@@ -396,18 +367,56 @@ impl Desk {
                 }
                 continue;
             }
+            let (name, branch, ws_id) = match &group.workspace {
+                Some(ws) => (
+                    ws.name.clone(),
+                    ws.git_branch.clone().unwrap_or_default(),
+                    Some(ws.id.clone()),
+                ),
+                None => ("Unassigned".into(), String::new(), None),
+            };
+            let open = ws_id
+                .as_ref()
+                .is_none_or(|id| self.open_workspaces.contains(id));
+            let active: Vec<&&TabDto> = tabs.iter().filter(|t| is_active(t)).collect();
+            let blocked = active.iter().any(|t| {
+                t.status == TabStatus::WaitingInput || self.store.priority(t) == Priority::Waiting
+            });
+            let failed = active.iter().any(|t| t.status == TabStatus::Error);
+            let indicator = if active.is_empty() {
+                mono(10., W5)
+                    .child(tabs.len().to_string())
+                    .into_any_element()
+            } else {
+                let dot = div().size(px(6.)).rounded_full();
+                let dot = if blocked {
+                    dot.border_1().border_color(ink(W1))
+                } else if failed {
+                    dot.bg(red(0.9))
+                } else {
+                    dot.bg(white(0.88))
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dot)
+                    .child(mono(10., W2).child(active.len().to_string()))
+                    .into_any_element()
+            };
             let toggle_id = ws_id.clone();
             fleet = fleet.child(
                 div()
                     .id(SharedString::from(format!("ws-{gi}")))
+                    .w_full()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(28.))
-                    .px(px(8.))
-                    .mt(px(6.))
-                    .rounded(px(7.))
-                    .hover(|d| d.bg(white(0.04)))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .mt(px(8.))
+                    .rounded(px(8.))
+                    .hover(|d| d.bg(white(0.035)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                         if let Some(id) = &toggle_id
@@ -417,24 +426,35 @@ impl Desk {
                         }
                         cx.notify();
                     }))
-                    .child(mono(10., W5).w(px(10.)).child(if open {
-                        "\u{25BE}"
-                    } else {
-                        "\u{25B8}"
-                    }))
                     .child(
                         div()
+                            .w(px(8.))
+                            .font_family(ICONS)
+                            .text_size(px(7.5))
+                            .text_color(ink(W5))
+                            .child(if open { "\u{E70D}" } else { "\u{E76C}" }),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(150.))
+                            .truncate()
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(W2))
-                            .truncate()
                             .child(name),
                     )
-                    .when(!branch.is_empty(), |d| {
-                        d.child(mono(10., W5).truncate().child(branch))
-                    })
-                    .child(div().flex_1())
-                    .child(barcode),
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(MONO)
+                            .text_size(px(10.))
+                            .text_color(ink(W5))
+                            .child(branch),
+                    )
+                    .child(indicator),
             );
             if open {
                 for (ti, (tab, ft)) in tabs.iter().zip(&group.tabs).enumerate() {
@@ -455,12 +475,14 @@ impl Desk {
             .flex()
             .flex_col()
             .gap(px(14.))
-            .px(px(10.))
-            .pt(px(6.))
+            .px(px(8.))
+            .pt(px(4.))
             .pb(px(16.))
+            .bg(white(0.014))
             .border_r_1()
-            .border_color(white(0.045))
+            .border_color(white(0.055))
             .child(inbox_el)
+            .child(div().mx(px(10.)).h(px(1.)).bg(white(0.05)))
             .child(
                 div()
                     .id("fleet")
@@ -469,7 +491,14 @@ impl Desk {
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .child(section_label("Fleet").mb(px(2.)).px(px(8.)))
+                    .child(
+                        div()
+                            .px(px(10.))
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .child(section_label("Fleet")),
+                    )
                     .child(fleet),
             )
     }
@@ -555,434 +584,136 @@ impl Desk {
             })
     }
 
-    pub(crate) fn render_row(
-        &mut self,
-        ix: usize,
-        _: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
-        let Some(key) = self.rows.get(ix).copied() else {
-            return div().into_any_element();
-        };
-        let Some(turn) = self.turns.get(key.turn) else {
-            return div().into_any_element();
-        };
-        let column = div().w_full().px(px(24.));
-        let inner = div().w_full().max_w(px(STAGE_MAX_WIDTH)).mx_auto();
-        if key.step == usize::MAX {
-            let meta = match turn.state {
-                TurnState::Running => "running".to_owned(),
-                TurnState::Done => {
-                    let mut parts = vec!["done".to_owned()];
-                    if let Some(model) = &turn.model {
-                        parts.push(model.clone());
-                    }
-                    if let Some(u) = turn.usage {
-                        parts.push(format!("{}k tok", u.total_tokens.div_ceil(1000)));
-                    }
-                    parts.join(" \u{00B7} ")
-                }
-                TurnState::Error => "error".to_owned(),
-            };
-            let error = turn.error.clone();
-            return column
-                .pt(px(if ix == 0 { 12. } else { 26. }))
-                .child(
-                    inner
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .flex()
-                                .gap(px(12.))
-                                .items_start()
-                                .child(mono(13., W4).child("\u{203A}"))
-                                .when(!turn.user_text.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex_1()
-                                            .min_w(px(0.))
-                                            .text_size(px(14.5))
-                                            .line_height(px(22.))
-                                            .text_color(ink(W1))
-                                            .child(turn.user_text.clone()),
-                                    )
-                                })
-                                .when(turn.user_text.is_empty(), |d| {
-                                    d.child(
-                                        div()
-                                            .flex_1()
-                                            .text_size(px(12.))
-                                            .text_color(ink(W5))
-                                            .child("background"),
-                                    )
-                                })
-                                .child(mono(10.5, W5).flex_shrink_0().child(meta)),
-                        )
-                        .when_some(error, |d, e| {
-                            d.child(mono(12., W2).pl(px(22.)).child(format!("\u{00D7} {e}")))
-                        }),
-                )
-                .into_any_element();
-        }
-        let Some(step) = turn.steps.get(key.step) else {
-            return div().into_any_element();
-        };
-        let items = step.items.clone();
-        let groups = group_items(&items);
-        let mut body = inner.flex().flex_col().gap(px(8.)).pl(px(22.));
-        for (gi, group) in groups.into_iter().enumerate() {
-            let el = match group {
-                ItemGroup::ToolBatch(tools) => self.tool_batch(&tools),
-                ItemGroup::Single(item) => {
-                    let item_ix = items
-                        .iter()
-                        .position(|i| std::ptr::eq(i, item))
-                        .unwrap_or(gi);
-                    self.item(item, (key.turn, key.step, item_ix), cx)
-                }
-            };
-            body = body.child(el);
-        }
-        column.pt(px(10.)).child(body).into_any_element()
-    }
-
-    fn tool_batch(&self, tools: &[&ToolCall]) -> AnyElement {
-        let running = tools.iter().filter(|t| !t.done).count();
-        let failed = tools.iter().filter(|t| t.is_error).count();
-        let total: u64 = tools.iter().filter_map(|t| t.duration_ms).sum();
-        let summary = tools
-            .iter()
-            .map(|t| {
-                let subject = tool_subject(t);
-                let tail = subject
-                    .rsplit(['/', '\\'])
-                    .next()
-                    .unwrap_or(&subject)
-                    .to_owned();
-                format!("{} {}", t.name, tail)
-            })
-            .collect::<Vec<_>>()
-            .join("  \u{00B7}  ");
-        let state = if running > 0 {
-            format!("{running} running")
-        } else if failed > 0 {
-            format!("{failed} failed")
-        } else {
-            duration(Some(total))
-        };
-        div()
-            .flex()
-            .items_center()
-            .gap(px(10.))
-            .h(px(26.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(white(0.028))
-            .child(
-                mono(11.5, if running > 0 { W1 } else { W4 })
-                    .child(format!("\u{2225} {}", tools.len())),
-            )
-            .child(
-                mono(11.5, W3)
-                    .flex_1()
-                    .min_w(px(0.))
-                    .truncate()
-                    .child(summary),
-            )
-            .child(mono(10.5, W5).flex_shrink_0().child(state))
-            .into_any_element()
-    }
-
-    fn item(&self, item: &Item, key: (usize, usize, usize), cx: &mut Context<Self>) -> AnyElement {
-        match item {
-            Item::Thinking { text, live } => {
-                let open = self.expanded.contains(&key);
-                let words = text.split_whitespace().count();
-                let head = if *live {
-                    let tail: String = text
-                        .chars()
-                        .rev()
-                        .take(140)
-                        .collect::<Vec<_>>()
-                        .into_iter()
-                        .rev()
-                        .collect();
-                    format!("\u{25CC} thinking  {}", tail.replace('\n', " "))
-                } else {
-                    format!("\u{25CC} thought \u{00B7} {words} words")
-                };
-                div()
-                    .id(SharedString::from(format!(
-                        "think-{}-{}-{}",
-                        key.0, key.1, key.2
-                    )))
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                        if !desk.expanded.remove(&key) {
-                            desk.expanded.insert(key);
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .italic()
-                            .text_color(ink(W4))
-                            .truncate()
-                            .child(head),
-                    )
-                    .when(open && !live, |d| {
-                        d.child(
-                            div()
-                                .pl(px(14.))
-                                .text_size(px(12.5))
-                                .line_height(px(19.))
-                                .italic()
-                                .text_color(ink(W4))
-                                .child(text.clone()),
-                        )
-                    })
-                    .into_any_element()
-            }
-            Item::Message { text, .. } => message(text),
-            Item::Tool(tool) => self.tool(tool),
-            Item::Diff {
-                path,
-                diff: body,
-                state,
-                ..
-            } => diff_card(path, body, *state),
-            Item::Approval {
-                request,
-                resolution,
-            } => {
-                let (glyph, level, tail) = match resolution {
-                    None => ("\u{25C6}", W1, "awaiting approval".to_owned()),
-                    Some(r) => ("\u{25C7}", W4, r.clone()),
-                };
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .items_center()
-                    .child(mono(12., level).child(glyph))
-                    .child(mono(12., level).child(request.tool_name.clone()))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(ink(W3))
-                            .truncate()
-                            .flex_1()
-                            .child(request.summary.clone()),
-                    )
-                    .child(mono(10.5, W5).child(tail))
-                    .into_any_element()
-            }
-            Item::Ask { id, resolution } => mono(12., if resolution.is_some() { W4 } else { W1 })
-                .child(format!(
-                    "? question {id} \u{00B7} {}",
-                    resolution.as_deref().unwrap_or("waiting for an answer")
-                ))
-                .into_any_element(),
-            Item::Todos(phases) => {
-                let mut el = div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.))
-                    .p(px(10.))
-                    .rounded(px(10.))
-                    .bg(white(0.025));
-                for phase in phases {
-                    if !phase.name.is_empty() {
-                        el = el.child(section_label(&phase.name));
-                    }
-                    for task in &phase.tasks {
-                        let (g, level) = match task.status {
-                            TodoStatus::Completed => ("\u{2611}", W4),
-                            TodoStatus::InProgress => ("\u{25D0}", W1),
-                            TodoStatus::Abandoned => ("\u{2298}", W5),
-                            _ => ("\u{2610}", W3),
-                        };
-                        el = el.child(
-                            div()
-                                .flex()
-                                .gap(px(8.))
-                                .child(mono(12., level).child(g))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .text_color(ink(level))
-                                        .when(task.status == TodoStatus::Completed, |d| {
-                                            d.line_through()
-                                        })
-                                        .child(task.content.clone()),
-                                ),
-                        );
-                    }
-                }
-                el.into_any_element()
-            }
-            Item::Subagent {
-                role,
-                status,
-                summary,
-                ..
-            } => {
-                let (word, level) = match status {
-                    SubagentStatus::Running => ("running", W1),
-                    SubagentStatus::Queued => ("queued", W4),
-                    SubagentStatus::Completed => ("done", W4),
-                    SubagentStatus::Failed => ("failed", W2),
-                    SubagentStatus::Cancelled => ("cancelled", W5),
-                    SubagentStatus::Unknown => ("?", W5),
-                };
-                div()
-                    .flex()
-                    .gap(px(10.))
-                    .child(mono(12., W4).child("\u{21B3}"))
-                    .child(mono(12., level).child(format!("{role} \u{00B7} {word}")))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .text_color(ink(W3))
-                            .truncate()
-                            .child(summary.clone().unwrap_or_default()),
-                    )
-                    .into_any_element()
-            }
-            Item::Diagnostic { severity, message } => {
-                let level = match severity {
-                    DiagnosticSeverity::Error => W2,
-                    DiagnosticSeverity::Warning => W3,
-                    _ => W4,
-                };
-                mono(11.5, level)
-                    .child(format!("! {message}"))
-                    .into_any_element()
-            }
-            Item::Note(text) => div()
-                .flex()
-                .flex_col()
-                .children(
-                    text.lines()
-                        .map(|line| mono(11., W5).child(line.to_owned())),
-                )
-                .into_any_element(),
-        }
-    }
-
-    fn tool(&self, tool: &ToolCall) -> AnyElement {
-        let (glyph, level) = tool_glyph(tool);
-        let show_tail = (!tool.done || tool.is_error) && !tool.output.is_empty();
-        let tail: Vec<String> = tool
-            .output
-            .lines()
-            .rev()
-            .take(8)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .map(str::to_owned)
-            .collect();
-        let exit = tool
-            .exit_code
-            .filter(|c| *c != 0)
-            .map(|c| format!("exit {c}"));
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(6.))
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(24.))
-                    .child(mono(12., level).w(px(12.)).child(glyph))
-                    .child(mono(12., W2).flex_shrink_0().child(tool.name.clone()))
-                    .child(
-                        mono(12., W4)
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .child(tool_subject(tool)),
-                    )
-                    .when_some(exit, |d, e| d.child(mono(10.5, W3).child(e)))
-                    .child(
-                        mono(10.5, W5)
-                            .flex_shrink_0()
-                            .child(duration(tool.duration_ms)),
-                    ),
-            )
-            .when(show_tail, |d| {
-                d.child(
-                    div()
-                        .ml(px(22.))
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(hsla(0., 0., 0., 0.28))
-                        .border_1()
-                        .border_color(white(0.04))
-                        .flex()
-                        .flex_col()
-                        .children(tail.into_iter().map(|line| {
-                            mono(11.5, if tool.done { W3 } else { W2 })
-                                .whitespace_nowrap()
-                                .truncate()
-                                .child(line)
-                        })),
-                )
-            })
-            .into_any_element()
-    }
-
-    fn composer_layer(&self, _cx: &mut Context<Self>) -> impl IntoElement {
-        let target = self
-            .selected_tab()
-            .map(|t| t.title.clone())
-            .unwrap_or_default();
+    fn composer_layer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let tab = self.selected_tab();
         let parent = self
             .selected
             .as_deref()
             .and_then(|id| self.store.parent_of(id))
             .map(|p| p.title.clone());
+        let running = tab.is_some_and(|t| t.status == TabStatus::Working);
+        let has_text = !self.composer.read(cx).text().trim().is_empty();
+        let model = tab
+            .and_then(|t| t.model.clone())
+            .or_else(|| self.turns.iter().rev().find_map(|t| t.model.clone()));
+        let context = self.context_usage();
+        let pill = |text: String, level: f32| {
+            div()
+                .flex()
+                .items_center()
+                .h(px(22.))
+                .px(px(8.))
+                .rounded(px(11.))
+                .border_1()
+                .border_color(white(0.07))
+                .font_family(MONO)
+                .text_size(px(10.5))
+                .text_color(ink(level))
+                .child(text)
+        };
+        let action = if running && !has_text {
+            div()
+                .id("composer-stop")
+                .size(px(30.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .border_1()
+                .border_color(white(0.22))
+                .cursor_pointer()
+                .hover(|d| d.bg(white(0.08)))
+                .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| desk.stop_selected(cx)))
+                .child(div().size(px(9.)).rounded(px(2.)).bg(ink(W1)))
+        } else {
+            div()
+                .id("composer-send")
+                .size(px(30.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(if has_text { ink(W1) } else { white(0.08) })
+                .cursor_pointer()
+                .when(has_text, |d| d.hover(|d| d.bg(ink(1.))))
+                .on_click(
+                    cx.listener(|desk, _: &ClickEvent, _, cx| desk.submit_composer(false, cx)),
+                )
+                .child(
+                    div()
+                        .font_family(ICONS)
+                        .text_size(px(12.))
+                        .text_color(if has_text {
+                            hsla(0., 0., 0.05, 1.)
+                        } else {
+                            ink(W4)
+                        })
+                        .child("\u{E74A}"),
+                )
+        };
         div()
             .absolute()
             .left_0()
             .right_0()
-            .bottom(px(20.))
-            .flex()
-            .justify_center()
-            .px(px(24.))
+            .bottom(px(18.))
+            .px(px(28.))
             .child(
                 glass(self.blur)
                     .w_full()
                     .max_w(px(STAGE_MAX_WIDTH))
-                    .px(px(18.))
-                    .py(px(12.))
+                    .mx_auto()
+                    .pt(px(12.))
+                    .pb(px(8.))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
                     .child(
                         div()
-                            .flex()
-                            .justify_between()
-                            .child(mono(10.5, W5).child(format!("\u{2192} {target}")))
-                            .child(mono(10.5, W5).child(match parent {
-                                Some(p) => format!("Enter send \u{00B7} Ctrl+Enter \u{2192} {p}"),
-                                None => "Enter send".to_owned(),
-                            })),
+                            .px(px(18.))
+                            .text_size(px(14.))
+                            .min_h(px(24.))
+                            .max_h(px(180.))
+                            .child(self.composer.clone()),
                     )
                     .child(
                         div()
-                            .text_size(px(14.))
-                            .min_h(px(22.))
-                            .child(self.composer.clone()),
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .pl(px(12.))
+                            .pr(px(8.))
+                            .when_some(tab, |d, t| d.child(pill(t.driver.badge().to_owned(), W3)))
+                            .when_some(model, |d, m| d.child(pill(m, W4)))
+                            .when_some(context, |d, (used, window)| {
+                                d.child(match window {
+                                    Some(window) if window > 0 => {
+                                        let fraction = (used as f32 / window as f32).clamp(0., 1.);
+                                        pill(format!("{} / {}", tokens(used), tokens(window)), W4)
+                                            .gap(px(6.))
+                                            .child(
+                                                div()
+                                                    .w(px(36.))
+                                                    .h(px(3.))
+                                                    .rounded_full()
+                                                    .bg(white(0.1))
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .rounded_full()
+                                                            .w(gpui::relative(fraction))
+                                                            .bg(ink(if fraction > 0.8 { W1 } else { W3 })),
+                                                    ),
+                                            )
+                                    }
+                                    _ => pill(format!("{} ctx", tokens(used)), W4),
+                                })
+                            })
+                            .child(div().flex_1())
+                            .child(mono(10.5, W5).mr(px(6.)).child(match &parent {
+                                Some(p) => format!("Enter send \u{00B7} Shift+Enter newline \u{00B7} Ctrl+Enter \u{2192} {p}"),
+                                None => "Enter send \u{00B7} Shift+Enter newline".to_owned(),
+                            }))
+                            .child(action),
                     ),
             )
     }
@@ -1204,167 +935,29 @@ impl Desk {
     }
 }
 
-fn message(text: &str) -> AnyElement {
-    let mut el = div().flex().flex_col().gap(px(8.));
-    let mut in_code = false;
-    let mut code: Vec<String> = Vec::new();
-    let mut para: Vec<String> = Vec::new();
-    let flush_para = |para: &mut Vec<String>, el: Div| -> Div {
-        if para.is_empty() {
-            return el;
-        }
-        let text = para.join("\n");
-        para.clear();
-        el.child(
-            div()
-                .text_size(px(14.))
-                .line_height(px(22.))
-                .text_color(ink(W2))
-                .child(text),
-        )
-    };
-    for line in text.lines() {
-        if line.trim_start().starts_with("```") {
-            if in_code {
-                el = el.child(
-                    div()
-                        .px(px(12.))
-                        .py(px(8.))
-                        .rounded(px(8.))
-                        .bg(hsla(0., 0., 0., 0.28))
-                        .flex()
-                        .flex_col()
-                        .children(
-                            code.drain(..)
-                                .map(|l| mono(12., W2).whitespace_nowrap().child(l)),
-                        ),
-                );
-            } else {
-                el = flush_para(&mut para, el);
-            }
-            in_code = !in_code;
-            continue;
-        }
-        if in_code {
-            code.push(line.to_owned());
-        } else if line.trim().is_empty() {
-            el = flush_para(&mut para, el);
-        } else {
-            para.push(line.to_owned());
-        }
-    }
-    if in_code && !code.is_empty() {
-        el = el.child(
-            div()
-                .flex()
-                .flex_col()
-                .children(code.drain(..).map(|l| mono(12., W2).child(l))),
-        );
-    }
-    el = flush_para(&mut para, el);
-    el.into_any_element()
-}
-
-fn diff_card(path: &str, body: &str, state: DiffState) -> AnyElement {
-    let (lines, stat) = diff::parse(body);
-    let state_word = match state {
-        DiffState::Proposed => "proposed",
-        DiffState::Applied => "applied",
-        DiffState::Rejected => "rejected",
-        DiffState::Unknown => "?",
-    };
-    let line_bg = |kind: LineKind| -> Hsla {
-        match kind {
-            LineKind::Added => white(0.06),
-            LineKind::Removed => hsla(0., 0., 0., 0.22),
-            _ => hsla(0., 0., 0., 0.),
-        }
-    };
-    let shown = lines.len().min(80);
-    let hidden = lines.len() - shown;
-    div()
-        .flex()
-        .flex_col()
-        .rounded(px(10.))
-        .border_1()
-        .border_color(white(0.06))
-        .overflow_hidden()
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(10.))
-                .px(px(12.))
-                .h(px(30.))
-                .bg(white(0.03))
-                .child(mono(12., W3).child("\u{00B1}"))
-                .child(
-                    mono(12., W1)
-                        .flex_1()
-                        .min_w(px(0.))
-                        .truncate()
-                        .child(path.to_owned()),
-                )
-                .child(mono(11., W2).child(format!("+{}", stat.added)))
-                .child(mono(11., W4).child(format!("\u{2212}{}", stat.removed)))
-                .child(chip(if state == DiffState::Proposed { W2 } else { W4 }).child(state_word)),
-        )
-        .child(
-            div()
-                .py(px(6.))
-                .flex()
-                .flex_col()
-                .children(lines.into_iter().take(shown).map(|line| {
-                    let gutter = match line.kind {
-                        LineKind::Added => line.new_no.map(|n| format!("{n:>4} +")),
-                        LineKind::Removed => line.old_no.map(|n| format!("{n:>4} \u{2212}")),
-                        LineKind::Context => line.new_no.map(|n| format!("{n:>4}  ")),
-                        LineKind::Hunk => None,
-                    }
-                    .unwrap_or_else(|| "      ".into());
-                    div()
-                        .flex()
-                        .bg(line_bg(line.kind))
-                        .px(px(10.))
-                        .child(mono(11.5, W5).w(px(52.)).flex_shrink_0().child(gutter))
-                        .child(div().flex().whitespace_nowrap().overflow_hidden().children(
-                            line.spans.into_iter().map(move |(tok, text)| {
-                                mono(12., diff::level(line.kind, tok))
-                                    .when(tok == diff::Tok::Keyword, |d| {
-                                        d.font_weight(FontWeight::SEMIBOLD)
-                                    })
-                                    .when(tok == diff::Tok::Comment, |d| d.italic())
-                                    .whitespace_nowrap()
-                                    .child(text)
-                            }),
-                        ))
-                })),
-        )
-        .when(hidden > 0, |d| {
-            d.child(
-                mono(11., W5)
-                    .px(px(12.))
-                    .pb(px(8.))
-                    .child(format!("{hidden} more lines")),
-            )
-        })
-        .into_any_element()
-}
-
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.smoke.frames += 1;
         let tab = self.selected_tab().cloned();
         let mode = tab.as_ref().map(|t| self.view_mode(t));
         let tray = self.tray_approval();
-        let animating = tray.is_some()
-            || tab
-                .as_ref()
-                .and_then(|t| self.store.timelines.get(&t.id))
-                .is_some_and(|t| t.running());
-        if animating {
-            window.request_animation_frame();
-        }
+        // Ambient motion (breathing dots, the approval rim) runs on a coarse timer; scrolling,
+        // hover and drags still render at the display rate because input drives those frames.
+        let busy = mode == Some(ViewMode::Feed)
+            && (tab.as_ref().is_some_and(|t| t.status == TabStatus::Working)
+                || tab
+                    .as_ref()
+                    .and_then(|t| self.store.timelines.get(&t.id))
+                    .is_some_and(|t| t.running()));
+        let interval = if tray.is_some() {
+            Some(std::time::Duration::from_millis(50))
+        } else if busy {
+            Some(std::time::Duration::from_millis(100))
+        } else {
+            None
+        };
+        self.schedule_tick(interval, cx);
+        let _ = window;
 
         let stage_body: AnyElement = match (&tab, mode) {
             (None, _) => div()
@@ -1477,21 +1070,5 @@ mod tests {
     fn short_truncates_on_char_boundaries() {
         assert_eq!(short("привет мир", 6), "приве\u{2026}");
         assert_eq!(short("a\nb", 5), "a");
-    }
-
-    #[test]
-    fn tool_subject_prefers_command_then_path() {
-        let tool = ToolCall {
-            call_id: "c".into(),
-            name: "shell".into(),
-            arguments: r#"{"cwd":"/x","command":"cargo test"}"#.into(),
-            output: String::new(),
-            done: false,
-            is_error: false,
-            duration_ms: None,
-            exit_code: None,
-        };
-        assert_eq!(tool_subject(&tool), "cargo test");
-        assert_eq!(duration(Some(61_500)), "1m01s");
     }
 }

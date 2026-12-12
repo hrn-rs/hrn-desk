@@ -8,6 +8,7 @@ pub mod pane_ws;
 pub mod protocol;
 pub mod store;
 pub mod streams;
+pub mod transcript;
 
 pub use client::{Client, ClientError};
 pub use store::{Connection, Item, Priority, Store, Timeline, Turn, TurnState};

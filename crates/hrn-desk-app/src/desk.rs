@@ -51,6 +51,7 @@ actions!(
 pub const ROOT_CONTEXT: &str = "HrnDesk";
 const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal";
 const MAX_TERMINALS: usize = 6;
+const MAX_TRANSCRIPTS: usize = 6;
 
 pub fn bind_keys(cx: &mut App) {
     hrn_desk_term::view::bind_keys(cx);
@@ -107,6 +108,8 @@ pub struct SmokeStats {
     pub tab_events: u64,
     pub tab_stream_errors: u64,
     pub first_snapshot_ms: Option<u128>,
+    pub transcript_updates: u64,
+    pub ticks: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,8 +161,12 @@ pub struct Desk {
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
     pub(crate) rows: Vec<RowKey>,
-    pub(crate) turns: Vec<Turn>,
+    pub(crate) turns: Arc<Vec<Turn>>,
     list_tab: Option<String>,
+    transcripts: HashMap<String, Arc<Vec<Turn>>>,
+    transcript_watches: HashMap<String, StreamHandle>,
+    transcript_order: Vec<String>,
+    tick_pending: bool,
     pub(crate) expanded: HashSet<(usize, usize, usize)>,
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) composer: Entity<TextInput>,
@@ -192,7 +199,11 @@ impl Drop for Desk {
         if let Some(stream) = &self.mux_stream {
             stream.cancel();
         }
-        for stream in self.tab_streams.values() {
+        for stream in self
+            .tab_streams
+            .values()
+            .chain(self.transcript_watches.values())
+        {
             stream.cancel();
         }
     }
@@ -267,10 +278,14 @@ impl Desk {
             terminal_order: Vec::new(),
             tab_streams: HashMap::new(),
             mux_stream,
-            list: ListState::new(0, ListAlignment::Bottom, px(600.)),
+            list: ListState::new(0, ListAlignment::Bottom, px(600.)).smooth_wheel(),
             rows: Vec::new(),
-            turns: Vec::new(),
+            turns: Arc::default(),
             list_tab: None,
+            transcripts: HashMap::new(),
+            transcript_watches: HashMap::new(),
+            transcript_order: Vec::new(),
+            tick_pending: false,
             expanded: HashSet::new(),
             open_workspaces: HashSet::new(),
             composer,
@@ -364,6 +379,10 @@ impl Desk {
                     self.smoke.tab_stream_errors += 1;
                 }
             }
+            CoreMsg::Transcript { tab_id, turns } => {
+                self.smoke.transcript_updates += 1;
+                self.transcripts.insert(tab_id, turns);
+            }
             CoreMsg::ActionDone { label, error } => {
                 let text = match error {
                     Some(err) => format!("{label}: {err}"),
@@ -447,11 +466,84 @@ impl Desk {
         }
     }
 
-    pub fn tab_turns(&self, tab: &TabDto) -> Vec<Turn> {
+    /// Structured events win, then the agent's own session log, then the flat chat history.
+    pub fn tab_turns(&self, tab: &TabDto) -> Arc<Vec<Turn>> {
         match self.store.timelines.get(&tab.id) {
-            Some(timeline) if !timeline.turns.is_empty() => timeline.turns.clone(),
-            _ => legacy_turns(&tab.chat_history),
+            Some(timeline) if !timeline.turns.is_empty() => Arc::new(timeline.turns.clone()),
+            _ => match self.transcripts.get(&tab.id) {
+                Some(turns) if !turns.is_empty() => turns.clone(),
+                _ => Arc::new(legacy_turns(&tab.chat_history)),
+            },
         }
+    }
+
+    /// Starts following the tab's session log when it lives on this machine.
+    fn ensure_transcript(&mut self, tab: &TabDto) {
+        let Some(path) = tab.transcript_path.clone() else {
+            return;
+        };
+        if tab.is_structured() || !std::path::Path::new(&path).is_file() {
+            return;
+        }
+        self.transcript_order.retain(|id| id != &tab.id);
+        self.transcript_order.push(tab.id.clone());
+        if !self.transcript_watches.contains_key(&tab.id) {
+            let handle = streams::spawn_transcript_watch(tab.id.clone(), path, self.emit.clone());
+            self.transcript_watches.insert(tab.id.clone(), handle);
+        }
+        while self.transcript_order.len() > MAX_TRANSCRIPTS {
+            let old = self.transcript_order.remove(0);
+            if let Some(handle) = self.transcript_watches.remove(&old) {
+                handle.cancel();
+            }
+            self.transcripts.remove(&old);
+        }
+    }
+
+    pub(crate) fn has_transcript(&self, tab: &TabDto) -> bool {
+        tab.is_structured()
+            || !tab.chat_history.is_empty()
+            || tab
+                .transcript_path
+                .as_deref()
+                .is_some_and(|p| std::path::Path::new(p).is_file())
+    }
+
+    /// 0..1 breathing phase for ambient indicators.
+    pub(crate) fn pulse(&self) -> f32 {
+        (self.started.elapsed().as_secs_f32() * 2.4).sin() * 0.5 + 0.5
+    }
+
+    /// One repaint after `interval`, so idle ambient motion never spins a frame loop.
+    pub(crate) fn schedule_tick(&mut self, interval: Option<Duration>, cx: &mut Context<Self>) {
+        let Some(interval) = interval else {
+            return;
+        };
+        if self.tick_pending {
+            return;
+        }
+        self.tick_pending = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(interval).await;
+            let _ = this.update(cx, |desk, cx| {
+                desk.tick_pending = false;
+                desk.smoke.ticks += 1;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Prompt tokens in use and the window size when known.
+    pub(crate) fn context_usage(&self) -> Option<(u64, Option<u64>)> {
+        let tab = self.selected_tab()?;
+        if let Some(tl) = self.store.timelines.get(&tab.id)
+            && let Some(used) = tl.context_used
+        {
+            return Some((used, tl.context_window));
+        }
+        let used = self.turns.iter().rev().find_map(|t| t.usage)?.prompt_tokens;
+        (used > 0).then_some((used, None))
     }
 
     pub fn selected_tab(&self) -> Option<&TabDto> {
@@ -459,14 +551,13 @@ impl Desk {
     }
 
     pub fn view_mode(&self, tab: &TabDto) -> ViewMode {
-        self.view_modes
-            .get(&tab.id)
-            .copied()
-            .unwrap_or(if tab.has_pty() && !tab.is_structured() {
+        self.view_modes.get(&tab.id).copied().unwrap_or(
+            if tab.has_pty() && !self.has_transcript(tab) {
                 ViewMode::Terminal
             } else {
                 ViewMode::Feed
-            })
+            },
+        )
     }
 
     /// Re-splices the stage list after the selected tab's turns changed.
@@ -474,10 +565,14 @@ impl Desk {
         let Some(tab) = self.selected_tab().cloned() else {
             self.list.reset(0);
             self.rows.clear();
-            self.turns.clear();
+            self.turns = Arc::default();
             return;
         };
-        self.turns = self.tab_turns(&tab);
+        let turns = self.tab_turns(&tab);
+        if Arc::ptr_eq(&turns, &self.turns) && self.list_tab.as_deref() == Some(tab.id.as_str()) {
+            return;
+        }
+        self.turns = turns;
         let keys = row_keys(&self.turns);
         if self.list_tab.as_deref() != Some(tab.id.as_str()) {
             self.list.reset(keys.len());
@@ -499,6 +594,9 @@ impl Desk {
             self.open_workspaces.insert(ws);
         }
         let tab = self.store.tab(id).cloned();
+        if let Some(tab) = &tab {
+            self.ensure_transcript(tab);
+        }
         if let Some(tab) = tab
             && self.view_mode(&tab) == ViewMode::Terminal
         {
@@ -511,9 +609,7 @@ impl Desk {
             .map(|t| t.title.clone())
             .unwrap_or_default();
         self.composer.update(cx, |input, _| {
-            input.set_placeholder(format!(
-                "Message {target}  ·  Enter send  ·  Ctrl+Enter to parent"
-            ));
+            input.set_placeholder(format!("Message {target}"));
         });
         cx.notify();
     }
@@ -649,7 +745,7 @@ impl Desk {
 
     // ---- actions against the daemon ----
 
-    fn submit_composer(&mut self, to_parent: bool, cx: &mut Context<Self>) {
+    pub(crate) fn submit_composer(&mut self, to_parent: bool, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_owned();
         if text.is_empty() {
             return;
@@ -690,6 +786,25 @@ impl Desk {
         self.composer.update(cx, |input, cx| input.set_text("", cx));
         self.sync_list();
         cx.notify();
+    }
+
+    pub(crate) fn stop_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(tab) = self.selected_tab().cloned() else {
+            return;
+        };
+        match &self.backend {
+            Backend::Live(client) if client.is_read_only() => {
+                self.show_toast("read-only session: stop not sent".into(), cx);
+            }
+            Backend::Live(client) => {
+                let client = client.clone();
+                let label = format!("stop -> {}", tab.title);
+                streams::spawn_action(label, self.emit.clone(), move || {
+                    client.cancel(&tab.id).map_err(|e| e.to_string())
+                });
+            }
+            Backend::Mock => self.show_toast("demo data: nothing to stop".into(), cx),
+        }
     }
 
     fn mock_prompt(&mut self, tab_id: &str, text: &str) {
@@ -1060,6 +1175,11 @@ impl Desk {
             "tab_events": self.smoke.tab_events,
             "tab_stream_errors": self.smoke.tab_stream_errors,
             "frames": self.smoke.frames,
+            "feed_turns": self.turns.len(),
+            "feed_rows": self.rows.len(),
+            "transcript_watches": self.transcript_watches.len(),
+            "transcript_updates": self.smoke.transcript_updates,
+            "ticks": self.smoke.ticks,
             "uptime_ms": self.started.elapsed().as_millis(),
         })
     }
