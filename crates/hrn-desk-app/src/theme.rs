@@ -1,6 +1,10 @@
-//! Obsidian Glass tokens. Everything is achromatic: hierarchy comes from brightness alone.
+//! Obsidian Glass tokens. Text and controls are achromatic: hierarchy comes from brightness
+//! alone. The only hue in the surfaces is the cold Obsidian base and its ambient glow.
 
-use gpui::{BoxShadow, Div, Hsla, Styled, div, hsla, point, px};
+use gpui::{
+    BoxShadow, Div, Hsla, ParentElement, Styled, div, hsla, linear_color_stop, linear_gradient,
+    point, px,
+};
 
 pub const W1: f32 = 0.96;
 pub const W2: f32 = 0.78;
@@ -25,9 +29,62 @@ pub fn white(alpha: f32) -> Hsla {
     hsla(0., 0., 1., alpha)
 }
 
-/// Smoked base painted over the DWM Acrylic backdrop.
-pub fn base() -> Hsla {
-    hsla(0., 0., 0.035, 0.74)
+/// #0B0C10.
+fn obsidian(alpha: f32) -> Hsla {
+    hsla(228. / 360., 0.19, 0.053, alpha)
+}
+
+fn slate(lightness: f32, alpha: f32) -> Hsla {
+    hsla(228. / 360., 0.16, lightness, alpha)
+}
+
+/// Window base. Over a blurring backdrop it is a dense frosted tint; when the system does not
+/// blur (remote desktop) it is opaque, so nothing behind the window is ever readable.
+pub fn base(backdrop_blurs: bool) -> Hsla {
+    obsidian(if backdrop_blurs { 0.82 } else { 1. })
+}
+
+/// Ambient light behind everything: a deep indigo glow top left and a slate one bottom right,
+/// both fading into charcoal. Paint it as the first child of a relative container.
+pub fn ambient() -> Div {
+    let glow = |color: Hsla, blur: f32| {
+        div()
+            .absolute()
+            .size(px(520.))
+            .rounded_full()
+            .shadow(vec![BoxShadow {
+                color,
+                offset: point(px(0.), px(0.)),
+                blur_radius: px(blur),
+                spread_radius: px(40.),
+            }])
+    };
+    div()
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+        .overflow_hidden()
+        .bg(linear_gradient(
+            160.,
+            linear_color_stop(hsla(234. / 360., 0.36, 0.13, 0.55), 0.),
+            linear_color_stop(obsidian(0.), 0.62),
+        ))
+        .child(
+            glow(hsla(236. / 360., 0.5, 0.3, 0.22), 280.)
+                .top(px(-260.))
+                .left(px(-140.)),
+        )
+        .child(
+            glow(slate(0.22, 0.16), 320.)
+                .bottom(px(-300.))
+                .right(px(-120.)),
+        )
+}
+
+/// Rail surface, a touch denser than the base.
+pub fn rail_fill() -> Hsla {
+    slate(0.08, 0.42)
 }
 
 /// Floating glass panel. Without blur it falls back to a near-opaque smoked fill.
@@ -46,11 +103,11 @@ pub fn glass(blur: bool) -> Div {
         panel
             .backdrop_blur(px(GLASS_BLUR))
             .backdrop_saturation(0.15)
-            .backdrop_tint(hsla(0., 0., 0.085, 0.36))
+            .backdrop_tint(slate(0.09, 0.48))
             .backdrop_noise(0.018)
             .backdrop_highlight(0.42)
     } else {
-        panel.bg(hsla(0., 0., 0.12, 0.97))
+        panel.bg(slate(0.1, 0.98))
     }
 }
 
@@ -79,4 +136,17 @@ pub fn green(alpha: f32) -> Hsla {
 
 pub fn red(alpha: f32) -> Hsla {
     hsla(355. / 360., 0.55, 0.66, alpha)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn base_is_opaque_unless_the_backdrop_blurs() {
+        assert_eq!(base(false).a, 1.);
+        let frosted = base(true).a;
+        assert!((0.78..=0.84).contains(&frosted), "{frosted}");
+        assert_eq!(base(true).l, base(false).l);
+    }
 }

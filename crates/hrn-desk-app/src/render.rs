@@ -13,8 +13,8 @@ use hrn_desk_core::store::Priority;
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
 use crate::theme::{
-    ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, base,
-    chip, glass, ink, mono, red, white,
+    ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient,
+    base, chip, glass, ink, mono, rail_fill, red, white,
 };
 
 const COMPOSER_HEIGHT: f32 = 112.;
@@ -514,7 +514,7 @@ impl Desk {
             .px(px(8.))
             .pt(px(4.))
             .pb(px(16.))
-            .bg(white(0.014))
+            .bg(rail_fill())
             .border_r_1()
             .border_color(white(0.055))
             .child(inbox_el)
@@ -1099,10 +1099,11 @@ impl Render for Desk {
         root.size_full()
             .relative()
             .font_family(SANS)
-            .bg(base())
+            .bg(base(window.backdrop_blurs()))
             .text_color(ink(W1))
             .flex()
             .flex_col()
+            .child(ambient())
             .child(self.titlebar(cx))
             .child(
                 div()
