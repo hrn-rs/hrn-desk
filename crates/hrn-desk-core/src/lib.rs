@@ -5,6 +5,7 @@ pub mod context;
 pub mod discovery;
 pub mod http;
 pub mod mock;
+pub mod ops;
 pub mod pane_ws;
 pub mod protocol;
 pub mod store;
