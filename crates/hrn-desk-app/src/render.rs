@@ -439,11 +439,7 @@ impl Desk {
 
     fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let inbox = self.store.inbox();
-        let labels = [
-            "\u{0416}\u{0434}\u{0443}\u{0442} \u{0442}\u{0435}\u{0431}\u{044F}",
-            "\u{041E}\u{0448}\u{0438}\u{0431}\u{043A}\u{0438}",
-            "\u{0413}\u{043E}\u{0442}\u{043E}\u{0432}\u{043E}",
-        ];
+        let labels = ["Waiting for you", "Errors", "Done"];
         let inbox_total: usize = inbox.iter().map(|(_, tabs)| tabs.len()).sum();
         let mut inbox_el = div().flex().flex_col().gap(px(1.)).child(
             div()

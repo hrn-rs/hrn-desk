@@ -53,14 +53,14 @@ pub fn workspaces() -> Vec<WorkspaceDto> {
 
 /// Long synthetic chat for stress-testing the transcript list.
 fn long_history(entries: usize) -> serde_json::Value {
-    let para = "Проверил очередь задач и логи планировщика: узел ждёт ресурс дольше лимита, потому что \
-        счётчик занятых слотов не уменьшается после отмены. Исправление в двух местах, тесты зелёные, \
-        осталось прогнать полный набор и посмотреть на регрессию по времени.";
+    let para = "Checked the task queue and the scheduler logs: the node waits on a resource past the \
+        limit because the busy-slot counter is not decremented after a cancel. The fix touches two \
+        places, tests are green, the full suite and a timing regression check are still to run.";
     let items: Vec<serde_json::Value> = (0..entries)
         .map(|i| {
             let (role, text) = match i % 3 {
-                0 => ("user", format!("Вопрос {i}: что с планировщиком и почему узел висит так долго?\nИ второй строкой уточнение.")),
-                1 => ("assistant", format!("{para}\n\n- пункт первый: {para}\n- пункт второй, короткий\n\n```\ncargo test -p kernel sched::{i}\n```\n\nИтог {i}.")),
+                0 => ("user", format!("Question {i}: what is going on with the scheduler and why does the node hang so long?\nAnd a follow-up on a second line.")),
+                1 => ("assistant", format!("{para}\n\n- first point: {para}\n- second point, short\n\n```\ncargo test -p kernel sched::{i}\n```\n\nSummary {i}.")),
                 _ => ("system", format!("[notify] update {i}:\n- tab_{i} finished: {para}\nInspect with hrn mux screen.")),
             };
             json!({"role": role, "text": text, "timestamp_ms": NOW_MS})

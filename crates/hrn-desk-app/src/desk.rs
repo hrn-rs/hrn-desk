@@ -1251,7 +1251,7 @@ impl Desk {
         items.push(cmd("Toggle blur", "B", PaletteAction::ToggleBlur));
         items.push(cmd(
             "Mark everything seen",
-            "clears ✓ Готово",
+            "clears Done",
             PaletteAction::MarkAllSeen,
         ));
         items.push(cmd("Quit", "Ctrl+Q", PaletteAction::Quit));
