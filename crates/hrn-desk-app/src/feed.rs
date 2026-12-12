@@ -351,7 +351,7 @@ impl Desk {
     pub(crate) fn render_row(
         &mut self,
         ix: usize,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let Some(key) = self.rows.get(ix).copied() else {
@@ -377,7 +377,7 @@ impl Desk {
             let Some(step) = turn.steps.get(key.step) else {
                 return div().into_any_element();
             };
-            let mut body = self.step_block(key.turn, key.step, &step.items, cx);
+            let mut body = self.step_block(key.turn, key.step, &step.items, window, cx);
             if state == TurnState::Running && last_step == Some(key.step) {
                 body = body.child(self.working_row(turn));
             }
@@ -588,7 +588,14 @@ impl Desk {
             .child(mono(10.5, W5).child(elapsed))
     }
 
-    fn step_block(&self, ti: usize, si: usize, items: &[Item], cx: &mut Context<Self>) -> Div {
+    fn step_block(
+        &self,
+        ti: usize,
+        si: usize,
+        items: &[Item],
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Div {
         let mut body = div().flex().flex_col().gap(px(8.));
         let mut i = 0;
         while i < items.len() {
@@ -605,7 +612,7 @@ impl Desk {
                 i += run.len();
                 continue;
             }
-            body = body.child(self.item(ti, si, i, &items[i], cx));
+            body = body.child(self.item(ti, si, i, &items[i], window, cx));
             i += 1;
         }
         body
@@ -617,6 +624,7 @@ impl Desk {
         si: usize,
         ii: usize,
         item: &Item,
+        window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let key = (ti, si, ii);
@@ -679,12 +687,11 @@ impl Desk {
                     )
                     .into_any_element()
             }
-            Item::Ask { id, resolution } => mono(12., if resolution.is_some() { W4 } else { W1 })
-                .child(format!(
-                    "? question {id} \u{00B7} {}",
-                    resolution.as_deref().unwrap_or("waiting for an answer")
-                ))
-                .into_any_element(),
+            Item::Ask {
+                id,
+                question,
+                resolution,
+            } => self.ask_item(id, question, resolution.as_deref(), window, cx),
             Item::Todos(phases) => {
                 let total: usize = phases.iter().map(|p| p.tasks.len()).sum();
                 let done: usize = phases

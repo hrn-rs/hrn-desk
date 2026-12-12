@@ -11,18 +11,21 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
     ScrollHandle, Subscription, Task, Window, actions, px,
 };
-use hrn_desk_core::protocol::MuxConfigDto;
 use hrn_desk_core::protocol::{
     ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
     TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
 };
+use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
+use hrn_desk_core::settings::{DeskPrefs, SettingsEnv};
 use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
 use hrn_desk_term::{TermEvent, TermSource, TerminalView};
 
+use crate::ask::AskDraft;
 use crate::controls::{Control, MenuState, ModalState};
 use crate::input::{InputEvent, TextInput};
+use crate::settings::{HrnBinary, Section, SettingsState};
 
 actions!(
     desk,
@@ -41,6 +44,7 @@ actions!(
         NewTab,
         NewWorkspace,
         RenameTab,
+        OpenSettings,
         Ws1,
         Ws2,
         Ws3,
@@ -65,6 +69,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-k", TogglePalette, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-`", ToggleTerminal, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-q", Quit, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-,", OpenSettings, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-t", NewTab, Some(NOT_TERMINAL)),
         KeyBinding::new("ctrl-shift-n", NewWorkspace, Some(NOT_TERMINAL)),
         KeyBinding::new("f2", RenameTab, Some(NAV)),
@@ -147,6 +152,7 @@ pub enum PaletteAction {
     Command(TabCommand),
     MarkAllSeen,
     Control(Control),
+    Settings,
     Quit,
 }
 
@@ -187,6 +193,17 @@ pub struct Desk {
     pub(crate) mock_daemon: mock::MockDaemon,
     /// Fleet defaults from `/v1/mux/config`; empty until it answers.
     pub(crate) config: MuxConfigDto,
+    /// The same answer untouched (`Null` until it arrives), so a save sends back every key.
+    pub(crate) config_raw: serde_json::Value,
+    pub(crate) settings_env: SettingsEnv,
+    pub(crate) prefs: DeskPrefs,
+    pub(crate) prefs_path: Option<PathBuf>,
+    pub(crate) settings: Option<SettingsState>,
+    pub(crate) hrn_binary: Option<HrnBinary>,
+    /// Drafts of open `ask` forms by ask id.
+    pub(crate) asks: HashMap<String, AskDraft>,
+    /// `--mock` keeps its config files here, never in the real ones.
+    mock_dir: Option<PathBuf>,
     pub(crate) blur: bool,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) approval_seen: HashMap<String, Instant>,
@@ -212,6 +229,9 @@ impl Focusable for Desk {
 
 impl Drop for Desk {
     fn drop(&mut self) {
+        if let Some(dir) = &self.mock_dir {
+            let _ = std::fs::remove_dir_all(dir);
+        }
         if let Some(stream) = &self.mux_stream {
             stream.cancel();
         }
@@ -282,6 +302,26 @@ impl Desk {
             }
         }
 
+        let (settings_env, mock_dir) = if opts.mock {
+            static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir =
+                std::env::temp_dir().join(format!("hrn-desk-mock-{}-{n}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            let _ = std::fs::write(
+                dir.join("config.toml"),
+                "# hrn-desk --mock scratch config\n[tools]\napproval_mode = \"default\"\n",
+            );
+            (SettingsEnv::sandbox(&dir), Some(dir))
+        } else {
+            (SettingsEnv::from_process(), None)
+        };
+        let prefs_path = settings_env.prefs_path();
+        let prefs = prefs_path
+            .as_deref()
+            .and_then(|p| DeskPrefs::load(p).ok())
+            .unwrap_or_default();
+
         let mut desk = Self {
             blur: opts.blur,
             opts,
@@ -311,6 +351,14 @@ impl Desk {
             modal: None,
             mock_daemon: mock::MockDaemon::default(),
             config: MuxConfigDto::default(),
+            config_raw: serde_json::Value::Null,
+            settings_env,
+            prefs,
+            prefs_path,
+            settings: None,
+            hrn_binary: None,
+            asks: HashMap::new(),
+            mock_dir,
             toast: None,
             approval_seen: HashMap::new(),
             smoke: SmokeStats::default(),
@@ -331,7 +379,7 @@ impl Desk {
 
     fn load_mock(&mut self, cx: &mut Context<Self>) {
         self.store.set_caps(&mock::capabilities());
-        self.config = mock::config();
+        self.set_config(mock::config());
         self.store.set_snapshot(mock::workspaces(), mock::tabs());
         for tab in mock::tabs() {
             let mut script = mock::tab_script(&tab.id);
@@ -345,6 +393,7 @@ impl Desk {
             }
         }
         self.smoke.snapshots += 1;
+        self.sync_asks(cx);
         self.select_default(cx);
     }
 
@@ -394,6 +443,9 @@ impl Desk {
             }
             CoreMsg::Mux(env) => {
                 self.smoke.mux_events += 1;
+                if let MuxEvent::ConfigUpdated { config } = &env.event {
+                    self.set_config(config.clone());
+                }
                 self.store.apply_mux(&env.event);
                 self.sync_tab_streams();
             }
@@ -403,6 +455,7 @@ impl Desk {
                 if self.store.has_events(&tab_id) {
                     self.drop_transcript(&tab_id);
                 }
+                self.sync_asks(cx);
             }
             CoreMsg::Artifact {
                 tab_id,
@@ -420,9 +473,15 @@ impl Desk {
                 self.smoke.transcript_updates += 1;
                 self.transcripts.insert(tab_id, turns);
             }
-            CoreMsg::Config(config) => self.config = *config,
+            CoreMsg::Config(config) => self.set_config(*config),
+            CoreMsg::SettingsSaved { config, error } => self.on_settings_saved(config, error, cx),
             CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
             CoreMsg::ActionDone { label, error } => {
+                if label == "answer" || label == "dismiss" {
+                    for draft in self.asks.values_mut() {
+                        draft.sending = false;
+                    }
+                }
                 let text = match error {
                     Some(err) => format!("{label}: {err}"),
                     None => format!("{label}: sent"),
@@ -999,8 +1058,12 @@ impl Desk {
     ) {
         self.palette = None;
         window.focus(&self.focus);
+        if matches!(action, PaletteAction::Tab(_) | PaletteAction::Workspace(_)) {
+            self.settings = None;
+        }
         match action {
             PaletteAction::Tab(id) => self.select_tab(&id, cx),
+            PaletteAction::Settings => self.open_settings(Section::General, window, cx),
             PaletteAction::Workspace(id) => {
                 if let Some(n) = self.store.workspaces.iter().position(|w| w.id == id) {
                     self.jump_workspace(n, cx);
@@ -1061,7 +1124,7 @@ impl Desk {
             items.push(PaletteItem {
                 kind: "tab",
                 label: tab.title.clone(),
-                detail: [ws, tab.driver.badge(), &tab.transport.label()]
+                detail: [ws, tab.driver.badge()]
                     .into_iter()
                     .filter(|p| !p.is_empty())
                     .collect::<Vec<_>>()
@@ -1153,15 +1216,15 @@ impl Desk {
             let caps = tab.capabilities.clone().unwrap_or_default();
             if tab.is_structured() && caps.switch_to_pty {
                 items.push(cmd(
-                    "Switch transport: PTY",
-                    "POST switch-transport",
+                    "Switch to terminal",
+                    "restarts on a PTY",
                     PaletteAction::SwitchTransport(TabTransport::Pty),
                 ));
             }
             if tab.transport.is_pty() {
                 items.push(cmd(
-                    "Switch transport: structured",
-                    "hrn_acp",
+                    "Switch to structured",
+                    "restarts with typed events",
                     PaletteAction::SwitchTransport(TabTransport::Structured {
                         protocol: StructuredProtocol::HrnAcp,
                     }),
@@ -1184,6 +1247,7 @@ impl Desk {
                 }
             }
         }
+        items.push(cmd("Settings", "Ctrl+,", PaletteAction::Settings));
         items.push(cmd("Toggle blur", "B", PaletteAction::ToggleBlur));
         items.push(cmd(
             "Mark everything seen",
@@ -1339,10 +1403,14 @@ impl Desk {
             cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
         )
         .on_action(cx.listener(|desk, _: &Dismiss, window, cx| {
+            let layered = desk.modal.is_some() || desk.menu.is_some() || desk.palette.is_some();
             desk.modal = None;
             desk.menu = None;
             desk.palette = None;
             desk.toast = None;
+            if !layered {
+                desk.close_settings(window, cx);
+            }
             window.focus(&desk.focus);
             cx.notify();
         }))
@@ -1379,6 +1447,13 @@ impl Desk {
         }))
         .on_action(cx.listener(|desk, _: &NewWorkspace, window, cx| {
             desk.run_control(Control::NewWorkspace, window, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &OpenSettings, window, cx| {
+            if desk.settings.is_some() {
+                desk.close_settings(window, cx);
+            } else {
+                desk.open_settings(Section::General, window, cx);
+            }
         }))
         .on_action(cx.listener(|desk, _: &RenameTab, window, cx| {
             if let Some(id) = desk.selected.clone() {
@@ -1483,5 +1558,146 @@ mod tests {
         });
         cx.simulate_keystrokes("n");
         assert_eq!(pending(&desk, "tab_core_dag", cx), 0);
+    }
+
+    fn open_asks(desk: &Entity<Desk>, tab: &str, cx: &mut VisualTestContext) -> usize {
+        desk.read_with(cx, |d, _| {
+            d.store
+                .timelines
+                .get(tab)
+                .map_or(0, |t| t.pending_asks.len())
+        })
+    }
+
+    #[gpui::test]
+    fn an_ask_is_answered_only_from_its_own_tab(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        assert_eq!(open_asks(&desk, "tab_core_sd", cx), 1);
+        let answer = serde_json::json!({"first": "caps"});
+        desk.update(cx, |d, cx| {
+            d.select_tab("tab_ops_tf", cx);
+            assert!(!d.answer_ask("tab_core_sd", "ask_1", Some(answer.clone()), cx));
+            // A request id from another tab never matches the selected one either.
+            d.select_tab("tab_core_dag", cx);
+            assert!(!d.answer_ask("tab_core_dag", "ask_1", None, cx));
+        });
+        assert_eq!(open_asks(&desk, "tab_core_sd", cx), 1);
+        desk.update(cx, |d, cx| {
+            d.select_tab("tab_core_sd", cx);
+            assert!(d.asks.contains_key("ask_1"));
+            assert!(d.answer_ask("tab_core_sd", "ask_1", Some(answer), cx));
+            assert!(!d.asks.contains_key("ask_1"), "draft goes with the form");
+        });
+        assert_eq!(open_asks(&desk, "tab_core_sd", cx), 0);
+    }
+
+    #[gpui::test]
+    fn an_ask_with_a_missing_required_answer_stays_open(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            d.select_tab("tab_core_sd", cx);
+            d.asks.get_mut("ask_1").unwrap().picks[0].clear();
+            d.submit_ask("tab_core_sd", "ask_1", cx);
+            assert!(d.asks["ask_1"].error.is_some());
+        });
+        assert_eq!(open_asks(&desk, "tab_core_sd", cx), 1);
+    }
+
+    #[gpui::test]
+    fn mock_settings_save_writes_only_the_sandbox(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        let (config_path, prefs_path) = desk.read_with(cx, |d, _| {
+            (
+                d.settings_env.hrn_config_path().unwrap(),
+                d.prefs_path.clone().unwrap(),
+            )
+        });
+        let scratch = std::env::temp_dir();
+        assert!(config_path.starts_with(&scratch), "{config_path:?}");
+        assert!(prefs_path.starts_with(&scratch), "{prefs_path:?}");
+        desk.update_in(cx, |d, window, _| window.focus(&d.focus));
+        cx.simulate_keystrokes("ctrl-,");
+        desk.update_in(cx, |d, _, cx| {
+            let s = d.settings.as_mut().expect("Ctrl+, opens Settings");
+            assert_eq!(s.approval_base, Some("default"));
+            s.approval = Some("yolo");
+            s.draft.as_mut().unwrap().default_driver =
+                hrn_desk_core::protocol::AgentDriverKind::Codex;
+            assert!(!d.settings_changes(cx).is_empty());
+            d.save_settings(cx);
+            assert_eq!(d.config_raw["default_session_driver"], "codex");
+            assert_eq!(d.config_raw["workspaces"][0]["id"], "ws_core");
+            assert!(
+                d.settings_changes(cx).is_empty(),
+                "saved state is the new base"
+            );
+        });
+        let text = std::fs::read_to_string(&config_path).unwrap();
+        assert!(
+            text.starts_with("# hrn-desk --mock scratch config"),
+            "{text}"
+        );
+        assert!(text.contains("approval_mode = \"yolo\""), "{text}");
+    }
+
+    #[gpui::test]
+    fn invalid_settings_are_not_saved(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.open_settings(crate::settings::Section::General, window, cx);
+            let s = d.settings.as_mut().unwrap();
+            s.draft.as_mut().unwrap().director.driver =
+                hrn_desk_core::protocol::AgentDriverKind::Shell;
+            d.save_settings(cx);
+            assert_eq!(d.config_raw["director"]["driver"], "claude");
+            assert_eq!(d.settings.as_ref().unwrap().errors.len(), 1);
+        });
+    }
+
+    #[gpui::test]
+    fn new_tab_transport_is_gated_and_checked(cx: &mut TestAppContext) {
+        use hrn_desk_core::ops::TransportChoice;
+        use hrn_desk_core::protocol::AgentDriverKind;
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            assert!(d.offers_transport());
+            d.run_control(
+                Control::NewTab {
+                    workspace_id: Some("ws_core".into()),
+                },
+                window,
+                cx,
+            );
+            d.set_modal_driver(AgentDriverKind::Shell, cx);
+            let m = d.modal.as_mut().unwrap();
+            m.advanced = true;
+            m.transport = TransportChoice::Structured;
+            d.submit_modal(window, cx);
+            assert!(d.modal.as_ref().unwrap().error.is_some());
+            d.set_modal_driver(AgentDriverKind::Hrn, cx);
+            d.modal.as_mut().unwrap().transport = TransportChoice::Structured;
+            d.submit_modal(window, cx);
+            assert!(d.modal.is_none(), "created");
+        });
+        // An old daemon (no tab_events_sse) never sees the option.
+        desk.update(cx, |d, _| {
+            d.store.set_caps(&["file_diff".to_owned()]);
+            assert!(!hrn_desk_core::ops::offers_transport(&d.store.caps, false));
+        });
+    }
+
+    #[gpui::test]
+    fn palette_offers_settings_and_hides_transport_strings(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.read_with(cx, |d, _| {
+            let items = d.palette_items("");
+            assert!(items.iter().any(|i| i.label == "Settings"));
+            assert!(
+                items
+                    .iter()
+                    .filter(|i| i.kind == "tab")
+                    .all(|i| !i.detail.contains("claude_stream_json") && !i.detail.contains("pty"))
+            );
+        });
     }
 }

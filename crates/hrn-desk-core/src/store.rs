@@ -6,9 +6,10 @@ use std::sync::Arc;
 
 use crate::client::ArtifactBody;
 use crate::protocol::{
-    ApprovalDecision, ApprovalRequest, ArtifactRef, ChatTurnEntry, DaemonCaps, DiagnosticSeverity,
-    DiffState, MuxEvent, SubagentStatus, TabAttention, TabDto, TabEvent, TabEventEnvelope, TabRole,
-    TabStatus, TodoPhase, ToolStatus, Usage, WorkspaceDto, diff_line_counts,
+    ApprovalDecision, ApprovalRequest, ArtifactRef, AskRequest, ChatTurnEntry, DaemonCaps,
+    DiagnosticSeverity, DiffState, MuxEvent, SubagentStatus, TabAttention, TabDto, TabEvent,
+    TabEventEnvelope, TabRole, TabStatus, TodoPhase, ToolStatus, Usage, WorkspaceDto,
+    diff_line_counts,
 };
 
 const TOOL_TAIL_BYTES: usize = 4096;
@@ -81,6 +82,7 @@ pub enum Item {
     },
     Ask {
         id: String,
+        question: String,
         resolution: Option<String>,
     },
     Todos(Vec<TodoPhase>),
@@ -134,6 +136,8 @@ pub struct Timeline {
     pub last_seq: u64,
     pub generation: u64,
     pub pending_approvals: Vec<ApprovalRequest>,
+    /// Open `ask` forms, oldest first.
+    pub pending_asks: Vec<AskRequest>,
     pub todos: Vec<TodoPhase>,
     pub context_window: Option<u64>,
     pub context_used: Option<u64>,
@@ -182,6 +186,11 @@ impl Timeline {
                 self.pending_approvals.push(request.clone());
             }
             TabEvent::ApprovalResolved { id, .. } => self.pending_approvals.retain(|r| &r.id != id),
+            TabEvent::AskRequested { request } => {
+                self.pending_asks.retain(|r| r.id != request.id);
+                self.pending_asks.push(request.clone());
+            }
+            TabEvent::AskResolved { id, .. } => self.pending_asks.retain(|r| &r.id != id),
             TabEvent::TodosUpdated { phases } => self.todos.clone_from(phases),
             TabEvent::LlmCall {
                 usage,
@@ -371,6 +380,7 @@ impl Timeline {
                         if let Item::Ask {
                             id: ask_id,
                             resolution,
+                            ..
                         } = item
                             && ask_id == id
                         {
@@ -459,6 +469,10 @@ impl Timeline {
             }),
             TabEvent::AskRequested { request } => step.items.push(Item::Ask {
                 id: request.id.clone(),
+                question: request
+                    .parsed_form()
+                    .map(|f| f.question())
+                    .unwrap_or_default(),
                 resolution: None,
             }),
             TabEvent::TodosUpdated { phases } => {
@@ -934,7 +948,7 @@ impl Store {
                     tab.chat_history.push(entry.clone());
                 }
             }
-            MuxEvent::Unknown => return,
+            MuxEvent::ConfigUpdated { .. } | MuxEvent::Unknown => return,
         }
         self.sort();
         self.revision += 1;
@@ -991,7 +1005,7 @@ impl Store {
             + self
                 .timelines
                 .get(&tab.id)
-                .map_or(0, |t| t.pending_approvals.len());
+                .map_or(0, |t| t.pending_approvals.len() + t.pending_asks.len());
         if pending > 0
             || matches!(tab.attention, TabAttention::Approval | TabAttention::Ask)
             || tab.status == TabStatus::WaitingInput
@@ -1172,7 +1186,8 @@ mod tests {
         let mut store = mock_store();
         let [(_, waiting), (_, errors), (_, done)] = store.inbox();
         let ids = |v: Vec<&TabDto>| v.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(waiting), ["tab_core_dag"]);
+        // The lead waits on its open ask form, the scheduler on an approval.
+        assert_eq!(ids(waiting), ["tab_core_sd", "tab_core_dag"]);
         assert_eq!(ids(errors), ["tab_web_e2e"]);
         // Done before startup is not news; the mock lead finished one ms after the snapshot.
         assert!(ids(done).is_empty());

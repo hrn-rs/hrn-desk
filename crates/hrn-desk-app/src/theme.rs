@@ -38,15 +38,17 @@ fn slate(lightness: f32, alpha: f32) -> Hsla {
     hsla(228. / 360., 0.16, lightness, alpha)
 }
 
-/// Window base. Over a blurring backdrop it is a dense frosted tint; when the system does not
-/// blur (remote desktop) it is opaque, so nothing behind the window is ever readable.
-pub fn base(backdrop_blurs: bool) -> Hsla {
-    obsidian(if backdrop_blurs { 0.82 } else { 1. })
+/// Window base. Over a blurring backdrop it is a frosted tint of alpha `tint`; when the system
+/// does not blur (remote desktop) it is opaque, so nothing behind the window is ever readable.
+pub fn base(backdrop_blurs: bool, tint: f32) -> Hsla {
+    obsidian(if backdrop_blurs { tint } else { 1. })
 }
 
 /// Ambient light behind everything: a deep indigo glow top left and a slate one bottom right,
-/// both fading into charcoal. Paint it as the first child of a relative container.
-pub fn ambient() -> Div {
+/// both fading into charcoal, scaled by `density`. Paint it as the first child of a relative
+/// container.
+pub fn ambient(density: f32) -> Div {
+    let k = density.max(0.);
     let glow = |color: Hsla, blur: f32| {
         div()
             .absolute()
@@ -67,16 +69,16 @@ pub fn ambient() -> Div {
         .overflow_hidden()
         .bg(linear_gradient(
             160.,
-            linear_color_stop(hsla(234. / 360., 0.36, 0.13, 0.55), 0.),
+            linear_color_stop(hsla(234. / 360., 0.36, 0.13, (0.55 * k).min(1.)), 0.),
             linear_color_stop(obsidian(0.), 0.62),
         ))
         .child(
-            glow(hsla(236. / 360., 0.5, 0.3, 0.22), 280.)
+            glow(hsla(236. / 360., 0.5, 0.3, (0.22 * k).min(1.)), 280.)
                 .top(px(-260.))
                 .left(px(-140.)),
         )
         .child(
-            glow(slate(0.22, 0.16), 320.)
+            glow(slate(0.22, (0.16 * k).min(1.)), 320.)
                 .bottom(px(-300.))
                 .right(px(-120.)),
         )
@@ -149,9 +151,8 @@ mod tests {
 
     #[test]
     fn base_is_opaque_unless_the_backdrop_blurs() {
-        assert_eq!(base(false).a, 1.);
-        let frosted = base(true).a;
-        assert!((0.78..=0.84).contains(&frosted), "{frosted}");
-        assert_eq!(base(true).l, base(false).l);
+        assert_eq!(base(false, 0.6).a, 1.);
+        assert_eq!(base(true, 0.82).a, 0.82);
+        assert_eq!(base(true, 0.82).l, base(false, 0.82).l);
     }
 }

@@ -6,8 +6,7 @@ use serde_json::json;
 use crate::client::ArtifactBody;
 use crate::ops::{MuxOp, is_prunable};
 use crate::protocol::{
-    CreateTabRequest, MuxConfigDto, MuxEvent, RoleAgentConfigDto, TabDto, TabEventEnvelope,
-    TabRole, TabStatus, WorkspaceDto,
+    CreateTabRequest, MuxEvent, TabDto, TabEventEnvelope, TabRole, TabStatus, WorkspaceDto,
 };
 use crate::store::Store;
 
@@ -73,7 +72,7 @@ fn long_history(entries: usize) -> serde_json::Value {
 pub fn tabs() -> Vec<TabDto> {
     let structured = |protocol: &str| json!({"kind": "structured", "protocol": protocol});
     let caps = json!({"structured": true, "streaming_thinking": true, "tool_approvals": true,
-        "fork": true, "rewind": true, "compact": true, "switch_to_pty": true});
+        "fork": true, "rewind": true, "compact": true, "ask_form": true, "switch_to_pty": true});
     vec![
         tab(
             json!({"id": "tab_dir", "index": 0, "title": "Director", "driver": "claude",
@@ -195,9 +194,14 @@ pub fn artifact(tab_id: &str, artifact_id: &str) -> Option<ArtifactBody> {
 
 /// Persisted history plus a live tail for each structured mock tab.
 pub fn tab_script(tab_id: &str) -> Vec<TabEventEnvelope> {
+    let lead_with_ask;
     let raw = match tab_id {
         "tab_core_dag" => DAG_SCRIPT,
-        "tab_core_sd" | "tab_dir" => LEAD_SCRIPT,
+        "tab_core_sd" => {
+            lead_with_ask = format!("{LEAD_SCRIPT}{ASK_SCRIPT}");
+            lead_with_ask.as_str()
+        }
+        "tab_dir" => LEAD_SCRIPT,
         "tab_web_sd" => DONE_SCRIPT,
         "tab_web_e2e" => ERROR_SCRIPT,
         "tab_ops_pty" => PTY_SCRIPT,
@@ -255,6 +259,11 @@ const LEAD_SCRIPT: &str = r#"
 {"seq":0,"generation":1,"turn_id":"t1","step_id":"s2","event":{"type":"text_delta","delta":"dag scheduler; replay is done and green."}}
 "#;
 
+/// The kernel lead stops to ask which W5 fix lands first.
+const ASK_SCRIPT: &str = r#"
+{"seq":7,"generation":1,"turn_id":"t1","step_id":"s3","event":{"type":"ask_requested","request":{"id":"ask_1","session_id":"sess_lead","form":{"items":[{"Text":{"kind":"Para","text":"The scheduler cap patch and the replay cursor both touch sched.rs, so one has to land first."}},{"Field":{"name":"first","question":"Which fix should land first?","required":true,"kind":"One","options":[{"label":"Scheduler caps","value":"caps","checked":true},{"label":"Replay cursor","value":"replay","checked":false},{"label":"Both in one PR","value":"both","checked":false}],"other":false}},{"Field":{"name":"note","question":"Anything the reviewer should know?","required":false,"kind":{"Text":{"input":"text","multiline":false,"value":"","placeholder":"Optional","min":null,"max":null,"min_len":null,"max_len":null,"pattern":null,"title":null}},"options":[],"other":false}}]}}}}
+"#;
+
 const DONE_SCRIPT: &str = r#"
 {"seq":1,"generation":1,"turn_id":"t1","event":{"type":"turn_start","turn_id":"t1","user_text":"Bump the router and fix the type errors."}}
 {"seq":2,"generation":1,"turn_id":"t1","step_id":"s1","event":{"type":"tool_start","call_id":"c1","name":"shell","arguments":"{\"command\":\"pnpm tsc --noEmit\"}"}}
@@ -287,15 +296,29 @@ const ERROR_SCRIPT: &str = r#"
 "#;
 
 /// What `GET /v1/mux/config` answers in the mock fleet.
-pub fn config() -> MuxConfigDto {
-    MuxConfigDto {
-        subdirector: Some(RoleAgentConfigDto {
-            driver: crate::protocol::AgentDriverKind::Claude,
-            model: None,
-        }),
-        default_session_driver: Some(crate::protocol::AgentDriverKind::Claude),
-        detected_drivers: Vec::new(),
-    }
+pub fn config() -> serde_json::Value {
+    json!({
+        "configured": true,
+        "startup": "monitor",
+        "director": {"driver": "claude", "model": "claude-opus-5-5", "auto_start": false},
+        "subdirector": {"driver": "claude", "auto_start": false},
+        "default_session_driver": "claude",
+        "persist_workspaces": true,
+        "persist_sessions": true,
+        "max_tabs_per_workspace": 8,
+        "max_total_tabs": 24,
+        "orchestrator_notify": true,
+        "notify_max_per_hour": 30,
+        "notify_sound": "background",
+        "workspaces": [{"id": "ws_core", "cwd": "C:/work/kernel"}],
+        "detected_drivers": [
+            {"driver": "claude", "available": true, "detail": "found on PATH"},
+            {"driver": "codex", "available": true, "detail": "found on PATH"},
+            {"driver": "agy", "available": true, "detail": "found on PATH"},
+            {"driver": "hrn", "available": true, "detail": "built-in"},
+            {"driver": "shell", "available": true, "detail": "built-in"}
+        ]
+    })
 }
 
 /// Answers fleet operations for `--mock` the way the daemon would, as mux events, so the
@@ -506,6 +529,7 @@ mod tests {
                     model: None,
                     role: TabRole::Session,
                     initial_prompt: Some("hi".into()),
+                    transport: None,
                 }),
             );
         }

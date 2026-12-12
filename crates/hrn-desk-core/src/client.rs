@@ -8,7 +8,8 @@ use crate::http::{self, HttpError};
 use crate::ops::MuxOp;
 use crate::protocol::{
     ApprovalDecision, HealthDto, MuxConfigDto, RunFile, SendPromptRequest, SwitchTransportRequest,
-    TabApproveRequest, TabCommand, TabDto, TabTransport, WorkspaceDto, is_valid_artifact_id,
+    TabApproveRequest, TabAskAnswerRequest, TabCommand, TabDto, TabTransport, WorkspaceDto,
+    is_valid_artifact_id,
 };
 
 #[derive(Debug)]
@@ -128,6 +129,27 @@ impl Client {
         self.get("/v1/mux/config")
     }
 
+    pub fn config_raw(&self) -> Result<serde_json::Value, ClientError> {
+        self.get("/v1/mux/config")
+    }
+
+    /// Replaces the daemon's `[mux]` section; it persists the file and applies it live.
+    pub fn put_config(&self, config: &serde_json::Value) -> Result<serde_json::Value, ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly("settings"));
+        }
+        let body = serde_json::to_vec(config).map_err(|e| ClientError::Decode(e.to_string()))?;
+        let resp = http::request(
+            &self.addr,
+            &self.token,
+            "PUT",
+            "/v1/mux/config",
+            Some(&body),
+        )?;
+        serde_json::from_slice(&resp.body)
+            .map_err(|e| ClientError::Decode(format!("/v1/mux/config: {e}")))
+    }
+
     /// Runs a fleet operation and returns the daemon's JSON answer (`null` when empty).
     pub fn mux(&self, op: &MuxOp) -> Result<serde_json::Value, ClientError> {
         if self.read_only {
@@ -191,6 +213,23 @@ impl Client {
             &TabApproveRequest {
                 id: approval_id.to_owned(),
                 decision,
+            },
+        )
+    }
+
+    /// Answers an `ask` form; `None` dismisses it.
+    pub fn answer_ask(
+        &self,
+        tab_id: &str,
+        ask_id: &str,
+        answers: Option<serde_json::Value>,
+    ) -> Result<(), ClientError> {
+        self.post(
+            "answer",
+            &format!("/v1/mux/tabs/{tab_id}/ask"),
+            &TabAskAnswerRequest {
+                id: ask_id.to_owned(),
+                answers,
             },
         )
     }
@@ -261,6 +300,14 @@ mod tests {
         assert!(matches!(
             client.switch_transport("tab_1", TabTransport::Pty, false),
             Err(ClientError::ReadOnly("switch-transport"))
+        ));
+        assert!(matches!(
+            client.answer_ask("tab_1", "ask_1", None),
+            Err(ClientError::ReadOnly("answer"))
+        ));
+        assert!(matches!(
+            client.put_config(&serde_json::json!({})),
+            Err(ClientError::ReadOnly("settings"))
         ));
         assert!(matches!(
             client.mux(&MuxOp::PruneTabs),

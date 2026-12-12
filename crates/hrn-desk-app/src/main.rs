@@ -1,5 +1,6 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod ask;
 mod controls;
 mod desk;
 mod diff;
@@ -8,7 +9,9 @@ mod input;
 mod markdown;
 mod palette;
 mod render;
+mod settings;
 mod theme;
+mod widgets;
 
 use std::path::PathBuf;
 
