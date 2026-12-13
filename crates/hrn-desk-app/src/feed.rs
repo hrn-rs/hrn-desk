@@ -253,7 +253,7 @@ fn clock(ms: u64) -> String {
 }
 
 pub fn tokens(n: u64) -> String {
-    if n >= 1_000_000 {
+    if n > 999_000 {
         let m = format!("{:.1}", n as f32 / 1e6);
         format!("{}M", m.strip_suffix(".0").unwrap_or(&m))
     } else if n >= 1000 {
@@ -1609,6 +1609,7 @@ mod tests {
         assert_eq!(tool_subject(&tool), "cargo test");
         assert_eq!(duration(Some(61_500)), "1m01s");
         assert_eq!(tokens(210_400), "211k");
+        assert_eq!(tokens(999_400), "1M");
         assert_eq!(tokens(1_048_576), "1M");
         assert_eq!(tokens(1_500_000), "1.5M");
         assert_eq!(bytes_label(18_259), "18 KB");
