@@ -47,6 +47,10 @@ pub const CAP_PTY_JSONL_TRANSCRIPT: &str = "pty_jsonl_transcript";
 pub const CAP_ARTIFACTS: &str = "artifacts";
 pub const CAP_TAB_EVENTS_SSE: &str = "tab_events_sse";
 pub const CAP_CONTEXT_WINDOW: &str = "context_window";
+/// `/v1/mux/events` resumes from `after_seq` and reports gaps as `event: resync`.
+pub const CAP_MUX_EVENTS_REPLAY: &str = "mux_events_replay";
+/// Error bodies carry a stable `code`.
+pub const CAP_TYPED_ERRORS: &str = "typed_errors";
 
 /// Feature flags of the connected daemon. An old daemon advertises none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

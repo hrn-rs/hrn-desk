@@ -18,7 +18,31 @@ pub struct HttpResponse {
 pub enum HttpError {
     Io(std::io::Error),
     Protocol(String),
+    /// Non-2xx with a body the daemon did not type (0.1.0, or not JSON).
     Status(u16, String),
+    /// Non-2xx with a `typed_errors` body: `{"error": message, "code": code}`.
+    Api {
+        status: u16,
+        code: String,
+        message: String,
+    },
+}
+
+impl HttpError {
+    pub fn status(&self) -> Option<u16> {
+        match self {
+            Self::Status(status, _) | Self::Api { status, .. } => Some(*status),
+            Self::Io(_) | Self::Protocol(_) => None,
+        }
+    }
+
+    /// The daemon's error `code`, when it sent one.
+    pub fn code(&self) -> Option<&str> {
+        match self {
+            Self::Api { code, .. } => Some(code),
+            _ => None,
+        }
+    }
 }
 
 impl std::fmt::Display for HttpError {
@@ -27,7 +51,33 @@ impl std::fmt::Display for HttpError {
             Self::Io(err) => write!(f, "io: {err}"),
             Self::Protocol(msg) => write!(f, "protocol: {msg}"),
             Self::Status(code, body) => write!(f, "HTTP {code}: {body}"),
+            Self::Api {
+                status,
+                code,
+                message,
+            } => write!(f, "{message} (HTTP {status} {code})"),
         }
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct TypedErrorBody {
+    error: String,
+    code: String,
+}
+
+/// Error for a non-2xx response: typed when the body carries a `code`, raw text otherwise.
+pub fn status_error(status: u16, body: &[u8]) -> HttpError {
+    match serde_json::from_slice::<TypedErrorBody>(body) {
+        Ok(typed) => HttpError::Api {
+            status,
+            code: typed.code,
+            message: typed.error,
+        },
+        Err(_) => HttpError::Status(
+            status,
+            String::from_utf8_lossy(body).chars().take(300).collect(),
+        ),
     }
 }
 
@@ -232,10 +282,7 @@ fn send(
         body.len() > max_bytes || head.content_length.is_some_and(|len| len > max_bytes);
     body.truncate(max_bytes);
     if !(200..300).contains(&head.status) {
-        return Err(HttpError::Status(
-            head.status,
-            String::from_utf8_lossy(&body).chars().take(300).collect(),
-        ));
+        return Err(status_error(head.status, &body));
     }
     Ok(HttpResponse {
         status: head.status,
@@ -449,6 +496,33 @@ mod tests {
             get_bounded(&addr, "t", "/a", "*/*", 4),
             Err(HttpError::Status(404, _))
         ));
+    }
+
+    #[test]
+    fn a_typed_error_body_reads_as_its_message_and_code() {
+        let addr = serve_once(
+            b"HTTP/1.1 409 Conflict\r\nContent-Type: application/json\r\nContent-Length: 76\r\n\r\n{\"error\":\"invalid state: tab `t` has already exited\",\"code\":\"invalid_state\"}",
+        );
+        let err = request(&addr, "t", "POST", "/v1/mux/tabs/t/prompt", Some(b"{}")).unwrap_err();
+        assert_eq!(err.status(), Some(409));
+        assert_eq!(err.code(), Some("invalid_state"));
+        assert_eq!(
+            err.to_string(),
+            "invalid state: tab `t` has already exited (HTTP 409 invalid_state)"
+        );
+    }
+
+    #[test]
+    fn an_untyped_error_body_keeps_the_old_text() {
+        let addr = serve_once(
+            b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 48\r\n\r\n{\"error\":\"io error: tab `t` has already exited\"}",
+        );
+        let err = request(&addr, "t", "POST", "/v1/mux/tabs/t/prompt", Some(b"{}")).unwrap_err();
+        assert_eq!(err.code(), None);
+        assert_eq!(
+            err.to_string(),
+            "HTTP 500: {\"error\":\"io error: tab `t` has already exited\"}"
+        );
     }
 
     #[test]

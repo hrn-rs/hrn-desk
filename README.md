@@ -18,8 +18,11 @@ Both are the built-in `--mock` fleet on a physical display with Acrylic.
 
 - Discovery: `run.json` in `%LOCALAPPDATA%\harness` (then `$XDG_DATA_HOME/harness`,
   `~/.local/share/harness`), per profile with `--profile`, the same lookup `hrn` uses.
-- State: one global mux SSE stream, refetching the snapshot on every reconnect, plus per-tab typed
-  event streams resumed with `after_seq`.
+- State: one global mux SSE stream plus per-tab typed event streams resumed with `after_seq`. A
+  daemon with `mux_events_replay` resumes the mux stream from the last seq and asks for a snapshot
+  refetch with `event: resync`; an older one gets a fresh snapshot on every reconnect.
+- Errors: a daemon with `typed_errors` sends `{"error", "code"}`, shown as the message plus status
+  and code; an older one's raw body is shown as before.
 - Terminal: `/v1/mux/panes/{id}/ws`, a vt100 snapshot frame followed by raw PTY output, painted with
   `alacritty_terminal` on the GPUI glyph atlas. `--read-only` never resizes a pane and drops all
   input locally.

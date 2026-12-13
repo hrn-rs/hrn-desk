@@ -9,7 +9,9 @@ use std::time::Duration;
 use crate::client::{ArtifactBody, Client};
 use crate::endpoint::Decision;
 use crate::http::{self, SseEvent};
-use crate::protocol::{HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto};
+use crate::protocol::{
+    CAP_MUX_EVENTS_REPLAY, HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto,
+};
 use crate::store::Turn;
 use crate::transcript::TranscriptTail;
 
@@ -127,9 +129,10 @@ pub fn spawn_mux_stream(client: Client, emit: Emit) -> StreamHandle {
         .spawn(move || {
             let mut attempt = 0;
             let mut was_live = false;
+            let mut cursor = None;
             while !thread_handle.is_cancelled() {
                 let mut live = false;
-                let err = connect_once(&client, &emit, &thread_handle, &mut live);
+                let err = connect_once(&client, &emit, &thread_handle, &mut live, &mut cursor);
                 if thread_handle.is_cancelled() {
                     break;
                 }
@@ -161,50 +164,100 @@ pub fn spawn_mux_stream(client: Client, emit: Emit) -> StreamHandle {
     handle
 }
 
-fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle, live: &mut bool) -> String {
-    match stream_mux(client, emit, handle, live) {
+/// Where a `mux_events_replay` daemon's stream stopped: its pid and the last seq seen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct MuxCursor {
+    pid: u32,
+    seq: u64,
+}
+
+fn connect_once(
+    client: &Client,
+    emit: &Emit,
+    handle: &StreamHandle,
+    live: &mut bool,
+    cursor: &mut Option<MuxCursor>,
+) -> String {
+    match stream_mux(client, emit, handle, live, cursor) {
         Ok(()) => "mux event stream ended".into(),
         Err(err) => err,
     }
 }
 
+fn emit_snapshot(client: &Client, emit: &Emit) -> Result<(), String> {
+    let workspaces = client.workspaces().map_err(|e| e.to_string())?;
+    let tabs = client.tabs().map_err(|e| e.to_string())?;
+    emit(CoreMsg::Snapshot { workspaces, tabs });
+    Ok(())
+}
+
+/// A daemon with `mux_events_replay` resumes the stream after the last seen seq, so a
+/// reconnect to the same daemon skips the snapshot; it asks for one with `event: resync`
+/// when it cannot fill the gap. Without it, every connect starts from a fresh snapshot.
 fn stream_mux(
     client: &Client,
     emit: &Emit,
     handle: &StreamHandle,
     live: &mut bool,
+    cursor: &mut Option<MuxCursor>,
 ) -> Result<(), String> {
     let ep = client.endpoint().map_err(|e| e.to_string())?;
     let health = client.health().map_err(|e| e.to_string())?;
+    let pid = health.pid;
+    let replay = health
+        .capabilities
+        .iter()
+        .any(|c| c == CAP_MUX_EVENTS_REPLAY);
     *live = true;
     emit(CoreMsg::Connected {
         addr: ep.addr.clone(),
         protocol_version: ep.protocol_version,
         health,
     });
-    let workspaces = client.workspaces().map_err(|e| e.to_string())?;
-    let tabs = client.tabs().map_err(|e| e.to_string())?;
-    emit(CoreMsg::Snapshot { workspaces, tabs });
-    if let Ok(config) = client.config_raw() {
-        emit(CoreMsg::Config(Box::new(config)));
+    let resume = cursor.filter(|c| replay && c.pid == pid && c.seq > 0);
+    if resume.is_none() {
+        *cursor = None;
+        emit_snapshot(client, emit)?;
+        if let Ok(config) = client.config_raw() {
+            emit(CoreMsg::Config(Box::new(config)));
+        }
     }
+    let path = match resume {
+        Some(c) => format!("/v1/mux/events?after_seq={}", c.seq),
+        None => "/v1/mux/events".to_owned(),
+    };
     let stream_emit = emit.clone();
-    http::stream_sse(
+    let mut failed = None;
+    let result = http::stream_sse(
         &ep.addr,
         &ep.token,
-        "/v1/mux/events",
+        &path,
         Some(&handle.socket),
         |event: SseEvent| {
             if handle.is_cancelled() {
                 return false;
             }
+            if event.event.as_deref() == Some("resync") {
+                if let Err(err) = emit_snapshot(client, &stream_emit) {
+                    failed = Some(format!("resync: {err}"));
+                    return false;
+                }
+                return true;
+            }
             if let Ok(env) = serde_json::from_str::<MuxEventEnvelope>(&event.data) {
+                if replay && env.seq > 0 {
+                    *cursor = Some(MuxCursor { pid, seq: env.seq });
+                }
                 stream_emit(CoreMsg::Mux(Box::new(env)));
             }
             true
         },
     )
-    .map_err(|e| e.to_string())
+    .map_err(|e| e.to_string());
+    match failed {
+        Some(err) => Err(err),
+        None => result,
+    }
 }
 
 /// Typed events for one structured tab, replayed from `after_seq` and resumed from the last
@@ -539,6 +592,147 @@ mod tests {
         handle.cancel();
         assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
         assert_eq!(after_seqs.lock().unwrap()[..3], [0, 3, 6]);
+    }
+
+    fn mux_frame(seq: u64) -> String {
+        format!(
+            "id: {seq}\nevent: mux\ndata: {{\"seq\":{seq},\"timestamp_ms\":0,\"event\":{{\"type\":\"workspace_closed\",\"workspace_id\":\"w\"}}}}\n\n"
+        )
+    }
+
+    /// A daemon on loopback: JSON for the snapshot routes, and for the n-th
+    /// `/v1/mux/events` request the n-th script entry, after which the stream closes
+    /// (the last entry is held open). Returns the address and every events path asked for.
+    fn fake_daemon(
+        caps: &'static [&'static str],
+        script: Vec<String>,
+    ) -> (String, Arc<Mutex<Vec<String>>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let paths = Arc::new(Mutex::new(Vec::new()));
+        let seen = paths.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let seen = seen.clone();
+                let script = script.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head
+                        .split_whitespace()
+                        .nth(1)
+                        .unwrap_or_default()
+                        .to_owned();
+                    let json = |body: String| {
+                        format!(
+                            "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n{body}",
+                            body.len()
+                        )
+                    };
+                    if path.starts_with("/v1/mux/events") {
+                        let n = {
+                            let mut seen = seen.lock().unwrap();
+                            seen.push(path);
+                            seen.len() - 1
+                        };
+                        let body = script.get(n).cloned().unwrap_or_default();
+                        let _ = sock.write_all(
+                            format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n: connected\n\n{body}")
+                                .as_bytes(),
+                        );
+                        if n + 1 >= script.len() {
+                            while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+                        }
+                        return;
+                    }
+                    let reply = match path.as_str() {
+                        "/v1/health" => json(
+                            serde_json::json!({
+                                "status": "ok", "pid": 7, "version": "x", "sessions": 0,
+                                "capabilities": caps,
+                            })
+                            .to_string(),
+                        ),
+                        "/v1/mux/workspaces" | "/v1/mux/tabs" => json("[]".into()),
+                        "/v1/mux/config" => json("{}".into()),
+                        _ => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".into(),
+                    };
+                    let _ = sock.write_all(reply.as_bytes());
+                    let _ = sock.shutdown(std::net::Shutdown::Write);
+                    let _ = sock.read(&mut buf);
+                });
+            }
+        });
+        (addr, paths)
+    }
+
+    /// Runs the mux stream until `want` mux events arrived; returns their seqs and the
+    /// number of snapshots emitted meanwhile.
+    fn run_mux_stream(addr: &str, want: usize) -> (Vec<u64>, usize) {
+        let run: crate::protocol::RunFile =
+            serde_json::from_value(serde_json::json!({"pid": 7, "addr": addr, "token": "x"}))
+                .unwrap();
+        let (tx, rx) = mpsc::channel::<CoreMsg>();
+        let tx = Mutex::new(tx);
+        let emit: Emit = Arc::new(move |msg| {
+            let _ = tx.lock().unwrap().send(msg);
+        });
+        let handle = spawn_mux_stream(Client::new(&run, true), emit);
+        let mut seqs = Vec::new();
+        let mut snapshots = 0;
+        while seqs.len() < want {
+            match rx.recv_timeout(Duration::from_secs(10)) {
+                Ok(CoreMsg::Mux(env)) => seqs.push(env.seq),
+                Ok(CoreMsg::Snapshot { .. }) => snapshots += 1,
+                Ok(_) => {}
+                Err(_) => panic!("timed out with {seqs:?}"),
+            }
+        }
+        handle.cancel();
+        (seqs, snapshots)
+    }
+
+    /// 0.1.0 has no replay: every reconnect starts over from a fresh snapshot.
+    #[test]
+    fn an_old_daemon_gets_a_snapshot_on_every_reconnect() {
+        let (addr, paths) = fake_daemon(&["tab_events_sse"], vec![mux_frame(1), mux_frame(2)]);
+        let (seqs, snapshots) = run_mux_stream(&addr, 2);
+        assert_eq!(seqs, [1, 2]);
+        assert_eq!(snapshots, 2);
+        assert_eq!(*paths.lock().unwrap(), ["/v1/mux/events", "/v1/mux/events"]);
+    }
+
+    /// A replaying daemon is resumed after the last seq without a new snapshot, and a
+    /// `resync` frame brings one in.
+    #[test]
+    fn a_replaying_daemon_is_resumed_and_resync_refetches_the_snapshot() {
+        let (addr, paths) = fake_daemon(
+            &["tab_events_sse", "mux_events_replay"],
+            vec![
+                format!("{}{}", mux_frame(10), mux_frame(11)),
+                format!(
+                    "{}event: resync\ndata: {{\"reason\":\"lagged\",\"missed\":3}}\n\n{}",
+                    mux_frame(12),
+                    mux_frame(16)
+                ),
+            ],
+        );
+        let (seqs, snapshots) = run_mux_stream(&addr, 4);
+        assert_eq!(seqs, [10, 11, 12, 16]);
+        // The first connect and the resync; the reconnect itself fetched none.
+        assert_eq!(snapshots, 2);
+        assert_eq!(
+            *paths.lock().unwrap(),
+            ["/v1/mux/events", "/v1/mux/events?after_seq=11"]
+        );
     }
 
     #[test]

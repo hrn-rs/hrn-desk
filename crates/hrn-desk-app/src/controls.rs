@@ -1366,6 +1366,11 @@ mod tests {
         ));
         assert!(!is_missing_route("HTTP 404: unknown tab `tab_9`"));
         assert!(!is_missing_route("HTTP 500: route exploded"));
+        // A daemon with `typed_errors`.
+        assert!(is_missing_route("unknown mux route (HTTP 404 not_found)"));
+        assert!(!is_missing_route(
+            "not found: unknown tab `tab_9` (HTTP 404 not_found)"
+        ));
     }
 
     #[test]
