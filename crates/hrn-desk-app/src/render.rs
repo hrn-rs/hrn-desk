@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    Render, SharedString, Stateful, Window, WindowControlArea, div, hsla, list, px,
+    Render, SharedString, Stateful, Window, WindowControlArea, div, hsla, list, px, rgb, svg,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
@@ -123,6 +123,19 @@ fn is_active(tab: &TabDto) -> bool {
     )
 }
 
+/// The mux bus mark: three inputs joining into one output. GPUI tints an svg with a single
+/// color, so the bright strokes, the faint bus lines and the accent node are separate layers.
+fn brand_mark() -> Div {
+    let layer = |path: &'static str| svg().path(path).absolute().inset_0().size(px(16.));
+    div()
+        .relative()
+        .size(px(16.))
+        .flex_shrink_0()
+        .child(layer(crate::assets::MARK_BUS).text_color(hsla(230. / 360., 0.45, 0.93, 0.28)))
+        .child(layer(crate::assets::MARK_BRIGHT).text_color(rgb(0xF5F6FA)))
+        .child(layer(crate::assets::MARK_ACCENT).text_color(rgb(0x8E97E6)))
+}
+
 impl Desk {
     fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
@@ -225,17 +238,7 @@ impl Desk {
                     .gap(px(10.))
                     .pl(px(18.))
                     .window_control_area(WindowControlArea::Drag)
-                    .child(
-                        div()
-                            .size(px(14.))
-                            .rounded_full()
-                            .border_1()
-                            .border_color(ink(W1))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(div().size(px(5.)).rounded_full().bg(ink(W1))),
-                    )
+                    .child(brand_mark())
                     .child(div().text_size(px(13.)).text_color(ink(W1)).child("hrn"))
                     .child(mono(11., W5).child("desk")),
             )

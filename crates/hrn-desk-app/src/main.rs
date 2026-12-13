@@ -1,6 +1,7 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
 mod ask;
+mod assets;
 mod controls;
 mod desk;
 mod diff;
@@ -117,7 +118,7 @@ fn main() {
         }
     };
 
-    Application::new().run(move |cx: &mut App| {
+    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
         desk::bind_keys(cx);
         let bounds = match args.window {
             Some((x, y, w, h)) => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),
