@@ -233,12 +233,16 @@ fn client_follows_run_file_to_a_restarted_daemon() {
     });
 
     let first_addr = first.addr.clone();
-    recv_until(
-        &rx,
-        "first connect",
-        |m| matches!(m, CoreMsg::Connected { addr, health, .. } if *addr == first_addr && health.version == "first"),
-    );
     let mut seqs = Vec::new();
+    // The tab stream does not wait for the mux stream, so its replay may come first.
+    recv_until(&rx, "first connect", |m| match m {
+        CoreMsg::TabEvents { events, .. } => {
+            seqs.extend(events.iter().map(|e| e.seq));
+            false
+        }
+        CoreMsg::Connected { addr, health, .. } => *addr == first_addr && health.version == "first",
+        _ => false,
+    });
     while seqs.len() < 3 {
         if let CoreMsg::TabEvents { events, .. } =
             recv_until(&rx, "replay", |m| matches!(m, CoreMsg::TabEvents { .. }))
@@ -266,18 +270,25 @@ fn client_follows_run_file_to_a_restarted_daemon() {
     write_run(&run_path, &second.addr, "new-token", 200);
 
     let second_addr = second.addr.clone();
-    recv_until(
-        &rx,
-        "second connect",
-        |m| matches!(m, CoreMsg::Connected { addr, health, .. } if *addr == second_addr && health.version == "second"),
-    );
-    let resumed = recv_until(&rx, "resumed events", |m| {
-        matches!(m, CoreMsg::TabEvents { .. })
+    let mut resumed = Vec::new();
+    recv_until(&rx, "second connect", |m| match m {
+        CoreMsg::TabEvents { events, .. } => {
+            resumed.extend(events.iter().map(|e| e.seq));
+            false
+        }
+        CoreMsg::Connected { addr, health, .. } => {
+            *addr == second_addr && health.version == "second"
+        }
+        _ => false,
     });
-    let CoreMsg::TabEvents { events, .. } = resumed else {
-        unreachable!()
-    };
-    assert_eq!(events.iter().map(|e| e.seq).collect::<Vec<_>>(), vec![4]);
+    if resumed.is_empty()
+        && let CoreMsg::TabEvents { events, .. } = recv_until(&rx, "resumed events", |m| {
+            matches!(m, CoreMsg::TabEvents { .. })
+        })
+    {
+        resumed.extend(events.iter().map(|e| e.seq));
+    }
+    assert_eq!(resumed, vec![4]);
     assert_eq!(*second.after_seqs.lock().unwrap(), vec![3]);
     assert_eq!(client.endpoint().unwrap().token, "new-token");
 
