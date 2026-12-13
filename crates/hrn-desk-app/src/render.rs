@@ -290,6 +290,7 @@ impl Desk {
                                     }))
                                     .child("Ctrl K"),
                             )
+                            .children(self.remote_indicator(cx))
                             .child(conn),
                     ),
             )

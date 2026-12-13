@@ -9,6 +9,7 @@ mod feed;
 mod input;
 mod markdown;
 mod palette;
+mod remote;
 mod render;
 mod settings;
 mod theme;

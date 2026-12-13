@@ -229,6 +229,7 @@ pub struct Desk {
     pub(crate) prefs_path: Option<PathBuf>,
     pub(crate) settings: Option<SettingsState>,
     pub(crate) hrn_binary: Option<HrnBinary>,
+    pub(crate) remote: crate::remote::RemoteView,
     /// Where a desk-started daemon writes its run file; `None` when this desk may not start one.
     pub(crate) start_env: Option<DiscoveryEnv>,
     pub(crate) daemon_start: DaemonStart,
@@ -433,6 +434,7 @@ impl Desk {
             prefs_path,
             settings: None,
             hrn_binary: None,
+            remote: crate::remote::RemoteView::default(),
             start_env,
             daemon_start: DaemonStart::Idle,
             asks: HashMap::new(),
@@ -507,6 +509,9 @@ impl Desk {
                     protocol_version,
                     version: health.version,
                 };
+                if self.remote.status.is_none() {
+                    self.refresh_remote();
+                }
                 if changed {
                     self.sync_tab_streams();
                 }
@@ -577,6 +582,7 @@ impl Desk {
             CoreMsg::DaemonStart(progress) => self.on_daemon_start(progress, cx),
             CoreMsg::Config(config) => self.set_config(*config),
             CoreMsg::SettingsSaved { config, error } => self.on_settings_saved(config, error, cx),
+            CoreMsg::Remote(msg) => self.on_remote(msg, cx),
             CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
             CoreMsg::ActionDone { label, error } if label.starts_with(QUEUE_LABEL) => {
                 let id = &label[QUEUE_LABEL.len()..];

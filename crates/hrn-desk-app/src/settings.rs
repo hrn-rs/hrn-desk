@@ -30,16 +30,23 @@ pub enum Section {
     General,
     Appearance,
     Connection,
+    Remote,
 }
 
 impl Section {
-    const ALL: [Self; 3] = [Self::General, Self::Appearance, Self::Connection];
+    const ALL: [Self; 4] = [
+        Self::General,
+        Self::Appearance,
+        Self::Connection,
+        Self::Remote,
+    ];
 
     const fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Appearance => "Appearance",
             Self::Connection => "Connection",
+            Self::Remote => "Remote",
         }
     }
 }
@@ -70,6 +77,7 @@ pub struct SettingsState {
     pub director_model: Entity<TextInput>,
     pub subdirector_model: Entity<TextInput>,
     pub models: Vec<(AgentDriverKind, Entity<TextInput>)>,
+    pub remote_url: Entity<TextInput>,
     pub errors: Vec<(SettingsField, String)>,
     pub saving: bool,
     pub scroll: ScrollHandle,
@@ -176,6 +184,28 @@ impl Desk {
             let current = self.prefs.model_for(driver).unwrap_or_default().to_owned();
             models.push((driver, input(&current, cx)));
         }
+        let remote_url = cx.new(|cx| {
+            let mut input = TextInput::new("https://phone.example.ts.net", false, cx);
+            let current = self
+                .remote
+                .status
+                .as_ref()
+                .map(|s| s.config.public_url.clone())
+                .unwrap_or_default();
+            input.set_text(&current, cx);
+            input
+        });
+        subs.push(cx.subscribe_in(
+            &remote_url,
+            window,
+            |desk, _, event: &InputEvent, window, cx| match event {
+                InputEvent::Submit { .. } => desk.apply_remote_url(cx),
+                InputEvent::Cancel => window.focus(&desk.focus),
+                InputEvent::Changed => cx.notify(),
+                _ => {}
+            },
+        ));
+        self.refresh_remote();
         if self.hrn_binary.is_none() {
             self.hrn_binary = Some(HrnBinary::default());
             cx.spawn(async move |this, cx| {
@@ -197,6 +227,7 @@ impl Desk {
             director_model,
             subdirector_model,
             models,
+            remote_url,
             errors: Vec::new(),
             saving: false,
             scroll: ScrollHandle::new(),
@@ -412,8 +443,10 @@ impl Desk {
         };
         let scroll = &state.scroll;
         // The last section whose heading has reached the upper third of the view.
-        let view_top =
-            f32::from(scroll.bounds().top()) + f32::from(scroll.bounds().size.height) / 3.;
+        // Child bounds are laid out unscrolled, so the view line moves down by the offset.
+        let view_top = f32::from(scroll.bounds().top())
+            + f32::from(scroll.bounds().size.height) / 3.
+            - f32::from(scroll.offset().y);
         let current = Section::ALL
             .into_iter()
             .enumerate()
@@ -425,6 +458,13 @@ impl Desk {
             .map(|(_, s)| s)
             .next_back()
             .unwrap_or(Section::General);
+        // A short last section never reaches the upper third; at the bottom it is the one in view.
+        let max = f32::from(scroll.max_offset().height);
+        let current = if max > 0. && -f32::from(scroll.offset().y) >= max - 1. {
+            Section::Remote
+        } else {
+            current
+        };
         let nav = Section::ALL
             .into_iter()
             .map(|section| {
@@ -456,6 +496,7 @@ impl Desk {
             section_block(Section::General, self.general_section(state, window, cx)),
             section_block(Section::Appearance, self.appearance_section(cx)),
             section_block(Section::Connection, self.connection_section(cx)),
+            section_block(Section::Remote, self.remote_section(state, window, cx)),
         ];
         let footer = self.settings_footer(state, cx);
         div()
@@ -1138,7 +1179,7 @@ fn section_block(section: Section, body: Div) -> Div {
         .child(body)
 }
 
-fn group(title: &str) -> Div {
+pub(crate) fn group(title: &str) -> Div {
     div().flex().flex_col().gap(px(14.)).child(
         div()
             .text_size(px(10.))
@@ -1148,7 +1189,7 @@ fn group(title: &str) -> Div {
     )
 }
 
-fn row(label: &str, hint: Option<&str>) -> Div {
+pub(crate) fn row(label: &str, hint: Option<&str>) -> Div {
     div().flex().flex_col().gap(px(6.)).child(
         div()
             .flex()
@@ -1171,7 +1212,7 @@ fn row(label: &str, hint: Option<&str>) -> Div {
     )
 }
 
-fn info(label: &str, value: impl Into<SharedString>) -> Div {
+pub(crate) fn info(label: &str, value: impl Into<SharedString>) -> Div {
     let value = value.into();
     div()
         .flex()
@@ -1205,11 +1246,11 @@ fn value_label(text: String) -> Div {
     mono(11.5, W3).w(px(40.)).flex().justify_end().child(text)
 }
 
-fn note(text: &'static str) -> Div {
+pub(crate) fn note(text: &'static str) -> Div {
     div().text_size(px(12.)).text_color(ink(W3)).child(text)
 }
 
-fn error_line(text: String) -> Div {
+pub(crate) fn error_line(text: String) -> Div {
     div().text_size(px(12.)).text_color(red(0.95)).child(text)
 }
 
