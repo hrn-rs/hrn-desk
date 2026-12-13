@@ -134,6 +134,10 @@ fn serve(sock: TcpStream, script: &Script, after_seqs: &Mutex<Vec<u64>>) {
         "/v1/mux/workspaces" | "/v1/mux/tabs" => json("[]".into()),
         "/v1/mux/config" => json("{}".into()),
         "/v1/mux/events" => sse.to_owned(),
+        "/v1/mux/tabs/t" => json(format!(
+            r#"{{"id":"t","title":"t","driver":"hrn","status":"working","last_seq":{}}}"#,
+            script.last_seq
+        )),
         p if p.starts_with("/v1/mux/tabs/t/events?after_seq=") => {
             let after: u64 = p.rsplit('=').next().unwrap().parse().unwrap();
             after_seqs.lock().unwrap().push(after);
@@ -225,7 +229,7 @@ fn client_follows_run_file_to_a_restarted_daemon() {
         let _ = tx.lock().unwrap().send(msg);
     });
     let mux = spawn_mux_stream(client.clone(), emit.clone());
-    let tab = spawn_tab_stream(client.clone(), "t".into(), 0, emit);
+    let tab = spawn_tab_stream(client.clone(), "t".into(), 0, 0, emit);
     let (pane_tx, pane_rx) = mpsc::channel::<PaneEvent>();
     let pane_tx = Mutex::new(pane_tx);
     let pane = attach_pane(&client, "p", move |event| {
@@ -304,6 +308,71 @@ fn client_follows_run_file_to_a_restarted_daemon() {
     mux.cancel();
     tab.cancel();
     pane.handle.cancel();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A daemon that came back with a wiped data dir numbers the same tab from seq 1 again.
+#[test]
+fn tab_stream_starts_over_when_the_new_daemon_has_a_shorter_history() {
+    let dir = scratch_dir("wiped");
+    let run_path = dir.join("run.json");
+    let mut first = FakeDaemon::start(Script {
+        token: "old-token",
+        version: "first",
+        last_seq: 5,
+        pane_text: "",
+    });
+    write_run(&run_path, &first.addr, "old-token", 100);
+    let (client, err) = Client::discover(EndpointSource::RunFile(run_path.clone()), true);
+    assert!(err.is_none());
+    let (tx, rx) = mpsc::channel::<CoreMsg>();
+    let tx = Mutex::new(tx);
+    let emit: Emit = Arc::new(move |msg| {
+        let _ = tx.lock().unwrap().send(msg);
+    });
+    let tab = spawn_tab_stream(client.clone(), "t".into(), 0, 0, emit);
+    let mut seqs = Vec::new();
+    while seqs.len() < 5 {
+        if let CoreMsg::TabEvents { events, .. } =
+            recv_until(&rx, "replay", |m| matches!(m, CoreMsg::TabEvents { .. }))
+        {
+            seqs.extend(events.iter().map(|e| e.seq));
+        }
+    }
+
+    first.shutdown();
+    let second = FakeDaemon::start(Script {
+        token: "new-token",
+        version: "second",
+        last_seq: 2,
+        pane_text: "",
+    });
+    write_run(&run_path, &second.addr, "new-token", 200);
+    // The stream only re-reads the run file through the mux stream's rediscovery.
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while client.endpoint().unwrap().token != "new-token" {
+        assert!(Instant::now() < deadline, "run file never followed");
+        client.rediscover();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+
+    recv_until(
+        &rx,
+        "history reset",
+        |m| matches!(m, CoreMsg::TabHistoryReset { tab_id } if tab_id == "t"),
+    );
+    let mut fresh = Vec::new();
+    while fresh.len() < 2 {
+        if let CoreMsg::TabEvents { events, .. } = recv_until(&rx, "fresh history", |m| {
+            matches!(m, CoreMsg::TabEvents { .. })
+        }) {
+            fresh.extend(events.iter().map(|e| e.seq));
+        }
+    }
+    assert_eq!(fresh, vec![1, 2]);
+    assert_eq!(*second.after_seqs.lock().unwrap(), vec![0]);
+
+    tab.cancel();
     let _ = std::fs::remove_dir_all(&dir);
 }
 

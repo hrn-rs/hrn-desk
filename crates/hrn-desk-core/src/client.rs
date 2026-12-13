@@ -203,6 +203,10 @@ impl Client {
         self.get("/v1/mux/tabs")
     }
 
+    pub fn tab(&self, tab_id: &str) -> Result<TabDto, ClientError> {
+        self.get(&format!("/v1/mux/tabs/{tab_id}"))
+    }
+
     pub fn send_prompt(
         &self,
         tab_id: &str,

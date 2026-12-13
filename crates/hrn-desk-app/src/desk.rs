@@ -495,6 +495,9 @@ impl Desk {
             } => {
                 self.store.artifacts.finish(&tab_id, &artifact_id, result);
             }
+            CoreMsg::TabHistoryReset { tab_id } => {
+                self.store.timelines.remove(&tab_id);
+            }
             CoreMsg::TabStreamClosed { error, .. } => {
                 if error.is_some() {
                     self.smoke.tab_stream_errors += 1;
@@ -549,10 +552,12 @@ impl Desk {
         for id in wanted {
             if !self.tab_streams.contains_key(&id) {
                 let after_seq = self.store.timelines.get(&id).map_or(0, |t| t.last_seq);
+                let known_seq = self.store.tab(&id).map_or(0, |t| t.last_seq);
                 let handle = streams::spawn_tab_stream(
                     client.clone(),
                     id.clone(),
                     after_seq,
+                    known_seq,
                     self.emit.clone(),
                 );
                 self.tab_streams.insert(id, handle);

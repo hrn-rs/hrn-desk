@@ -44,6 +44,11 @@ pub enum CoreMsg {
         tab_id: String,
         error: Option<String>,
     },
+    /// The daemon's history for this tab is shorter than what the desk holds; events from
+    /// seq 1 follow.
+    TabHistoryReset {
+        tab_id: String,
+    },
     ActionDone {
         label: String,
         error: Option<String>,
@@ -203,7 +208,8 @@ fn stream_mux(
 }
 
 /// Typed events for one structured tab, replayed from `after_seq` and resumed from the last
-/// seen seq on reconnect, at once when the client switched to another daemon.
+/// seen seq on reconnect, at once when the client switched to another daemon. `known_seq`
+/// is the daemon's own last seq for the tab, which tells a capped replay from a live jump.
 /// Events are batched per socket read: a long replay lands in a few updates, and a live
 /// event is emitted as soon as it arrives (keepalive pings hold the socket open, so nothing
 /// else would flush it).
@@ -211,6 +217,7 @@ pub fn spawn_tab_stream(
     client: Client,
     tab_id: String,
     after_seq: u64,
+    known_seq: u64,
     emit: Emit,
 ) -> StreamHandle {
     let handle = StreamHandle::default();
@@ -219,9 +226,29 @@ pub fn spawn_tab_stream(
         .name(format!("hrn-desk-tab-{tab_id}"))
         .spawn(move || {
             let mut last_seq = after_seq;
+            let mut known_seq = known_seq;
             let mut attempt = 0;
+            let mut generation = client.generation();
+            let mut check_history = false;
+            let mut refilled_at = None;
             while !thread_handle.is_cancelled() {
-                let generation = client.generation();
+                if client.generation() != generation {
+                    generation = client.generation();
+                    check_history = true;
+                }
+                if check_history && let Ok(tab) = client.tab(&tab_id) {
+                    check_history = false;
+                    known_seq = tab.last_seq;
+                    // A daemon with a wiped data dir numbers the same tab from 1 again.
+                    if known_seq < last_seq {
+                        last_seq = 0;
+                        refilled_at = None;
+                        emit(CoreMsg::TabHistoryReset {
+                            tab_id: tab_id.clone(),
+                        });
+                    }
+                }
+                let mut refill = false;
                 let path = format!("/v1/mux/tabs/{tab_id}/events?after_seq={last_seq}");
                 let result = client.endpoint().map_err(|e| e.to_string()).and_then(|ep| {
                     http::stream_sse_batches(
@@ -233,7 +260,15 @@ pub fn spawn_tab_stream(
                             if thread_handle.is_cancelled() {
                                 return false;
                             }
-                            let events = decode_tab_events(&events, &mut last_seq);
+                            let mut events = decode_tab_events(&events);
+                            if let Some((at, cursor)) = replay_hole(&events, last_seq, known_seq)
+                                && refilled_at != Some(cursor)
+                            {
+                                events.truncate(at);
+                                refilled_at = Some(cursor);
+                                refill = true;
+                            }
+                            last_seq = events.iter().fold(last_seq, |seq, e| seq.max(e.seq));
                             if !events.is_empty() {
                                 attempt = 0;
                                 emit(CoreMsg::TabEvents {
@@ -241,13 +276,16 @@ pub fn spawn_tab_stream(
                                     events,
                                 });
                             }
-                            true
+                            !refill
                         },
                     )
                     .map_err(|e| e.to_string())
                 });
                 if thread_handle.is_cancelled() {
                     break;
+                }
+                if refill {
+                    continue;
                 }
                 attempt += 1;
                 emit(CoreMsg::TabStreamClosed {
@@ -261,12 +299,31 @@ pub fn spawn_tab_stream(
     handle
 }
 
-fn decode_tab_events(events: &[SseEvent], last_seq: &mut u64) -> Vec<TabEventEnvelope> {
+fn decode_tab_events(events: &[SseEvent]) -> Vec<TabEventEnvelope> {
     events
         .iter()
         .filter_map(|event| serde_json::from_str::<TabEventEnvelope>(&event.data).ok())
-        .inspect(|env| *last_seq = (*last_seq).max(env.seq))
         .collect()
+}
+
+/// The daemon replays a capped batch and then goes live, so a backlog longer than the cap
+/// arrives with its middle missing. Returns where the first such jump starts and the seq
+/// the stream had reached by then.
+fn replay_hole(
+    events: &[TabEventEnvelope],
+    mut last_seq: u64,
+    known_seq: u64,
+) -> Option<(usize, u64)> {
+    for (at, env) in events.iter().enumerate() {
+        if env.seq == 0 {
+            continue;
+        }
+        if env.seq > last_seq + 1 && last_seq < known_seq {
+            return Some((at, last_seq));
+        }
+        last_seq = last_seq.max(env.seq);
+    }
+    None
 }
 
 /// Runs a fleet operation off the UI thread and reports the outcome.
@@ -399,7 +456,7 @@ mod tests {
         let emit: Emit = Arc::new(move |msg| {
             let _ = tx.lock().unwrap().send(msg);
         });
-        let handle = spawn_tab_stream(Client::new(&run, true), "t".into(), 0, emit);
+        let handle = spawn_tab_stream(Client::new(&run, true), "t".into(), 0, 0, emit);
 
         let next_seqs = || match rx.recv_timeout(Duration::from_secs(5)) {
             Ok(CoreMsg::TabEvents { tab_id, events }) => {
@@ -416,8 +473,76 @@ mod tests {
         server.join().unwrap();
     }
 
+    /// The daemon replays at most 5000 events and then goes live, so a long backlog arrives
+    /// with its middle missing: the stream has to ask again from where the replay stopped.
     #[test]
-    fn decode_skips_foreign_frames_and_tracks_seq() {
+    fn a_capped_replay_is_fetched_again_from_where_it_stopped() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let after_seqs = Arc::new(Mutex::new(Vec::new()));
+        let seen = after_seqs.clone();
+        std::thread::spawn(move || {
+            for sock in listener.incoming() {
+                let Ok(mut sock) = sock else { return };
+                let seen = seen.clone();
+                std::thread::spawn(move || {
+                    let mut head = Vec::new();
+                    let mut buf = [0u8; 1024];
+                    while !head.windows(4).any(|w| w == b"\r\n\r\n") {
+                        match sock.read(&mut buf) {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => head.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                    let head = String::from_utf8_lossy(&head).into_owned();
+                    let path = head.split_whitespace().nth(1).unwrap_or_default();
+                    let reply = if let Some(after) =
+                        path.strip_prefix("/v1/mux/tabs/t/events?after_seq=")
+                    {
+                        let after: u64 = after.parse().unwrap();
+                        seen.lock().unwrap().push(after);
+                        // Three replayed events at most, then the live one.
+                        let end = (after + 3).min(8);
+                        let mut body: String = (after + 1..=end).map(tab_frame).collect();
+                        if end < 8 {
+                            body.push_str(&tab_frame(8));
+                        }
+                        format!("HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n{body}")
+                    } else {
+                        "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\n\r\n".to_owned()
+                    };
+                    let _ = sock.write_all(reply.as_bytes());
+                    while matches!(sock.read(&mut buf), Ok(n) if n > 0) {}
+                });
+            }
+        });
+
+        let run: crate::protocol::RunFile =
+            serde_json::from_value(serde_json::json!({"pid": 1, "addr": addr, "token": "x"}))
+                .unwrap();
+        let (tx, rx) = mpsc::channel::<CoreMsg>();
+        let tx = Mutex::new(tx);
+        let emit: Emit = Arc::new(move |msg| {
+            let _ = tx.lock().unwrap().send(msg);
+        });
+        let handle = spawn_tab_stream(Client::new(&run, true), "t".into(), 0, 8, emit);
+        let mut seqs = Vec::new();
+        while seqs.last() != Some(&8) {
+            match rx.recv_timeout(Duration::from_secs(5)) {
+                Ok(CoreMsg::TabEvents { events, .. }) => {
+                    seqs.extend(events.iter().map(|e| e.seq));
+                }
+                Ok(_) => {}
+                Err(_) => panic!("timed out, got {seqs:?}"),
+            }
+        }
+        handle.cancel();
+        assert_eq!(seqs, (1..=8).collect::<Vec<_>>());
+        assert_eq!(after_seqs.lock().unwrap()[..3], [0, 3, 6]);
+    }
+
+    #[test]
+    fn decode_skips_foreign_frames() {
         let frames = vec![
             SseEvent {
                 id: Some("5".into()),
@@ -434,9 +559,7 @@ mod tests {
                 data: "not json".into(),
             },
         ];
-        let mut last = 2;
-        let out = decode_tab_events(&frames, &mut last);
-        assert_eq!(out.len(), 1);
-        assert_eq!(last, 5);
+        let out = decode_tab_events(&frames);
+        assert_eq!(out.iter().map(|e| e.seq).collect::<Vec<_>>(), [5]);
     }
 }
