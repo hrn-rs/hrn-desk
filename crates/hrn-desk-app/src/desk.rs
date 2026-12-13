@@ -11,6 +11,7 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
     ScrollHandle, Subscription, Task, Window, actions, px,
 };
+use hrn_desk_core::endpoint::{Endpoint, EndpointSource};
 use hrn_desk_core::protocol::{
     ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
     TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
@@ -106,6 +107,10 @@ pub struct Options {
     /// Tab id or a case-insensitive title fragment to open first.
     pub select: Option<String>,
     pub view: Option<ViewMode>,
+    /// Pins the daemon address; otherwise it follows the run file.
+    pub addr: Option<String>,
+    /// Read this run file instead of searching for one.
+    pub run_file: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug)]
@@ -215,6 +220,37 @@ pub struct Desk {
     _subs: Vec<Subscription>,
 }
 
+fn env_var(key: &str) -> Option<String> {
+    std::env::var(key).ok().filter(|v| !v.trim().is_empty())
+}
+
+/// `--addr` or `HRN_DESK_ADDR` pins the address (token from `HRN_DESK_TOKEN`, else the run
+/// file read once); otherwise the client follows the run file across daemon restarts.
+fn live_client(opts: &Options) -> (Client, Option<String>) {
+    let source = match &opts.run_file {
+        Some(path) => EndpointSource::RunFile(path.clone()),
+        None => {
+            let mut env = hrn_desk_core::discovery::DiscoveryEnv::from_process();
+            if opts.profile.is_some() {
+                env.profile.clone_from(&opts.profile);
+            }
+            EndpointSource::Discover(env)
+        }
+    };
+    let Some(addr) = opts.addr.clone().or_else(|| env_var("HRN_DESK_ADDR")) else {
+        return Client::discover(source, opts.read_only);
+    };
+    let run = source.read();
+    let token = env_var("HRN_DESK_TOKEN").or_else(|| run.as_ref().ok().map(|r| r.token.clone()));
+    let endpoint = Endpoint {
+        addr,
+        token: token.unwrap_or_default(),
+        pid: run.as_ref().map_or(0, |r| r.pid),
+        protocol_version: run.as_ref().map_or(1, |r| r.protocol_version),
+    };
+    (Client::pinned(endpoint, opts.read_only), None)
+}
+
 pub fn now_ms() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -288,18 +324,12 @@ impl Desk {
         if opts.mock {
             store.connection = Connection::Demo;
         } else {
-            let mut env = hrn_desk_core::discovery::DiscoveryEnv::from_process();
-            if opts.profile.is_some() {
-                env.profile.clone_from(&opts.profile);
+            let (client, err) = live_client(&opts);
+            if let Some(err) = err {
+                store.connection = Connection::Offline(err);
             }
-            match hrn_desk_core::discovery::discover(&env) {
-                Ok(found) => {
-                    let client = Client::new(&found.run, opts.read_only);
-                    mux_stream = Some(streams::spawn_mux_stream(client.clone(), emit.clone()));
-                    backend = Backend::Live(client);
-                }
-                Err(err) => store.connection = Connection::Offline(err),
-            }
+            mux_stream = Some(streams::spawn_mux_stream(client.clone(), emit.clone()));
+            backend = Backend::Live(client);
         }
 
         let (settings_env, mock_dir) = if opts.mock {
@@ -426,6 +456,7 @@ impl Desk {
                 }
             }
             CoreMsg::Disconnected(err) => self.store.connection = Connection::Offline(err),
+            CoreMsg::Reconnecting(err) => self.store.connection = Connection::Reconnecting(err),
             CoreMsg::Snapshot { workspaces, tabs } => {
                 self.store.set_snapshot(workspaces, tabs);
                 self.smoke.snapshots += 1;
@@ -493,7 +524,7 @@ impl Desk {
     }
 
     /// One typed event stream per structured tab, and per PTY agent tab when the daemon
-    /// tails their transcripts; replayed from the start.
+    /// tails their transcripts; resumed after the last event the store holds.
     fn sync_tab_streams(&mut self) {
         let Backend::Live(client) = &self.backend else {
             return;
@@ -517,8 +548,13 @@ impl Desk {
         }
         for id in wanted {
             if !self.tab_streams.contains_key(&id) {
-                let handle =
-                    streams::spawn_tab_stream(client.clone(), id.clone(), 0, self.emit.clone());
+                let after_seq = self.store.timelines.get(&id).map_or(0, |t| t.last_seq);
+                let handle = streams::spawn_tab_stream(
+                    client.clone(),
+                    id.clone(),
+                    after_seq,
+                    self.emit.clone(),
+                );
                 self.tab_streams.insert(id, handle);
             }
         }
@@ -1336,6 +1372,7 @@ impl Desk {
             } => ("live", addr.clone(), *protocol_version),
             Connection::Demo => ("demo", String::new(), 0),
             Connection::Offline(_) => ("offline", String::new(), 0),
+            Connection::Reconnecting(_) => ("reconnecting", String::new(), 0),
             Connection::Connecting => ("connecting", String::new(), 0),
         };
         let terminal = self
@@ -1497,6 +1534,8 @@ mod tests {
             smoke: None,
             select: None,
             view: None,
+            addr: None,
+            run_file: None,
         };
         cx.add_window_view(|window, cx| Desk::new(opts, window, cx))
     }

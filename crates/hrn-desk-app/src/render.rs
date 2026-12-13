@@ -186,6 +186,10 @@ impl Desk {
                 div().border_1().border_color(red(0.95)),
                 format!("Offline: {}", short(err, 80)),
             ),
+            Connection::Reconnecting(err) => (
+                div().border_1().border_color(red(0.6)),
+                format!("Reconnecting: {}", short(err, 80)),
+            ),
             Connection::Demo => (
                 div().bg(white(0.3)),
                 "Demo data: nothing is sent".to_owned(),
@@ -1294,6 +1298,9 @@ impl Render for Desk {
                 .justify_center()
                 .child(mono(12., W4).child(match &self.store.connection {
                     Connection::Offline(err) => format!("daemon offline: {}", short(err, 120)),
+                    Connection::Reconnecting(err) => {
+                        format!("reconnecting to the daemon: {}", short(err, 120))
+                    }
                     _ => "no tabs yet".to_owned(),
                 }))
                 .into_any_element(),

@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use crate::client::{ArtifactBody, Client};
+use crate::endpoint::Decision;
 use crate::http::{self, SseEvent};
 use crate::protocol::{HealthDto, MuxEventEnvelope, TabDto, TabEventEnvelope, WorkspaceDto};
 use crate::store::Turn;
@@ -19,7 +20,10 @@ pub enum CoreMsg {
         protocol_version: u32,
         health: HealthDto,
     },
+    /// Never reached the daemon yet.
     Disconnected(String),
+    /// Was connected; retrying, possibly at a new endpoint from the run file.
+    Reconnecting(String),
     Snapshot {
         workspaces: Vec<WorkspaceDto>,
         tabs: Vec<TabDto>,
@@ -89,16 +93,27 @@ fn backoff(attempt: u32) -> Duration {
 }
 
 fn sleep_unless_cancelled(handle: &StreamHandle, duration: Duration) {
+    sleep_until(handle, duration, || false);
+}
+
+/// Sleeps in short steps until `duration` passes, the handle is cancelled or `wake` holds.
+fn sleep_until(handle: &StreamHandle, duration: Duration, wake: impl Fn() -> bool) {
     let step = Duration::from_millis(50);
     let mut left = duration;
-    while !handle.is_cancelled() && !left.is_zero() {
+    while !handle.is_cancelled() && !left.is_zero() && !wake() {
         let d = left.min(step);
         std::thread::sleep(d);
         left -= d;
     }
 }
 
-/// Health check, snapshot, then the mux event stream; repeats on any failure.
+/// Waits out a retry delay, cut short when the client switched to another daemon.
+pub fn wait_for_retry(handle: &StreamHandle, client: &Client, generation: u64, delay: Duration) {
+    sleep_until(handle, delay, || client.generation() != generation);
+}
+
+/// Health check, snapshot, then the mux event stream; repeats on any failure. Every failure
+/// re-reads the run file, so a daemon that came back on another port or token is followed.
 pub fn spawn_mux_stream(client: Client, emit: Emit) -> StreamHandle {
     let handle = StreamHandle::default();
     let thread_handle = handle.clone();
@@ -106,26 +121,60 @@ pub fn spawn_mux_stream(client: Client, emit: Emit) -> StreamHandle {
         .name("hrn-desk-mux".into())
         .spawn(move || {
             let mut attempt = 0;
+            let mut was_live = false;
             while !thread_handle.is_cancelled() {
-                match connect_once(&client, &emit, &thread_handle) {
-                    Ok(()) => attempt = 0,
-                    Err(err) => {
-                        emit(CoreMsg::Disconnected(err));
-                        attempt += 1;
-                    }
+                let mut live = false;
+                let err = connect_once(&client, &emit, &thread_handle, &mut live);
+                if thread_handle.is_cancelled() {
+                    break;
                 }
-                sleep_unless_cancelled(&thread_handle, backoff(attempt));
+                if live {
+                    attempt = 0;
+                    was_live = true;
+                }
+                let msg = match client.rediscover() {
+                    Decision::Switch(ep) => {
+                        attempt = 0;
+                        format!("{err}; daemon is now at {}", ep.addr)
+                    }
+                    Decision::Keep | Decision::Unavailable(_) => {
+                        attempt += 1;
+                        err
+                    }
+                };
+                emit(if was_live {
+                    CoreMsg::Reconnecting(msg)
+                } else {
+                    CoreMsg::Disconnected(msg)
+                });
+                if attempt > 0 {
+                    sleep_unless_cancelled(&thread_handle, backoff(attempt));
+                }
             }
         })
         .ok();
     handle
 }
 
-fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle) -> Result<(), String> {
+fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle, live: &mut bool) -> String {
+    match stream_mux(client, emit, handle, live) {
+        Ok(()) => "mux event stream ended".into(),
+        Err(err) => err,
+    }
+}
+
+fn stream_mux(
+    client: &Client,
+    emit: &Emit,
+    handle: &StreamHandle,
+    live: &mut bool,
+) -> Result<(), String> {
+    let ep = client.endpoint().map_err(|e| e.to_string())?;
     let health = client.health().map_err(|e| e.to_string())?;
+    *live = true;
     emit(CoreMsg::Connected {
-        addr: client.addr.clone(),
-        protocol_version: client.protocol_version,
+        addr: ep.addr.clone(),
+        protocol_version: ep.protocol_version,
         health,
     });
     let workspaces = client.workspaces().map_err(|e| e.to_string())?;
@@ -136,8 +185,8 @@ fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle) -> Result<(
     }
     let stream_emit = emit.clone();
     http::stream_sse(
-        &client.addr,
-        client.token(),
+        &ep.addr,
+        &ep.token,
         "/v1/mux/events",
         Some(&handle.socket),
         |event: SseEvent| {
@@ -150,11 +199,11 @@ fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle) -> Result<(
             true
         },
     )
-    .map_err(|e| e.to_string())?;
-    Err("mux event stream ended".into())
+    .map_err(|e| e.to_string())
 }
 
-/// Typed events for one structured tab, replayed from `after_seq` and resumed on reconnect.
+/// Typed events for one structured tab, replayed from `after_seq` and resumed from the last
+/// seen seq on reconnect, at once when the client switched to another daemon.
 /// Events are batched per socket read: a long replay lands in a few updates, and a live
 /// event is emitted as soon as it arrives (keepalive pings hold the socket open, so nothing
 /// else would flush it).
@@ -172,36 +221,40 @@ pub fn spawn_tab_stream(
             let mut last_seq = after_seq;
             let mut attempt = 0;
             while !thread_handle.is_cancelled() {
+                let generation = client.generation();
                 let path = format!("/v1/mux/tabs/{tab_id}/events?after_seq={last_seq}");
-                let result = http::stream_sse_batches(
-                    &client.addr,
-                    client.token(),
-                    &path,
-                    Some(&thread_handle.socket),
-                    |events| {
-                        if thread_handle.is_cancelled() {
-                            return false;
-                        }
-                        let events = decode_tab_events(&events, &mut last_seq);
-                        if !events.is_empty() {
-                            emit(CoreMsg::TabEvents {
-                                tab_id: tab_id.clone(),
-                                events,
-                            });
-                        }
-                        true
-                    },
-                );
+                let result = client.endpoint().map_err(|e| e.to_string()).and_then(|ep| {
+                    http::stream_sse_batches(
+                        &ep.addr,
+                        &ep.token,
+                        &path,
+                        Some(&thread_handle.socket),
+                        |events| {
+                            if thread_handle.is_cancelled() {
+                                return false;
+                            }
+                            let events = decode_tab_events(&events, &mut last_seq);
+                            if !events.is_empty() {
+                                attempt = 0;
+                                emit(CoreMsg::TabEvents {
+                                    tab_id: tab_id.clone(),
+                                    events,
+                                });
+                            }
+                            true
+                        },
+                    )
+                    .map_err(|e| e.to_string())
+                });
                 if thread_handle.is_cancelled() {
                     break;
                 }
-                let error = result.err().map(|e| e.to_string());
                 attempt += 1;
                 emit(CoreMsg::TabStreamClosed {
                     tab_id: tab_id.clone(),
-                    error,
+                    error: result.err(),
                 });
-                sleep_unless_cancelled(&thread_handle, backoff(attempt));
+                wait_for_retry(&thread_handle, &client, generation, backoff(attempt));
             }
         })
         .ok();

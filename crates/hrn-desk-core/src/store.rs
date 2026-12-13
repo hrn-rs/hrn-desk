@@ -759,6 +759,8 @@ pub enum Connection {
         version: String,
     },
     Offline(String),
+    /// Lost a live daemon and retrying; the run file is re-read on every attempt.
+    Reconnecting(String),
     Demo,
 }
 

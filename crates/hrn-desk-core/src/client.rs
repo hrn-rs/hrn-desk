@@ -1,9 +1,12 @@
 //! Blocking REST client for the daemon. Every mutating call goes through [`Client::post`],
 //! which refuses to send anything when the client is read-only.
 
+use std::sync::Arc;
+
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::endpoint::{DaemonEndpoint, Decision, Endpoint, EndpointSource};
 use crate::http::{self, HttpError};
 use crate::ops::MuxOp;
 use crate::protocol::{
@@ -15,6 +18,8 @@ use crate::protocol::{
 #[derive(Debug)]
 pub enum ClientError {
     ReadOnly(&'static str),
+    /// No run file has been found yet.
+    NoDaemon,
     Http(HttpError),
     Decode(String),
 }
@@ -23,6 +28,7 @@ impl std::fmt::Display for ClientError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::ReadOnly(what) => write!(f, "read-only session: {what} was not sent"),
+            Self::NoDaemon => write!(f, "no daemon found"),
             Self::Http(err) => write!(f, "{err}"),
             Self::Decode(msg) => write!(f, "decode: {msg}"),
         }
@@ -46,34 +52,56 @@ pub struct ArtifactBody {
     pub truncated: bool,
 }
 
+/// Clones share one [`DaemonEndpoint`], so a switch reaches every stream and action.
 #[derive(Clone, Debug)]
 pub struct Client {
-    pub addr: String,
-    token: String,
-    pub protocol_version: u32,
+    endpoint: Arc<DaemonEndpoint>,
     read_only: bool,
 }
 
 impl Client {
+    /// Pinned to this run file's address and token.
     pub fn new(run: &RunFile, read_only: bool) -> Self {
+        Self::pinned(Endpoint::from(run), read_only)
+    }
+
+    pub fn pinned(endpoint: Endpoint, read_only: bool) -> Self {
         Self {
-            addr: run.addr.clone(),
-            token: run.token.clone(),
-            protocol_version: run.protocol_version,
+            endpoint: Arc::new(DaemonEndpoint::pinned(endpoint)),
             read_only,
         }
+    }
+
+    /// Follows `source`; the error says why no endpoint was found yet.
+    pub fn discover(source: EndpointSource, read_only: bool) -> (Self, Option<String>) {
+        let (endpoint, err) = DaemonEndpoint::discover(source);
+        let client = Self {
+            endpoint: Arc::new(endpoint),
+            read_only,
+        };
+        (client, err)
     }
 
     pub const fn is_read_only(&self) -> bool {
         self.read_only
     }
 
-    pub fn token(&self) -> &str {
-        &self.token
+    pub fn endpoint(&self) -> Result<Arc<Endpoint>, ClientError> {
+        self.endpoint.current().ok_or(ClientError::NoDaemon)
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.endpoint.generation()
+    }
+
+    /// Re-reads the run file and swaps the endpoint in when it changed.
+    pub fn rediscover(&self) -> Decision {
+        self.endpoint.rediscover()
     }
 
     fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T, ClientError> {
-        let resp = http::request(&self.addr, &self.token, "GET", path, None)?;
+        let ep = self.endpoint()?;
+        let resp = http::request(&ep.addr, &ep.token, "GET", path, None)?;
         serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
     }
 
@@ -87,7 +115,8 @@ impl Client {
             return Err(ClientError::ReadOnly(what));
         }
         let body = serde_json::to_vec(body).map_err(|e| ClientError::Decode(e.to_string()))?;
-        http::request(&self.addr, &self.token, "POST", path, Some(&body))?;
+        let ep = self.endpoint()?;
+        http::request(&ep.addr, &ep.token, "POST", path, Some(&body))?;
         Ok(())
     }
 
@@ -107,9 +136,10 @@ impl Client {
                 "refusing artifact path {tab_id}/{artifact_id}"
             )));
         }
+        let ep = self.endpoint()?;
         let resp = http::get_bounded(
-            &self.addr,
-            &self.token,
+            &ep.addr,
+            &ep.token,
             &format!("/v1/mux/tabs/{tab_id}/artifacts/{artifact_id}"),
             "*/*",
             max_bytes,
@@ -139,13 +169,8 @@ impl Client {
             return Err(ClientError::ReadOnly("settings"));
         }
         let body = serde_json::to_vec(config).map_err(|e| ClientError::Decode(e.to_string()))?;
-        let resp = http::request(
-            &self.addr,
-            &self.token,
-            "PUT",
-            "/v1/mux/config",
-            Some(&body),
-        )?;
+        let ep = self.endpoint()?;
+        let resp = http::request(&ep.addr, &ep.token, "PUT", "/v1/mux/config", Some(&body))?;
         serde_json::from_slice(&resp.body)
             .map_err(|e| ClientError::Decode(format!("/v1/mux/config: {e}")))
     }
@@ -161,13 +186,8 @@ impl Client {
             .map(|b| serde_json::to_vec(&b))
             .transpose()
             .map_err(|e| ClientError::Decode(e.to_string()))?;
-        let resp = http::request(
-            &self.addr,
-            &self.token,
-            req.method,
-            &req.path,
-            body.as_deref(),
-        )?;
+        let ep = self.endpoint()?;
+        let resp = http::request(&ep.addr, &ep.token, req.method, &req.path, body.as_deref())?;
         if resp.body.is_empty() {
             return Ok(serde_json::Value::Null);
         }

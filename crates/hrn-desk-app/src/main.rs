@@ -23,7 +23,8 @@ use gpui::{
 use crate::desk::{Desk, Options, Smoke};
 
 const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--select TAB] [--view feed|terminal] \
-[--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] [--hidden]";
+[--addr HOST:PORT] [--run-file PATH] [--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] \
+[--hidden]";
 
 struct Args {
     opts: Options,
@@ -43,6 +44,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         smoke: None,
         select: None,
         view: None,
+        addr: None,
+        run_file: None,
     };
     let mut window = None;
     let mut no_activate = false;
@@ -65,6 +68,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
                 });
             }
             "--profile" => opts.profile = Some(value("--profile")?),
+            "--addr" => opts.addr = Some(value("--addr")?),
+            "--run-file" => opts.run_file = Some(PathBuf::from(value("--run-file")?)),
             "--smoke" => {
                 smoke_seconds = Some(
                     value("--smoke")?
@@ -177,5 +182,8 @@ mod tests {
         assert!(hidden.hidden && hidden.no_activate);
         assert!(parse(&["--window", "1,2"]).is_err());
         assert!(parse(&["--bogus"]).is_err());
+        let pinned = parse(&["--addr", "127.0.0.1:1", "--run-file", "r.json"]).unwrap();
+        assert_eq!(pinned.opts.addr.as_deref(), Some("127.0.0.1:1"));
+        assert_eq!(pinned.opts.run_file, Some(PathBuf::from("r.json")));
     }
 }

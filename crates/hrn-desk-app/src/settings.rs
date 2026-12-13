@@ -534,7 +534,7 @@ impl Desk {
             .draft
             .is_none()
             .then_some(match &self.store.connection {
-                Connection::Offline(_) => {
+                Connection::Offline(_) | Connection::Reconnecting(_) => {
                     "The daemon is offline, so fleet defaults can't be saved."
                 }
                 _ => "Waiting for the daemon's config.",
@@ -891,6 +891,12 @@ impl Desk {
                 protocol_version.to_string(),
             ),
             Connection::Connecting => ("Connecting", String::new(), String::new(), String::new()),
+            Connection::Reconnecting(err) => (
+                "Reconnecting",
+                err.lines().next().unwrap_or_default().to_owned(),
+                String::new(),
+                String::new(),
+            ),
             Connection::Offline(err) => (
                 "Offline",
                 err.lines().next().unwrap_or_default().to_owned(),

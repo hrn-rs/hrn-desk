@@ -3,6 +3,7 @@
 pub mod client;
 pub mod context;
 pub mod discovery;
+pub mod endpoint;
 pub mod http;
 pub mod mock;
 pub mod ops;

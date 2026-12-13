@@ -2,6 +2,9 @@
 //! (`MuxPtyAttachment::initial_state`), then raw PTY output. Text frames carry
 //! [`PtyWsControl`]. A read-only attachment never connects with `?cols&rows` (that resizes the
 //! pane on the daemon) and drops every input and resize request locally.
+//!
+//! When the client switches to a restarted daemon the pane is attached again: the view gets
+//! [`PaneEvent::Reattaching`] and then a fresh snapshot.
 
 use std::io::ErrorKind;
 use std::net::TcpStream;
@@ -13,13 +16,15 @@ use tungstenite::protocol::Message;
 
 use crate::client::Client;
 use crate::protocol::PtyWsControl;
-use crate::streams::StreamHandle;
+use crate::streams::{StreamHandle, wait_for_retry};
 
 #[derive(Debug)]
 pub enum PaneEvent {
     /// Snapshot first, then live output, in arrival order.
     Output(Vec<u8>),
     Closed(Option<String>),
+    /// The client moved to another daemon; the next output starts with a new snapshot.
+    Reattaching,
 }
 
 enum PaneCmd {
@@ -74,14 +79,35 @@ pub fn attach_pane(
     };
     let handle = StreamHandle::default();
     let thread_handle = handle.clone();
-    let addr = client.addr.clone();
-    let token = client.token().to_owned();
+    let client = client.clone();
     let pane_id = pane_id.to_owned();
     std::thread::Builder::new()
         .name(format!("hrn-desk-pane-{pane_id}"))
         .spawn(move || {
-            let error = run_pane(&addr, &token, &pane_id, &rx, &thread_handle, &on_event).err();
-            on_event(PaneEvent::Closed(error));
+            loop {
+                let generation = client.generation();
+                let error = client.endpoint().map_err(|e| e.to_string()).and_then(|ep| {
+                    run_pane(
+                        &ep.addr,
+                        &ep.token,
+                        &pane_id,
+                        &rx,
+                        &thread_handle,
+                        &on_event,
+                    )
+                });
+                on_event(PaneEvent::Closed(error.err()));
+                // A pane that ended on a live daemon stays closed; only a new endpoint
+                // brings it back.
+                while !thread_handle.is_cancelled() && client.generation() == generation {
+                    wait_for_retry(&thread_handle, &client, generation, Duration::from_secs(5));
+                }
+                if thread_handle.is_cancelled() {
+                    break;
+                }
+                while rx.try_recv().is_ok() {}
+                on_event(PaneEvent::Reattaching);
+            }
         })
         .ok();
     PaneAttachment { writer, handle }

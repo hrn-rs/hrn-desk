@@ -195,6 +195,16 @@ impl TerminalView {
                     self.status = TermStatus::Closed(error);
                     cx.emit(TermEvent::StatusChanged);
                 }
+                PaneEvent::Reattaching => {
+                    let cols = u16::try_from(self.model.cols()).unwrap_or(u16::MAX);
+                    let rows = u16::try_from(self.model.rows()).unwrap_or(u16::MAX);
+                    self.model = TermModel::new(cols, rows);
+                    if self.writer.is_enabled() {
+                        self.writer.resize(cols, rows);
+                    }
+                    self.status = TermStatus::Connecting;
+                    cx.emit(TermEvent::StatusChanged);
+                }
             }
         }
         let replies = self.model.take_replies();
