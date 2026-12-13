@@ -14,13 +14,13 @@ use gpui::{
 use hrn_desk_core::autostart::{self, Progress, StartError, Step};
 use hrn_desk_core::discovery::DiscoveryEnv;
 use hrn_desk_core::endpoint::{Endpoint, EndpointSource};
-use hrn_desk_core::ops::is_busy;
+use hrn_desk_core::ops::{MuxOp, is_busy};
 use hrn_desk_core::protocol::{
-    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
-    TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
+    ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, QueuedPromptDto,
+    StructuredProtocol, TabCommand, TabDto, TabEvent, TabEventEnvelope, TabStatus, TabTransport,
 };
 use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
-use hrn_desk_core::queue::{PromptQueue, steer_op};
+use hrn_desk_core::queue::{PromptQueue, daemon_queues, steer_op};
 use hrn_desk_core::settings::{DeskPrefs, SettingsEnv, ToolCards};
 use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
@@ -1093,6 +1093,13 @@ impl Desk {
             return;
         }
         let notify = to_parent.then(|| tab.id.clone());
+        if daemon_queues(&target, &self.store.caps) {
+            self.send_to_daemon_queue(&target, text, notify, steer);
+            self.composer.update(cx, |input, cx| input.set_text("", cx));
+            self.pump_queue(cx);
+            cx.notify();
+            return;
+        }
         if is_busy(&target) || self.queue.for_tab(&target.id).next().is_some() {
             let id = self.queue.push(&target.id, &text, notify, now_ms());
             if steer {
@@ -1111,7 +1118,7 @@ impl Desk {
                 let target_id = target.id.clone();
                 streams::spawn_action(label, self.emit.clone(), move || {
                     client
-                        .send_prompt(&target_id, &text, notify, msg_id)
+                        .send_prompt(&target_id, &text, notify, msg_id, false)
                         .map_err(|e| e.to_string())
                 });
             }
@@ -1122,8 +1129,77 @@ impl Desk {
         cx.notify();
     }
 
+    /// The daemon queues it if the tab is busy and sends it when the turn ends; a steer
+    /// interrupts the turn first.
+    fn send_to_daemon_queue(
+        &mut self,
+        target: &TabDto,
+        text: String,
+        notify: Option<String>,
+        steer: bool,
+    ) {
+        match &self.backend {
+            Backend::Live(client) => {
+                let client = client.clone();
+                let msg_id = format!("desk-{}", now_ms());
+                let label = format!("prompt -> {}", target.title);
+                let target_id = target.id.clone();
+                streams::spawn_action(label, self.emit.clone(), move || {
+                    client
+                        .send_prompt(&target_id, &text, notify, msg_id, steer)
+                        .map_err(|e| e.to_string())
+                });
+            }
+            Backend::Mock => {
+                if !is_busy(target) && target.queued_prompts.is_empty() {
+                    self.mock_prompt(&target.id, &text);
+                    return;
+                }
+                self.mock_seq += 1;
+                let mut tab = target.clone();
+                let item = QueuedPromptDto {
+                    id: format!("qp_{}", self.mock_seq),
+                    prompt: text,
+                    client_msg_id: None,
+                    queued_at_ms: now_ms(),
+                    steer,
+                };
+                if steer {
+                    tab.queued_prompts.insert(0, item);
+                    tab.status = TabStatus::Idle;
+                } else {
+                    tab.queued_prompts.push(item);
+                }
+                self.store
+                    .apply_mux(&MuxEvent::TabUpdated { tab: Box::new(tab) });
+            }
+        }
+    }
+
+    /// The mock daemon's half of `prompt_queue`: a free tab takes its oldest queued prompt.
+    fn drain_mock_daemon_queues(&mut self) -> bool {
+        let ready: Vec<TabDto> = self
+            .store
+            .tabs
+            .iter()
+            .filter(|t| !t.queued_prompts.is_empty() && !is_busy(t))
+            .cloned()
+            .collect();
+        for mut tab in ready.clone() {
+            let item = tab.queued_prompts.remove(0);
+            self.store.apply_mux(&MuxEvent::TabUpdated {
+                tab: Box::new(tab.clone()),
+            });
+            self.mock_prompt(&tab.id, &item.prompt);
+        }
+        !ready.is_empty()
+    }
+
     /// Posts each tab's oldest queued prompt once the tab can take it.
     pub(crate) fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.backend, Backend::Mock) && self.drain_mock_daemon_queues() {
+            self.sync_list();
+        }
         if self.queue.is_empty() {
             return;
         }
@@ -1151,6 +1227,7 @@ impl Desk {
                                     &prompt.text,
                                     prompt.notify_tab_id,
                                     prompt.id,
+                                    false,
                                 )
                                 .map_err(|e| e.to_string())
                         },
@@ -1182,8 +1259,46 @@ impl Desk {
         }
     }
 
+    /// The tab whose daemon-side queue holds `queued_id`.
+    fn daemon_queue_tab(&self, queued_id: &str) -> Option<String> {
+        self.store
+            .tabs
+            .iter()
+            .find(|t| t.queued_prompts.iter().any(|q| q.id == queued_id))
+            .map(|t| t.id.clone())
+    }
+
+    pub(crate) fn cancel_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.queue.cancel(id) {
+            self.sync_list();
+            return;
+        }
+        if let Some(tab_id) = self.daemon_queue_tab(id) {
+            self.run_op(
+                MuxOp::CancelQueued {
+                    id: tab_id,
+                    queued_id: id.to_owned(),
+                },
+                cx,
+            );
+        }
+    }
+
     /// "Steer now": interrupt the running turn as this tab and daemon allow, then deliver.
     pub(crate) fn steer_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        if self.queue.get(id).is_none() {
+            if let Some(tab_id) = self.daemon_queue_tab(id) {
+                self.run_op(
+                    MuxOp::SteerQueued {
+                        id: tab_id,
+                        queued_id: id.to_owned(),
+                    },
+                    cx,
+                );
+                self.pump_queue(cx);
+            }
+            return;
+        }
         let Some(tab) = self
             .queue
             .get(id)
@@ -1900,6 +2015,11 @@ mod tests {
         use hrn_desk_core::queue::QueueState;
         let (desk, cx) = mock_desk(cx);
         desk.update(cx, |d, cx| {
+            let older: Vec<String> = mock::capabilities()
+                .into_iter()
+                .filter(|c| c != hrn_desk_core::protocol::CAP_PROMPT_QUEUE)
+                .collect();
+            d.store.set_caps(&older);
             d.select_tab("tab_core_dag", cx);
             assert_eq!(d.selected_tab().unwrap().status, TabStatus::WaitingInput);
             let turns = d.turns.len();
@@ -1923,6 +2043,58 @@ mod tests {
             assert!(d.queue.is_empty(), "delivered once the turn stopped");
             assert_eq!(d.turns.len(), turns + 1);
             assert_eq!(d.turns.last().unwrap().user_text, "cap first, then replay");
+        });
+    }
+
+    #[gpui::test]
+    fn a_prompt_queue_daemon_holds_the_queue_and_the_desk_steers_it(cx: &mut TestAppContext) {
+        use hrn_desk_core::protocol::TabStatus;
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            d.select_tab("tab_core_dag", cx);
+            assert_eq!(d.selected_tab().unwrap().status, TabStatus::WaitingInput);
+            let turns = d.turns.len();
+            for text in ["cap first, then replay", "dropped"] {
+                d.composer.update(cx, |c, cx| c.set_text(text, cx));
+                d.submit_composer(false, false, cx);
+            }
+            assert!(d.composer.read(cx).text().is_empty(), "the composer clears");
+            assert!(d.queue.is_empty(), "no second copy on the desk side");
+            assert_eq!(d.turns.len(), turns, "nothing sent yet");
+            let queued = d.selected_tab().unwrap().queued_prompts.clone();
+            assert_eq!(
+                queued.iter().map(|q| q.prompt.as_str()).collect::<Vec<_>>(),
+                ["cap first, then replay", "dropped"]
+            );
+            assert!(d.can_steer(d.selected_tab().unwrap()));
+
+            d.cancel_queued(&queued[1].id, cx);
+            assert_eq!(d.selected_tab().unwrap().queued_prompts.len(), 1);
+
+            d.steer_queued(&queued[0].id, cx);
+            let tab = d.selected_tab().unwrap();
+            assert_eq!(tab.status, TabStatus::Idle);
+            assert!(
+                tab.queued_prompts.is_empty(),
+                "delivered once the turn stopped"
+            );
+            assert_eq!(d.turns.len(), turns + 1);
+            assert_eq!(d.turns.last().unwrap().user_text, "cap first, then replay");
+
+            let mut busy = d.selected_tab().unwrap().clone();
+            busy.status = TabStatus::Working;
+            d.store.apply_mux(&MuxEvent::TabUpdated {
+                tab: Box::new(busy),
+            });
+            d.composer
+                .update(cx, |c, cx| c.set_text("stop, do this", cx));
+            d.submit_composer(false, true, cx);
+            assert!(d.selected_tab().unwrap().queued_prompts.is_empty());
+            assert_eq!(
+                d.turns.last().unwrap().user_text,
+                "stop, do this",
+                "Alt+Enter steers through the daemon"
+            );
         });
     }
 

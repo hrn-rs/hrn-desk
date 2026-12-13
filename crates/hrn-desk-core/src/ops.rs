@@ -5,9 +5,9 @@ use base64::Engine;
 use serde_json::Value;
 
 use crate::protocol::{
-    AgentDriverKind, CAP_TAB_EVENTS_SSE, CreateTabRequest, CreateWorkspaceRequest, DaemonCaps,
-    PtyInputRequest, RestartTabRequest, StructuredProtocol, TabDto, TabRole, TabStatus,
-    TabTransport, is_valid_artifact_id,
+    AgentDriverKind, CAP_PROMPT_QUEUE, CAP_TAB_EVENTS_SSE, CreateTabRequest,
+    CreateWorkspaceRequest, DaemonCaps, PtyInputRequest, RestartTabRequest, StructuredProtocol,
+    TabDto, TabRole, TabStatus, TabTransport, is_valid_artifact_id,
 };
 
 /// The New tab "Transport" choice.
@@ -83,6 +83,16 @@ pub enum MuxOp {
         pane_id: String,
         bytes: Vec<u8>,
     },
+    /// Drops a prompt from the daemon's queue for tab `id`.
+    CancelQueued {
+        id: String,
+        queued_id: String,
+    },
+    /// Moves a daemon-queued prompt to the front and interrupts the running turn.
+    SteerQueued {
+        id: String,
+        queued_id: String,
+    },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -116,6 +126,9 @@ impl MuxOp {
             | Self::CloseTab { id }
             | Self::Cancel { id } => vec![id],
             Self::PaneInput { pane_id, .. } => vec![pane_id],
+            Self::CancelQueued { id, queued_id } | Self::SteerQueued { id, queued_id } => {
+                vec![id, queued_id]
+            }
             Self::CreateWorkspace(_) | Self::CreateTab(_) | Self::PruneTabs => Vec::new(),
         }
     }
@@ -157,6 +170,15 @@ impl MuxOp {
                     data_base64: Some(base64::engine::general_purpose::STANDARD.encode(bytes)),
                 }),
             ),
+            Self::CancelQueued { id, queued_id } => MuxRequest {
+                method: "DELETE",
+                path: format!("/v1/mux/tabs/{id}/queue/{queued_id}"),
+                body: None,
+            },
+            Self::SteerQueued { id, queued_id } => post(
+                format!("/v1/mux/tabs/{id}/queue/{queued_id}/steer"),
+                serde_json::json!({}),
+            ),
         })
     }
 
@@ -164,6 +186,7 @@ impl MuxOp {
     pub const fn needs(&self) -> Option<&'static str> {
         match self {
             Self::Cancel { .. } => Some(CAP_TAB_EVENTS_SSE),
+            Self::CancelQueued { .. } | Self::SteerQueued { .. } => Some(CAP_PROMPT_QUEUE),
             _ => None,
         }
     }
@@ -181,6 +204,8 @@ impl MuxOp {
             Self::CloseTab { .. } => "close",
             Self::PruneTabs => "prune exited",
             Self::Cancel { .. } | Self::PaneInput { .. } => "stop",
+            Self::CancelQueued { .. } => "cancel queued prompt",
+            Self::SteerQueued { .. } => "steer",
         }
     }
 }

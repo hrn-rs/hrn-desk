@@ -1,9 +1,13 @@
-//! Prompts typed while a tab is busy. The daemon has no queue of its own and a prompt posted
-//! to a working structured tab starts a second turn over the first, so the desk holds them
-//! and posts each one when its tab goes idle. Steering interrupts the turn first.
+//! Prompts typed while a tab is busy. A daemon with `prompt_queue` queues them itself for
+//! structured tabs, and the desk only shows and steers that queue. For PTY tabs, and on older
+//! daemons where a prompt posted to a working structured tab starts a second turn over the
+//! first, the desk holds them and posts each one when its tab goes idle. Steering interrupts
+//! the turn first.
 
 use crate::ops::{MuxOp, interrupt_op, is_busy};
-use crate::protocol::{AgentDriverKind, DaemonCaps, TabDto, TabStatus};
+use crate::protocol::{
+    AgentDriverKind, CAP_PROMPT_QUEUE, DaemonCaps, QueuedPromptDto, TabDto, TabStatus, TabTransport,
+};
 
 /// After a PTY steer the CLI takes the text as type-ahead even if the tab never reports idle.
 pub const PTY_STEER_GRACE_MS: u64 = 1_500;
@@ -191,10 +195,41 @@ impl PromptQueue {
     }
 }
 
+/// The daemon owns this tab's queue: post every prompt and show `tab.queued_prompts`.
+pub fn daemon_queues(tab: &TabDto, caps: &DaemonCaps) -> bool {
+    caps.has(CAP_PROMPT_QUEUE) && !matches!(tab.transport, TabTransport::Pty)
+}
+
+/// The daemon's queue for `tab` in the desk's own shape, oldest first.
+pub fn daemon_queued(tab: &TabDto) -> Vec<QueuedPrompt> {
+    tab.queued_prompts
+        .iter()
+        .map(|q: &QueuedPromptDto| QueuedPrompt {
+            id: q.id.clone(),
+            tab_id: tab.id.clone(),
+            text: q.prompt.clone(),
+            notify_tab_id: None,
+            state: if q.steer {
+                QueueState::Steering {
+                    since_ms: q.queued_at_ms,
+                }
+            } else {
+                QueueState::Waiting
+            },
+        })
+        .collect()
+}
+
 /// How "Steer now" interrupts `tab` on this daemon, or None when it cannot (then the button
 /// is hidden and the prompt simply waits). PTY Claude takes Esc, which stops the turn and
 /// keeps the session; Ctrl+C there clears input or exits.
 pub fn steer_op(tab: &TabDto, caps: &DaemonCaps) -> Option<MuxOp> {
+    if daemon_queues(tab, caps) {
+        return tab.queued_prompts.first().map(|q| MuxOp::SteerQueued {
+            id: tab.id.clone(),
+            queued_id: q.id.clone(),
+        });
+    }
     if tab.has_pty() && tab.driver == AgentDriverKind::Claude {
         return Some(MuxOp::PaneInput {
             pane_id: tab.pane_id.clone(),
@@ -335,5 +370,89 @@ mod tests {
             steer_op(&agy_pty, &old),
             Some(MuxOp::PaneInput { .. })
         ));
+    }
+
+    #[test]
+    fn a_prompt_queue_daemon_owns_structured_queues_and_pty_stays_with_the_desk() {
+        let caps =
+            DaemonCaps::from_list(&[CAP_TAB_EVENTS_SSE.to_owned(), CAP_PROMPT_QUEUE.to_owned()]);
+        let old = DaemonCaps::from_list(&[CAP_TAB_EVENTS_SSE.to_owned()]);
+        let mut structured = tab(TabStatus::Working, false, AgentDriverKind::Codex);
+        let pty = tab(TabStatus::Working, true, AgentDriverKind::Claude);
+        assert!(daemon_queues(&structured, &caps));
+        assert!(
+            !daemon_queues(&structured, &old),
+            "older daemons: the desk queues"
+        );
+        assert!(
+            !daemon_queues(&pty, &caps),
+            "PTY tabs take type-ahead, so the desk queues"
+        );
+
+        assert_eq!(
+            steer_op(&structured, &caps),
+            None,
+            "nothing queued, nothing to steer"
+        );
+        structured.queued_prompts = vec![
+            QueuedPromptDto {
+                id: "qp_1".into(),
+                prompt: "first".into(),
+                client_msg_id: Some("desk-1".into()),
+                queued_at_ms: 5,
+                steer: false,
+            },
+            QueuedPromptDto {
+                id: "qp_2".into(),
+                prompt: "second".into(),
+                client_msg_id: None,
+                queued_at_ms: 6,
+                steer: true,
+            },
+        ];
+        assert_eq!(
+            steer_op(&structured, &caps),
+            Some(MuxOp::SteerQueued {
+                id: "tab_1".into(),
+                queued_id: "qp_1".into()
+            })
+        );
+        let shown = daemon_queued(&structured);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(
+            (shown[0].id.as_str(), shown[0].text.as_str()),
+            ("qp_1", "first")
+        );
+        assert_eq!(shown[0].state, QueueState::Waiting);
+        assert_eq!(shown[1].state, QueueState::Steering { since_ms: 6 });
+        assert!(shown.iter().all(QueuedPrompt::cancellable));
+
+        let cancel = MuxOp::CancelQueued {
+            id: "tab_1".into(),
+            queued_id: "qp_1".into(),
+        }
+        .request()
+        .unwrap();
+        assert_eq!(
+            (cancel.method, cancel.path.as_str()),
+            ("DELETE", "/v1/mux/tabs/tab_1/queue/qp_1")
+        );
+        let steer = MuxOp::SteerQueued {
+            id: "tab_1".into(),
+            queued_id: "qp_1".into(),
+        };
+        assert_eq!(
+            steer.request().unwrap().path,
+            "/v1/mux/tabs/tab_1/queue/qp_1/steer"
+        );
+        assert_eq!(steer.needs(), Some(CAP_PROMPT_QUEUE));
+        assert!(
+            MuxOp::CancelQueued {
+                id: "tab_1".into(),
+                queued_id: "../x".into()
+            }
+            .request()
+            .is_err()
+        );
     }
 }

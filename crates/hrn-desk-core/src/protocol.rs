@@ -51,6 +51,9 @@ pub const CAP_CONTEXT_WINDOW: &str = "context_window";
 pub const CAP_MUX_EVENTS_REPLAY: &str = "mux_events_replay";
 /// Error bodies carry a stable `code`.
 pub const CAP_TYPED_ERRORS: &str = "typed_errors";
+/// A prompt to a busy structured tab waits in `TabDto::queued_prompts`, with cancel and steer
+/// routes; PTY tabs still take it as type-ahead.
+pub const CAP_PROMPT_QUEUE: &str = "prompt_queue";
 
 /// Feature flags of the connected daemon. An old daemon advertises none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -389,7 +392,23 @@ pub struct TabDto {
     #[serde(default)]
     pub turn_done_at_ms: Option<u64>,
     #[serde(default)]
+    pub queued_prompts: Vec<QueuedPromptDto>,
+    #[serde(default)]
     pub subagents: Vec<SubagentPaneDto>,
+}
+
+/// A prompt waiting in the daemon's queue for a busy structured tab.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QueuedPromptDto {
+    pub id: String,
+    pub prompt: String,
+    #[serde(default)]
+    pub client_msg_id: Option<String>,
+    #[serde(default)]
+    pub queued_at_ms: u64,
+    /// Steered: first in line, and the running turn was interrupted.
+    #[serde(default)]
+    pub steer: bool,
 }
 
 impl TabDto {
@@ -1007,6 +1026,9 @@ pub struct SendPromptRequest {
     pub notify_tab_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub client_msg_id: Option<String>,
+    /// `"steer"` interrupts a busy tab and sends this next (`prompt_queue` daemons only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
