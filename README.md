@@ -14,6 +14,30 @@ backdrops. The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
 
 Both are the built-in `--mock` fleet on a physical display with Acrylic.
 
+## Quickstart
+
+Windows (PowerShell 5.1 or 7+):
+
+```
+irm https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.ps1 | iex
+```
+
+Linux x86_64 and macOS on Apple silicon:
+
+```
+curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.sh | sh
+```
+
+Both download the release archive for your platform, check it against the release's
+`SHA256SUMS.txt` and print `hrn-desk --version`. `hrn-desk` lands next to `hrn`: in
+`%LOCALAPPDATA%\hrn\bin` (added to the User PATH) or `~/.local/bin`. Set `HRN_DESK_VERSION` (for
+example `v0.1.1`) to pin a release, `HRN_DESK_INSTALL_DIR` for another directory and
+`HRN_DESK_NO_MODIFY_PATH=1` to keep the PATH unchanged. Archives are named
+`hrn-desk-<target>.zip` / `.tar.gz`, the same scheme as `hrn`.
+
+On Linux the binary needs the X11/Wayland, xkbcommon, fontconfig and Vulkan runtime libraries your
+desktop already ships. Other platforms: build from source below.
+
 ## Transport to the daemon
 
 - Discovery: `run.json` in `%LOCALAPPDATA%\harness` (then `$XDG_DATA_HOME/harness`,
@@ -101,10 +125,10 @@ Russian and other non-Latin layouts; typed text keeps the active layout.
 
 - Windows 10 or 11 (Acrylic needs Windows 11 22H2+). CI also builds and tests on Linux; Windows is
   the supported desktop target.
-- Rust 1.97 or newer.
+- Rust 1.97 or newer to build from source.
 - A running `hrn` daemon for live use; `--mock` needs nothing.
 
-## Build and run
+## Build from source
 
 ```
 cargo build --release -p hrn-desk-app
@@ -125,6 +149,7 @@ target\release\hrn-desk.exe --mock          # offline demo fleet, writes only to
 | `--view feed\|terminal` | initial view of the selected tab |
 | `--window X,Y,W,H` | window bounds |
 | `--smoke SECONDS [--smoke-report PATH]` | read-only run that writes a JSON report and exits |
+| `--version` | print the version and exit |
 
 ## Layout
 

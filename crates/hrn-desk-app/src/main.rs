@@ -25,7 +25,9 @@ use crate::desk::{Desk, Options, Smoke};
 
 const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--select TAB] [--view feed|terminal] \
 [--addr HOST:PORT] [--run-file PATH] [--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] \
-[--hidden]";
+[--hidden] [--version]";
+
+const VERSION: &str = concat!("hrn-desk ", env!("CARGO_PKG_VERSION"));
 
 struct Args {
     opts: Options,
@@ -93,6 +95,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--no-activate" => no_activate = true,
             "--hidden" => hidden = true,
             "-h" | "--help" => return Err(USAGE.into()),
+            "-V" | "--version" => return Err(VERSION.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
     }
@@ -112,49 +115,55 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
+        Err(msg) if msg == VERSION => {
+            println!("{msg}");
+            return;
+        }
         Err(msg) => {
             eprintln!("{msg}");
             std::process::exit(2);
         }
     };
 
-    Application::new().with_assets(assets::Assets).run(move |cx: &mut App| {
-        desk::bind_keys(cx);
-        let bounds = match args.window {
-            Some((x, y, w, h)) => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),
-            None => Bounds::centered(None, size(px(1480.), px(920.)), cx),
-        };
-        let opts = args.opts.clone();
-        let window = cx
-            .open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(600.))),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("hrn desk".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    window_background: WindowBackgroundAppearance::AcrylicBackdrop,
-                    app_id: Some("hrn.desk".into()),
-                    focus: !args.no_activate,
-                    show: !args.hidden,
-                    ..Default::default()
-                },
-                |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
-            )
-            .expect("open window");
-        window
-            .update(cx, |desk, window, cx| {
-                window.focus(&desk.focus_handle(cx));
-                cx.notify();
-            })
-            .ok();
-        cx.on_window_closed(|cx| cx.quit()).detach();
-        if !args.no_activate {
-            cx.activate(true);
-        }
-    });
+    Application::new()
+        .with_assets(assets::Assets)
+        .run(move |cx: &mut App| {
+            desk::bind_keys(cx);
+            let bounds = match args.window {
+                Some((x, y, w, h)) => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),
+                None => Bounds::centered(None, size(px(1480.), px(920.)), cx),
+            };
+            let opts = args.opts.clone();
+            let window = cx
+                .open_window(
+                    WindowOptions {
+                        window_bounds: Some(WindowBounds::Windowed(bounds)),
+                        window_min_size: Some(size(px(960.), px(600.))),
+                        titlebar: Some(TitlebarOptions {
+                            title: Some("hrn desk".into()),
+                            appears_transparent: true,
+                            traffic_light_position: None,
+                        }),
+                        window_background: WindowBackgroundAppearance::AcrylicBackdrop,
+                        app_id: Some("hrn.desk".into()),
+                        focus: !args.no_activate,
+                        show: !args.hidden,
+                        ..Default::default()
+                    },
+                    |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
+                )
+                .expect("open window");
+            window
+                .update(cx, |desk, window, cx| {
+                    window.focus(&desk.focus_handle(cx));
+                    cx.notify();
+                })
+                .ok();
+            cx.on_window_closed(|cx| cx.quit()).detach();
+            if !args.no_activate {
+                cx.activate(true);
+            }
+        });
 }
 
 #[cfg(test)]
