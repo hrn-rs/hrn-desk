@@ -2528,6 +2528,7 @@ dependencies = [
  "hrn-desk-core",
  "hrn-desk-term",
  "serde_json",
+ "windows-sys 0.61.2",
  "winresource",
 ]
 

@@ -112,15 +112,54 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     })
 }
 
+/// One line to stdout or stderr that never panics: a GUI-subsystem exe may have no handle at
+/// all, or a pipe its reader already closed (`$v = hrn-desk --version` in PowerShell).
+fn say(line: &str, to_stderr: bool) {
+    #[cfg(windows)]
+    console::attach_parent();
+    let _ = if to_stderr {
+        write_line(&mut std::io::stderr().lock(), line)
+    } else {
+        write_line(&mut std::io::stdout().lock(), line)
+    };
+}
+
+fn write_line(out: &mut impl std::io::Write, line: &str) -> std::io::Result<()> {
+    writeln!(out, "{line}")?;
+    out.flush()
+}
+
+#[cfg(windows)]
+#[allow(unsafe_code)]
+mod console {
+    use windows_sys::Win32::System::Console::{
+        ATTACH_PARENT_PROCESS, AttachConsole, GetStdHandle, STD_ERROR_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    /// Started from a terminal, a GUI exe gets no std handles; borrow the terminal's console.
+    pub fn attach_parent() {
+        // SAFETY: plain Win32 calls without pointers.
+        unsafe {
+            let missing = |id| {
+                let h = GetStdHandle(id);
+                h.is_null() || h as isize == -1
+            };
+            if missing(STD_OUTPUT_HANDLE) && missing(STD_ERROR_HANDLE) {
+                AttachConsole(ATTACH_PARENT_PROCESS);
+            }
+        }
+    }
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
-        Err(msg) if msg == VERSION => {
-            println!("{msg}");
+        Err(msg) if msg == VERSION || msg == USAGE => {
+            say(&msg, false);
             return;
         }
         Err(msg) => {
-            eprintln!("{msg}");
+            say(&msg, true);
             std::process::exit(2);
         }
     };
@@ -172,6 +211,27 @@ mod tests {
 
     fn parse(args: &[&str]) -> Result<Args, String> {
         parse_args(args.iter().map(|s| (*s).to_owned()))
+    }
+
+    struct ClosedPipe;
+
+    impl std::io::Write for ClosedPipe {
+        fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
+            Err(std::io::Error::from_raw_os_error(232))
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn a_closed_pipe_is_an_error_not_a_panic() {
+        assert!(write_line(&mut ClosedPipe, VERSION).is_err());
+        let mut buf = Vec::new();
+        write_line(&mut buf, VERSION).unwrap();
+        assert_eq!(buf, format!("{VERSION}\n").into_bytes());
+        assert_eq!(parse(&["--version"]).err().as_deref(), Some(VERSION));
+        assert_eq!(parse(&["--help"]).err().as_deref(), Some(USAGE));
     }
 
     #[test]
