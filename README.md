@@ -31,7 +31,7 @@ curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.sh | s
 Both download the release archive for your platform, check it against the release's
 `SHA256SUMS.txt` and print `hrn-desk --version`. `hrn-desk` lands next to `hrn`: in
 `%LOCALAPPDATA%\hrn\bin` (added to the User PATH) or `~/.local/bin`. Set `HRN_DESK_VERSION` (for
-example `v0.1.1`) to pin a release, `HRN_DESK_INSTALL_DIR` for another directory and
+example `v0.1.2`) to pin a release, `HRN_DESK_INSTALL_DIR` for another directory and
 `HRN_DESK_NO_MODIFY_PATH=1` to keep the PATH unchanged. Archives are named
 `hrn-desk-<target>.zip` / `.tar.gz`, the same scheme as `hrn`.
 
