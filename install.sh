@@ -4,7 +4,7 @@
 #   curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.sh | sh
 #   curl -fsSL https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.sh | sh -s -- --no-shortcut
 #
-# Env: HRN_DESK_VERSION (tag such as v0.1.2, default latest), HRN_DESK_INSTALL_DIR
+# Env: HRN_DESK_VERSION (tag such as v0.1.3, default latest), HRN_DESK_INSTALL_DIR
 # (default ~/.local/bin), HRN_DESK_NO_SHORTCUT=1 (or --no-shortcut) to skip the Linux desktop
 # entry and icon. HRN_DESK_DOWNLOAD_BASE takes the archives from another URL or a local
 # directory instead of the GitHub release (for tests and mirrors).
