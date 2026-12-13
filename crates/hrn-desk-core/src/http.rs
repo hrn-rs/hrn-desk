@@ -316,6 +316,20 @@ pub fn stream_sse(
     socket_slot: Option<&std::sync::Mutex<Option<TcpStream>>>,
     mut on_event: impl FnMut(SseEvent) -> bool,
 ) -> Result<(), HttpError> {
+    stream_sse_batches(addr, token, path, socket_slot, |events| {
+        events.into_iter().all(&mut on_event)
+    })
+}
+
+/// Like [`stream_sse`], but hands over every event decoded from one socket read at once, so
+/// a caller can batch without ever holding an event back until the next read.
+pub fn stream_sse_batches(
+    addr: &str,
+    token: &str,
+    path: &str,
+    socket_slot: Option<&std::sync::Mutex<Option<TcpStream>>>,
+    mut on_batch: impl FnMut(Vec<SseEvent>) -> bool,
+) -> Result<(), HttpError> {
     let mut stream = connect(addr, Some(Duration::from_secs(45)))?;
     if let Some(slot) = socket_slot
         && let Ok(mut guard) = slot.lock()
@@ -350,10 +364,8 @@ pub fn stream_sse(
             return Ok(());
         }
         parser.feed(&buf[..n], &mut events);
-        for event in events.drain(..) {
-            if !on_event(event) {
-                return Ok(());
-            }
+        if !events.is_empty() && !on_batch(std::mem::take(&mut events)) {
+            return Ok(());
         }
     }
 }

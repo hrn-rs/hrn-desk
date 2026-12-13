@@ -155,7 +155,9 @@ fn connect_once(client: &Client, emit: &Emit, handle: &StreamHandle) -> Result<(
 }
 
 /// Typed events for one structured tab, replayed from `after_seq` and resumed on reconnect.
-/// Events are batched per read so a long replay lands in the store in a few updates.
+/// Events are batched per socket read: a long replay lands in a few updates, and a live
+/// event is emitted as soon as it arrives (keepalive pings hold the socket open, so nothing
+/// else would flush it).
 pub fn spawn_tab_stream(
     client: Client,
     tab_id: String,
@@ -171,37 +173,25 @@ pub fn spawn_tab_stream(
             let mut attempt = 0;
             while !thread_handle.is_cancelled() {
                 let path = format!("/v1/mux/tabs/{tab_id}/events?after_seq={last_seq}");
-                let mut batch = Vec::new();
-                let flush = |batch: &mut Vec<TabEventEnvelope>| {
-                    if !batch.is_empty() {
-                        emit(CoreMsg::TabEvents {
-                            tab_id: tab_id.clone(),
-                            events: std::mem::take(batch),
-                        });
-                    }
-                };
-                let result = http::stream_sse(
+                let result = http::stream_sse_batches(
                     &client.addr,
                     client.token(),
                     &path,
                     Some(&thread_handle.socket),
-                    |event| {
+                    |events| {
                         if thread_handle.is_cancelled() {
                             return false;
                         }
-                        if let Ok(env) = serde_json::from_str::<TabEventEnvelope>(&event.data) {
-                            if env.seq > 0 {
-                                last_seq = last_seq.max(env.seq);
-                            }
-                            batch.push(env);
-                            if batch.len() >= 64 || batch.last().is_some_and(|e| e.seq == 0) {
-                                flush(&mut batch);
-                            }
+                        let events = decode_tab_events(&events, &mut last_seq);
+                        if !events.is_empty() {
+                            emit(CoreMsg::TabEvents {
+                                tab_id: tab_id.clone(),
+                                events,
+                            });
                         }
                         true
                     },
                 );
-                flush(&mut batch);
                 if thread_handle.is_cancelled() {
                     break;
                 }
@@ -216,6 +206,14 @@ pub fn spawn_tab_stream(
         })
         .ok();
     handle
+}
+
+fn decode_tab_events(events: &[SseEvent], last_seq: &mut u64) -> Vec<TabEventEnvelope> {
+    events
+        .iter()
+        .filter_map(|event| serde_json::from_str::<TabEventEnvelope>(&event.data).ok())
+        .inspect(|env| *last_seq = (*last_seq).max(env.seq))
+        .collect()
 }
 
 /// Runs a fleet operation off the UI thread and reports the outcome.
@@ -300,4 +298,92 @@ pub fn spawn_transcript_watch(tab_id: String, path: String, emit: Emit) -> Strea
         })
         .expect("spawn transcript thread");
     handle
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
+    fn tab_frame(seq: u64) -> String {
+        format!(
+            "id: {seq}\nevent: tab\ndata: {{\"tab_id\":\"t\",\"seq\":{seq},\"generation\":1,\"event\":{{\"type\":\"tool_start\",\"call_id\":\"c{seq}\",\"name\":\"Read\"}}}}\n\n"
+        )
+    }
+
+    /// The 0.1.0 daemon streams PTY tabs as persisted events only and pings every 15s, so
+    /// the connection never ends: a few events must still reach the desk right away.
+    #[test]
+    fn live_tab_events_arrive_while_the_stream_stays_open() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (more_tx, more_rx) = mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            while !seen.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut buf).unwrap();
+                seen.extend_from_slice(&buf[..n]);
+            }
+            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\n\r\n";
+            let replay: String = (1..=3).map(tab_frame).collect();
+            sock.write_all(format!("{head}: connected\n\n{replay}").as_bytes())
+                .unwrap();
+            more_rx.recv().unwrap();
+            sock.write_all(tab_frame(4).as_bytes()).unwrap();
+            sock.write_all(b": ping\n\n").unwrap();
+            // Hold the stream open until the client hangs up.
+            let _ = sock.read(&mut buf);
+        });
+
+        let run: crate::protocol::RunFile =
+            serde_json::from_value(serde_json::json!({"pid": 1, "addr": addr, "token": "x"}))
+                .unwrap();
+        let (tx, rx) = mpsc::channel::<CoreMsg>();
+        let tx = Mutex::new(tx);
+        let emit: Emit = Arc::new(move |msg| {
+            let _ = tx.lock().unwrap().send(msg);
+        });
+        let handle = spawn_tab_stream(Client::new(&run, true), "t".into(), 0, emit);
+
+        let next_seqs = || match rx.recv_timeout(Duration::from_secs(5)) {
+            Ok(CoreMsg::TabEvents { tab_id, events }) => {
+                assert_eq!(tab_id, "t");
+                events.iter().map(|e| e.seq).collect::<Vec<_>>()
+            }
+            other => panic!("expected tab events, got {other:?}"),
+        };
+        assert_eq!(next_seqs(), vec![1, 2, 3]);
+        more_tx.send(()).unwrap();
+        assert_eq!(next_seqs(), vec![4]);
+
+        handle.cancel();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn decode_skips_foreign_frames_and_tracks_seq() {
+        let frames = vec![
+            SseEvent {
+                id: Some("5".into()),
+                event: Some("tab".into()),
+                data: tab_frame(5)
+                    .lines()
+                    .find_map(|l| l.strip_prefix("data: "))
+                    .unwrap()
+                    .into(),
+            },
+            SseEvent {
+                id: None,
+                event: Some("tab".into()),
+                data: "not json".into(),
+            },
+        ];
+        let mut last = 2;
+        let out = decode_tab_events(&frames, &mut last);
+        assert_eq!(out.len(), 1);
+        assert_eq!(last, 5);
+    }
 }
