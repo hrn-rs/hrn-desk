@@ -2,6 +2,7 @@
 //! which refuses to send anything when the client is read-only.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -15,9 +16,13 @@ use crate::protocol::{
     is_valid_artifact_id,
 };
 use crate::remote::{
-    CreatePairingRequest, DeviceInfo, PairingDto, RemoteConfigDto, RemoteRole, RemoteStatusDto,
+    CreatePairingRequest, DecidePairingRequest, DecidePairingResponse, DeviceInfo, PairingDto,
+    PairingState, PairingStatusDto, RemoteConfigDto, RemoteRole, RemoteStatusDto,
     RevokeAllResponse,
 };
+
+/// Slack on top of `wait_ms` before a long-poll counts as a dead connection.
+const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -330,6 +335,46 @@ impl Client {
         self.send_json("pairing code", "POST", "/v1/remote/pairings", &req)
     }
 
+    /// Waits up to `wait_ms` for the pairing to change, then reports where it stands.
+    pub fn pairing_status(
+        &self,
+        pairing_id: &str,
+        wait_ms: u64,
+    ) -> Result<PairingStatusDto, ClientError> {
+        let path = format!("{}?wait_ms={wait_ms}", pairing_path(pairing_id)?);
+        let ep = self.endpoint()?;
+        let timeout = Duration::from_millis(wait_ms).saturating_add(LONG_POLL_SLACK);
+        let resp = http::request_with_timeout(&ep.addr, &ep.token, "GET", &path, None, timeout)?;
+        serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
+    }
+
+    pub fn decide_pairing(
+        &self,
+        pairing_id: &str,
+        req_id: &str,
+        allow: bool,
+    ) -> Result<PairingState, ClientError> {
+        let path = format!("{}/decide", pairing_path(pairing_id)?);
+        let req = DecidePairingRequest {
+            req_id: req_id.to_owned(),
+            allow,
+        };
+        let resp: DecidePairingResponse =
+            self.send_json("pairing decision", "POST", &path, &req)?;
+        Ok(resp.state)
+    }
+
+    /// Withdraws the QR code; the daemon wipes its secret.
+    pub fn cancel_pairing(&self, pairing_id: &str) -> Result<(), ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly("pairing code"));
+        }
+        let path = pairing_path(pairing_id)?;
+        let ep = self.endpoint()?;
+        http::request(&ep.addr, &ep.token, "DELETE", &path, None)?;
+        Ok(())
+    }
+
     pub fn remote_devices(&self) -> Result<Vec<DeviceInfo>, ClientError> {
         self.get("/v1/remote/devices")
     }
@@ -352,24 +397,135 @@ impl Client {
     }
 }
 
+fn pairing_path(pairing_id: &str) -> Result<String, ClientError> {
+    if !is_valid_artifact_id(pairing_id) {
+        return Err(ClientError::Decode(format!(
+            "refusing pairing id {pairing_id:?}"
+        )));
+    }
+    Ok(format!("/v1/remote/pairings/{pairing_id}"))
+}
+
 #[cfg(test)]
 mod tests {
+    use std::io::{Read, Write};
+    use std::sync::mpsc;
+
     use super::*;
     use crate::protocol::ApprovalGrantScope;
 
-    #[test]
-    fn read_only_client_never_touches_the_network() {
-        let run = RunFile {
+    fn run_file(addr: String) -> RunFile {
+        RunFile {
             pid: 1,
-            // Nothing listens here; a real request would fail with an io error instead.
-            addr: "127.0.0.1:9".into(),
+            addr,
             token: "t".into(),
             host_key: String::new(),
             started_at_ms: 0,
             protocol_version: 2,
             capabilities: Vec::new(),
-        };
-        let client = Client::new(&run, true);
+        }
+    }
+
+    /// Answers one request with `status` and `body`, and hands back the raw request.
+    fn serve_once(status: &'static str, body: &'static str) -> (String, mpsc::Receiver<String>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut seen = Vec::new();
+            let mut buf = [0u8; 1024];
+            let head_end = loop {
+                if let Some(i) = seen.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break i + 4;
+                }
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            };
+            let head = String::from_utf8_lossy(&seen[..head_end]).to_ascii_lowercase();
+            let len = head
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:"))
+                .and_then(|v| v.trim().parse::<usize>().ok())
+                .unwrap_or(0);
+            while seen.len() < head_end + len {
+                match sock.read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => seen.extend_from_slice(&buf[..n]),
+                }
+            }
+            let _ = tx.send(String::from_utf8_lossy(&seen).into_owned());
+            let resp = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = sock.write_all(resp.as_bytes());
+            let _ = sock.shutdown(std::net::Shutdown::Write);
+            let _ = sock.read(&mut buf);
+        });
+        (addr, rx)
+    }
+
+    #[test]
+    fn pairing_long_poll_asks_for_the_wait_and_decodes_the_request() {
+        let (addr, seen) = serve_once(
+            "200 OK",
+            r#"{"state":"confirm","request":{"req_id":"rq_1","label":"iPhone - Safari","platform":"ios-pwa","code":"482913"}}"#,
+        );
+        // A read-only desk still watches pairings; only deciding is a mutation.
+        let client = Client::new(&run_file(addr), true);
+        let st = client.pairing_status("pr_1", 25_000).unwrap();
+        assert_eq!(st.state, PairingState::Confirm);
+        assert_eq!(st.request.unwrap().code_display(), "482 913");
+        let req = seen.recv().unwrap();
+        assert!(
+            req.starts_with("GET /v1/remote/pairings/pr_1?wait_ms=25000 HTTP/1.1\r\n"),
+            "{req}"
+        );
+    }
+
+    #[test]
+    fn decide_posts_the_request_id_and_returns_the_state() {
+        let (addr, seen) = serve_once("200 OK", r#"{"state":"granted"}"#);
+        let client = Client::new(&run_file(addr), false);
+        assert_eq!(
+            client.decide_pairing("pr_1", "rq_1", true).unwrap(),
+            PairingState::Granted
+        );
+        let req = seen.recv().unwrap();
+        assert!(req.starts_with("POST /v1/remote/pairings/pr_1/decide HTTP/1.1\r\n"));
+        let body: serde_json::Value =
+            serde_json::from_str(req.split("\r\n\r\n").nth(1).unwrap()).unwrap();
+        assert_eq!(body, serde_json::json!({"req_id":"rq_1","allow":true}));
+    }
+
+    #[test]
+    fn cancel_deletes_the_pairing_without_a_body() {
+        let (addr, seen) = serve_once("204 No Content", "");
+        let client = Client::new(&run_file(addr), false);
+        client.cancel_pairing("pr_1").unwrap();
+        let req = seen.recv().unwrap();
+        assert!(req.starts_with("DELETE /v1/remote/pairings/pr_1 HTTP/1.1\r\n"));
+        assert!(!req.to_ascii_lowercase().contains("content-length"));
+    }
+
+    #[test]
+    fn pairing_ids_never_reach_the_path_unchecked() {
+        let client = Client::new(&run_file("127.0.0.1:9".into()), false);
+        for bad in ["", "../devices", "pr_1?x=1", "pr 1"] {
+            assert!(matches!(
+                client.pairing_status(bad, 0),
+                Err(ClientError::Decode(_))
+            ));
+        }
+    }
+
+    #[test]
+    fn read_only_client_never_touches_the_network() {
+        // Nothing listens here; a real request would fail with an io error instead.
+        let client = Client::new(&run_file("127.0.0.1:9".into()), true);
         assert!(matches!(
             client.send_prompt("tab_1", "hi", None, "m1".into(), false),
             Err(ClientError::ReadOnly("prompt"))
@@ -411,6 +567,14 @@ mod tests {
         assert!(matches!(
             client.revoke_all_devices(),
             Err(ClientError::ReadOnly("revoke"))
+        ));
+        assert!(matches!(
+            client.decide_pairing("pr_1", "rq_1", true),
+            Err(ClientError::ReadOnly("pairing decision"))
+        ));
+        assert!(matches!(
+            client.cancel_pairing("pr_1"),
+            Err(ClientError::ReadOnly("pairing code"))
         ));
     }
 }

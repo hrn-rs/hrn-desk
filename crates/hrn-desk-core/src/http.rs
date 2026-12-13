@@ -222,12 +222,26 @@ impl<R: BufRead> Read for ChunkedReader<R> {
     }
 }
 
+const READ_TIMEOUT: Duration = Duration::from_secs(10);
+
 pub fn request(
     addr: &str,
     token: &str,
     method: &str,
     path: &str,
     body: Option<&[u8]>,
+) -> Result<HttpResponse, HttpError> {
+    request_with_timeout(addr, token, method, path, body, READ_TIMEOUT)
+}
+
+/// [`request`] for a long-poll, which may hold the answer back for up to `read_timeout`.
+pub fn request_with_timeout(
+    addr: &str,
+    token: &str,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    read_timeout: Duration,
 ) -> Result<HttpResponse, HttpError> {
     send(
         addr,
@@ -237,6 +251,7 @@ pub fn request(
         "application/json",
         body,
         usize::MAX,
+        read_timeout,
     )
 }
 
@@ -248,9 +263,19 @@ pub fn get_bounded(
     accept: &str,
     max_bytes: usize,
 ) -> Result<HttpResponse, HttpError> {
-    send(addr, token, "GET", path, accept, None, max_bytes)
+    send(
+        addr,
+        token,
+        "GET",
+        path,
+        accept,
+        None,
+        max_bytes,
+        READ_TIMEOUT,
+    )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send(
     addr: &str,
     token: &str,
@@ -259,8 +284,9 @@ fn send(
     accept: &str,
     body: Option<&[u8]>,
     max_bytes: usize,
+    read_timeout: Duration,
 ) -> Result<HttpResponse, HttpError> {
-    let mut stream = connect(addr, Some(Duration::from_secs(10)))?;
+    let mut stream = connect(addr, Some(read_timeout))?;
     write_request(&mut stream, method, addr, path, token, accept, body)?;
     let mut reader = BufReader::new(stream);
     let head = read_head(&mut reader)?;

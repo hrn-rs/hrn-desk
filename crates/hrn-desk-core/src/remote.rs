@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 /// Daemon capability for `/v1/remote*`.
 pub const CAP_REMOTE_PAIRING: &str = "remote_pairing";
+/// The daemon speaks `pq-e2ee-v1`: commit-reveal pairing, device kinds and routes.
+pub const CAP_REMOTE_E2EE_V1: &str = "remote_e2ee_v1";
+pub const CAP_REMOTE_RELAY_V2: &str = "remote_relay_v2";
+
+/// How long one pairing long-poll asks the daemon to hold its answer.
+pub const PAIRING_WAIT_MS: u64 = 25_000;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +62,39 @@ impl RemoteBind {
     }
 }
 
+/// A path a phone takes to this computer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteRoute {
+    Lan,
+    Tailscale,
+    Relay,
+    #[serde(other)]
+    Unknown,
+}
+
+impl RemoteRoute {
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Lan => "Same Wi-Fi",
+            Self::Tailscale => "Tailscale",
+            Self::Relay => "Anywhere",
+            Self::Unknown => "Unknown",
+        }
+    }
+}
+
+/// Which routes the daemon offers phones.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RemoteRoutes {
+    #[serde(default)]
+    pub lan: bool,
+    #[serde(default)]
+    pub tailscale: bool,
+    #[serde(default)]
+    pub relay: bool,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteConfigDto {
     #[serde(default)]
@@ -70,6 +109,16 @@ pub struct RemoteConfigDto {
     pub pair_ttl_secs: u64,
     #[serde(default)]
     pub default_role: RemoteRole,
+    /// `None` from a daemon without `remote_e2ee_v1`; left out of a PUT so it keeps its value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routes: Option<RemoteRoutes>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_url: Option<String>,
+    /// Write-only: the daemon never echoes it, so it is `None` in every status.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay_token: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_bearer: Option<bool>,
 }
 
 fn default_bind() -> String {
@@ -89,6 +138,10 @@ impl Default for RemoteConfigDto {
             public_url: String::new(),
             pair_ttl_secs: default_pair_ttl_secs(),
             default_role: RemoteRole::Control,
+            routes: None,
+            relay_url: None,
+            relay_token: None,
+            legacy_bearer: None,
         }
     }
 }
@@ -97,6 +150,28 @@ impl Default for RemoteConfigDto {
 pub struct RemoteCandidate {
     pub kind: String,
     pub ip: String,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RelayState {
+    #[default]
+    Off,
+    Connecting,
+    Connected,
+    Error,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RelayStatusDto {
+    #[serde(default)]
+    pub url: Option<String>,
+    #[serde(default)]
+    pub state: RelayState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -112,6 +187,10 @@ pub struct RemoteStatusDto {
     pub warning: Option<String>,
     #[serde(default)]
     pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relay: Option<RelayStatusDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_bearer: Option<bool>,
 }
 
 impl RemoteStatusDto {
@@ -180,14 +259,123 @@ impl QrDto {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PairingDto {
+    /// Handle for the long-poll, decide and cancel calls; `None` from an older daemon.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub id: Option<String>,
     pub url: String,
     #[serde(default)]
     pub alt_urls: Vec<String>,
     #[serde(default)]
     pub deep_link: String,
     pub expires_ms: u64,
+    #[serde(default)]
     pub role: RemoteRole,
     pub qr: QrDto,
+    /// The route the QR link bootstraps over.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub route: Option<RemoteRoute>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PairingState {
+    Waiting,
+    Confirm,
+    Granted,
+    Denied,
+    Expired,
+    Contested,
+    /// The phone dropped mid-pairing; the same QR still works until it expires.
+    Interrupted,
+    #[serde(other)]
+    Unknown,
+}
+
+impl PairingState {
+    /// No later poll can change the outcome: the QR is burned or gone.
+    pub const fn is_final(self) -> bool {
+        matches!(
+            self,
+            Self::Granted | Self::Denied | Self::Expired | Self::Contested
+        )
+    }
+}
+
+/// A phone that finished the handshake and waits for Allow or Deny.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingRequestDto {
+    pub req_id: String,
+    pub label: String,
+    #[serde(default)]
+    pub platform: String,
+    /// Six digits, both screens show the same; the daemon may send it as a number.
+    #[serde(deserialize_with = "code_digits")]
+    pub code: String,
+}
+
+impl PairingRequestDto {
+    /// "482 913".
+    pub fn code_display(&self) -> String {
+        let c = &self.code;
+        if c.len() == 6 && c.bytes().all(|b| b.is_ascii_digit()) {
+            format!("{} {}", &c[..3], &c[3..])
+        } else {
+            c.clone()
+        }
+    }
+}
+
+fn code_digits<'de, D: serde::Deserializer<'de>>(d: D) -> Result<String, D::Error> {
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Code {
+        Num(u32),
+        Text(String),
+    }
+    Ok(match Code::deserialize(d)? {
+        Code::Num(n) => format!("{n:06}"),
+        Code::Text(s) => s,
+    })
+}
+
+/// `GET /v1/remote/pairings/{id}?wait_ms=`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PairingStatusDto {
+    pub state: PairingState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request: Option<PairingRequestDto>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidePairingRequest {
+    pub req_id: String,
+    pub allow: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DecidePairingResponse {
+    pub state: PairingState,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceKind {
+    E2ee,
+    Legacy,
+    #[serde(other)]
+    Unknown,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceState {
+    /// Granted, but the phone has not come back with its new key yet.
+    Pending,
+    Active,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -197,9 +385,17 @@ pub struct DeviceInfo {
     pub role: RemoteRole,
     pub created_ms: u64,
     pub last_seen_ms: u64,
+    /// Legacy bearer devices only; an e2ee device lasts until it is removed.
+    #[serde(default)]
     pub expires_ms: u64,
     #[serde(default)]
     pub last_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<DeviceKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<DeviceState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_route: Option<RemoteRoute>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -270,5 +466,191 @@ mod tests {
         assert_eq!(d[0].last_ip.as_deref(), Some("10.0.0.9"));
         assert_eq!(ago(200_000, 80_000), "2 min ago");
         assert_eq!(ago(1_000, 5_000), "just now");
+    }
+
+    /// Parses `raw`, writes it back and checks nothing was lost or invented.
+    fn roundtrip<T>(raw: &str) -> T
+    where
+        T: serde::de::DeserializeOwned + Serialize + PartialEq + std::fmt::Debug,
+    {
+        let parsed: T = serde_json::from_str(raw).expect(raw);
+        let written = serde_json::to_value(&parsed).expect("serialize");
+        let want: serde_json::Value = serde_json::from_str(raw).expect("sample json");
+        assert_eq!(written, want, "{raw}");
+        assert_eq!(
+            serde_json::from_value::<T>(written).expect("reparse"),
+            parsed
+        );
+        parsed
+    }
+
+    // Samples follow REMOTE_TRANSPORT_ARCH_FINAL.md 4.6; swap in the daemon's test fixtures once
+    // they exist.
+
+    #[test]
+    fn e2ee_status_carries_relay_routes_and_the_legacy_switch() {
+        let st: RemoteStatusDto = roundtrip(
+            r#"{"config":{"enabled":true,"bind":"lan","port":48787,"public_url":"","pair_ttl_secs":300,"default_role":"control","routes":{"lan":true,"tailscale":false,"relay":true},"relay_url":"https://relay.example.net","legacy_bearer":false},"bound":"192.168.1.20:48787","candidates":[{"kind":"lan","ip":"192.168.1.20"}],"devices_active":1,"warning":null,"error":null,"relay":{"url":"https://relay.example.net","state":"connected"},"legacy_bearer":false}"#,
+        );
+        let relay = st.relay.expect("relay");
+        assert_eq!(relay.state, RelayState::Connected);
+        assert_eq!(relay.error, None);
+        assert_eq!(st.legacy_bearer, Some(false));
+        assert_eq!(
+            st.config.routes,
+            Some(RemoteRoutes {
+                lan: true,
+                tailscale: false,
+                relay: true
+            })
+        );
+        assert_eq!(st.config.relay_token, None);
+
+        let failing: RemoteStatusDto = roundtrip(
+            r#"{"config":{"enabled":true,"bind":"lan","port":0,"public_url":"","pair_ttl_secs":300,"default_role":"view"},"bound":null,"candidates":[],"devices_active":0,"warning":null,"error":null,"relay":{"url":null,"state":"error","error":"401 operator token rejected"}}"#,
+        );
+        let relay = failing.relay.expect("relay");
+        assert_eq!(relay.state, RelayState::Error);
+        assert_eq!(relay.error.as_deref(), Some("401 operator token rejected"));
+
+        for (wire, state) in [
+            ("off", RelayState::Off),
+            ("connecting", RelayState::Connecting),
+            ("connected", RelayState::Connected),
+            ("error", RelayState::Error),
+            ("tunnelling", RelayState::Unknown),
+        ] {
+            let r: RelayStatusDto =
+                serde_json::from_str(&format!(r#"{{"url":"x","state":"{wire}"}}"#)).expect(wire);
+            assert_eq!(r.state, state);
+        }
+    }
+
+    #[test]
+    fn config_put_sends_the_relay_token_only_when_set() {
+        let mut config = RemoteConfigDto::default();
+        let old_shape = serde_json::to_value(&config).expect("old");
+        assert_eq!(
+            old_shape,
+            serde_json::json!({"enabled":false,"bind":"tailscale","port":0,"public_url":"","pair_ttl_secs":300,"default_role":"control"})
+        );
+        config.routes = Some(RemoteRoutes {
+            lan: true,
+            tailscale: true,
+            relay: true,
+        });
+        config.relay_url = Some("https://relay.example.net".into());
+        config.relay_token = Some("op-token".into());
+        config.legacy_bearer = Some(true);
+        let put = serde_json::to_value(&config).expect("put");
+        assert_eq!(
+            put["routes"],
+            serde_json::json!({"lan":true,"tailscale":true,"relay":true})
+        );
+        assert_eq!(put["relay_token"], "op-token");
+        assert_eq!(put["legacy_bearer"], true);
+        let back: RemoteConfigDto = serde_json::from_value(put).expect("back");
+        assert_eq!(back, config);
+    }
+
+    #[test]
+    fn e2ee_pairing_has_an_id_and_a_bootstrap_route() {
+        let p: PairingDto = roundtrip(
+            r#"{"id":"pr_7f3a","url":"https://relay.example.net/h/AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA/#AQAAAAAAAAAAAAAAAAAAAAA","alt_urls":[],"deep_link":"","expires_ms":1765700000000,"role":"control","qr":{"size":41,"modules_b64":""},"route":"relay"}"#,
+        );
+        assert_eq!(p.id.as_deref(), Some("pr_7f3a"));
+        assert_eq!(p.route, Some(RemoteRoute::Relay));
+        let bare: PairingDto = serde_json::from_str(
+            r#"{"id":"pr_1","url":"http://192.168.100.200:48787/#AQ","qr":{"size":33,"modules_b64":""},"expires_ms":9,"route":"lan"}"#,
+        )
+        .expect("spec minimum");
+        assert_eq!(bare.role, RemoteRole::Control);
+        assert_eq!(bare.route, Some(RemoteRoute::Lan));
+    }
+
+    #[test]
+    fn pairing_long_poll_states() {
+        for (wire, state, is_final) in [
+            ("waiting", PairingState::Waiting, false),
+            ("confirm", PairingState::Confirm, false),
+            ("granted", PairingState::Granted, true),
+            ("denied", PairingState::Denied, true),
+            ("expired", PairingState::Expired, true),
+            ("contested", PairingState::Contested, true),
+            ("interrupted", PairingState::Interrupted, false),
+        ] {
+            let st: PairingStatusDto = roundtrip(&format!(r#"{{"state":"{wire}"}}"#));
+            assert_eq!(st.state, state);
+            assert_eq!(st.state.is_final(), is_final, "{wire}");
+        }
+        let unknown: PairingStatusDto =
+            serde_json::from_str(r#"{"state":"handshaking"}"#).expect("unknown");
+        assert_eq!(unknown.state, PairingState::Unknown);
+        assert!(!unknown.state.is_final());
+
+        let confirm: PairingStatusDto = roundtrip(
+            r#"{"state":"confirm","request":{"req_id":"rq_2","label":"iPhone - Safari","platform":"ios-pwa","code":"482913"}}"#,
+        );
+        let req = confirm.request.expect("request");
+        assert_eq!(req.label, "iPhone - Safari");
+        assert_eq!(req.code_display(), "482 913");
+
+        let granted: PairingStatusDto =
+            roundtrip(r#"{"state":"granted","device_id":"dev_9f2c1a"}"#);
+        assert_eq!(granted.device_id.as_deref(), Some("dev_9f2c1a"));
+    }
+
+    #[test]
+    fn pairing_code_reads_as_six_digits_from_a_number_too() {
+        let st: PairingStatusDto = serde_json::from_str(
+            r#"{"state":"confirm","request":{"req_id":"rq_3","label":"Pixel 8 - hrn app","platform":"android","code":7}}"#,
+        )
+        .expect("numeric code");
+        let req = st.request.expect("request");
+        assert_eq!(req.code, "000007");
+        assert_eq!(req.code_display(), "000 007");
+        let odd = PairingRequestDto {
+            code: "12345".into(),
+            ..req
+        };
+        assert_eq!(odd.code_display(), "12345");
+    }
+
+    #[test]
+    fn decide_shapes() {
+        let req: DecidePairingRequest = roundtrip(r#"{"req_id":"rq_2","allow":true}"#);
+        assert!(req.allow);
+        let resp: DecidePairingResponse = roundtrip(r#"{"state":"denied"}"#);
+        assert_eq!(resp.state, PairingState::Denied);
+    }
+
+    #[test]
+    fn devices_carry_kind_state_and_last_route() {
+        let d: Vec<DeviceInfo> = roundtrip(
+            r#"[{"id":"dev_9f2c1a","name":"iPhone 15","role":"control","created_ms":1,"last_seen_ms":2,"expires_ms":0,"last_ip":null,"kind":"e2ee","state":"active","last_route":"relay"},
+                {"id":"dev_2","name":"Pixel 8","role":"view","created_ms":1,"last_seen_ms":2,"expires_ms":0,"last_ip":null,"kind":"e2ee","state":"pending","last_route":"lan"},
+                {"id":"dev_3","name":"Old phone","role":"control","created_ms":1,"last_seen_ms":2,"expires_ms":3,"last_ip":"10.0.0.9","kind":"legacy","state":"active","last_route":"tailscale"}]"#,
+        );
+        assert_eq!(d[0].kind, Some(DeviceKind::E2ee));
+        assert_eq!(d[0].last_route.map(RemoteRoute::label), Some("Anywhere"));
+        assert_eq!(d[1].state, Some(DeviceState::Pending));
+        assert_eq!(d[1].last_route.map(RemoteRoute::label), Some("Same Wi-Fi"));
+        assert_eq!(d[2].kind, Some(DeviceKind::Legacy));
+        assert_eq!(d[2].last_route, Some(RemoteRoute::Tailscale));
+
+        let minimal: DeviceInfo = serde_json::from_str(
+            r#"{"id":"dev_4","name":"iPad","role":"view","created_ms":1,"last_seen_ms":2,"kind":"e2ee","state":"active"}"#,
+        )
+        .expect("no expiry, never seen on a route");
+        assert_eq!(minimal.expires_ms, 0);
+        assert_eq!(minimal.last_route, None);
+
+        let future: DeviceInfo = serde_json::from_str(
+            r#"{"id":"dev_5","name":"x","role":"view","created_ms":1,"last_seen_ms":2,"kind":"quic","state":"suspended","last_route":"p2p"}"#,
+        )
+        .expect("future values");
+        assert_eq!(future.kind, Some(DeviceKind::Unknown));
+        assert_eq!(future.state, Some(DeviceState::Unknown));
+        assert_eq!(future.last_route, Some(RemoteRoute::Unknown));
     }
 }
