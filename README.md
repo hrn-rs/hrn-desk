@@ -10,12 +10,9 @@ backdrops. The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
 
 ![Transcript with an ask card](docs/assets/hrn_01_transcript_framed.png)
 
-| | |
-| --- | --- |
-| ![Ctrl+K palette](docs/assets/hrn_03_palette_framed.png) | ![Ctrl+, settings](docs/assets/hrn_04_settings_framed.png) |
+![Ctrl+, settings](docs/assets/hrn_04_settings_framed.png)
 
-All three are the built-in `--mock` fleet, captured from the GPU back buffer over a remote desktop
-session, so the window shows the opaque fallback base rather than Acrylic.
+Both are the built-in `--mock` fleet on a physical display with Acrylic.
 
 ## Transport to the daemon
 
