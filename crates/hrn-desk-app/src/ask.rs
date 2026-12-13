@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Entity, Focusable, FontWeight, SharedString,
-    Subscription, Window, div, hsla, px,
+    Subscription, Window, div, px,
 };
 use hrn_desk_core::protocol::{
     AskForm, AskItem, AskKind, AskRequest, AskTextKind, TabDto, TabEvent, TabEventEnvelope,
@@ -13,7 +13,7 @@ use hrn_desk_core::streams;
 
 use crate::desk::{Backend, Desk, now_ms};
 use crate::input::{InputEvent, TextInput};
-use crate::theme::{ICONS, MONO, W1, W2, W3, W4, ink, mono, red, white};
+use crate::theme::{ICONS, MONO, W1, W2, W3, W4, fail, ink, mono, on_accent, rim, tone};
 use crate::widgets::field_box;
 
 pub struct AskDraft {
@@ -256,7 +256,7 @@ impl Desk {
                 .px(px(12.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(white(0.07))
+                .border_color(tone(0.07))
                 .child(
                     div()
                         .font_family(ICONS)
@@ -366,7 +366,7 @@ impl Desk {
                                                 .rounded(px(7.))
                                                 .when(answerable, |d| {
                                                     d.cursor_pointer()
-                                                        .hover(|d| d.bg(white(0.04)))
+                                                        .hover(|d| d.bg(tone(0.04)))
                                                         .on_click(cx.listener(
                                                             move |desk, _: &ClickEvent, _, cx| {
                                                                 desk.pick(&ask, fi, oi, many);
@@ -425,7 +425,7 @@ impl Desk {
             body = body.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(red(0.95))
+                    .text_color(fail(0.95))
                     .child(err.clone()),
             );
         }
@@ -462,10 +462,10 @@ impl Desk {
             .flex_col()
             .rounded(px(12.))
             .border_1()
-            .border_color(white(0.12))
-            .bg(white(0.035))
+            .border_color(tone(0.12))
+            .bg(tone(0.035))
             .overflow_hidden()
-            .child(div().h(px(2.)).w_full().bg(white(0.55)))
+            .child(rim(0.55).w_full())
             .child(body)
             .into_any_element()
     }
@@ -481,14 +481,14 @@ fn mark(on: bool, many: bool) -> Div {
         .items_center()
         .justify_center()
         .border_1()
-        .border_color(white(if on { 0.9 } else { 0.3 }));
+        .border_color(tone(if on { 0.9 } else { 0.3 }));
     if many {
         frame.rounded(px(4.)).when(on, |d| {
             d.bg(ink(W1)).child(
                 div()
                     .font_family(ICONS)
                     .text_size(px(9.))
-                    .text_color(hsla(0., 0., 0.05, 1.))
+                    .text_color(on_accent())
                     .child("\u{E73E}"),
             )
         })
@@ -512,7 +512,7 @@ fn text_block(kind: AskTextKind, text: &str) -> Div {
             .text_color(ink(W2))
             .p(px(8.))
             .rounded(px(6.))
-            .bg(white(0.03))
+            .bg(tone(0.03))
             .children(text.lines().map(|l| div().child(l.to_owned()))),
         AskTextKind::Para | AskTextKind::List => el.child(text.to_owned()),
     }
@@ -550,14 +550,14 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Statefu
         .cursor_pointer()
         .when(primary, |d| {
             d.bg(ink(W1))
-                .text_color(hsla(0., 0., 0.04, 1.))
+                .text_color(on_accent())
                 .hover(|d| d.bg(ink(1.)))
         })
         .when(!primary, |d| {
             d.border_1()
-                .border_color(white(0.12))
+                .border_color(tone(0.12))
                 .text_color(ink(W2))
-                .hover(|d| d.bg(white(0.06)))
+                .hover(|d| d.bg(tone(0.06)))
         })
         .child(label)
 }

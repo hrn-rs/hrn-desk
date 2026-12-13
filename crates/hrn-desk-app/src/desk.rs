@@ -9,7 +9,7 @@ use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
-    ScrollHandle, Subscription, Task, Window, actions, px,
+    ScrollHandle, Subscription, Task, Window, WindowAppearance, actions, px,
 };
 use hrn_desk_core::autostart::{self, Progress, StartError, Step};
 use hrn_desk_core::discovery::DiscoveryEnv;
@@ -21,7 +21,7 @@ use hrn_desk_core::protocol::{
 };
 use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
 use hrn_desk_core::queue::{PromptQueue, daemon_queues, steer_op};
-use hrn_desk_core::settings::{DeskPrefs, SettingsEnv, ToolCards};
+use hrn_desk_core::settings::{DeskPrefs, Mode, SettingsEnv, ThemeChoice, ToolCards};
 use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
@@ -118,6 +118,8 @@ pub struct Options {
     pub addr: Option<String>,
     /// Read this run file instead of searching for one.
     pub run_file: Option<PathBuf>,
+    /// Overrides the saved theme for this run.
+    pub theme: Option<ThemeChoice>,
 }
 
 #[derive(Clone, Debug)]
@@ -238,6 +240,8 @@ pub struct Desk {
     /// `--mock` keeps its config files here, never in the real ones.
     mock_dir: Option<PathBuf>,
     pub(crate) blur: bool,
+    /// Palette the window frame was last set to.
+    pub(crate) frame_mode: Option<Mode>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) approval_seen: HashMap<String, Instant>,
     pub(crate) smoke: SmokeStats,
@@ -321,6 +325,24 @@ impl Drop for Desk {
 }
 
 impl Desk {
+    /// Palette for this frame: the saved choice, with System following the Windows app theme.
+    pub(crate) fn theme_mode(&self, window: &Window) -> Mode {
+        let system_dark = matches!(
+            window.appearance(),
+            WindowAppearance::Dark | WindowAppearance::VibrantDark
+        );
+        self.prefs.theme.resolve(system_dark)
+    }
+
+    pub(crate) fn apply_theme(&mut self, window: &mut Window) {
+        let mode = self.theme_mode(window);
+        crate::theme::set_mode(mode);
+        if self.frame_mode != Some(mode) {
+            self.frame_mode = Some(mode);
+            window.set_frame_dark(Some(mode == Mode::Dark));
+        }
+    }
+
     pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<CoreMsg>();
         let emit: Emit = Arc::new(move |msg| {
@@ -388,15 +410,20 @@ impl Desk {
             (SettingsEnv::from_process(), None)
         };
         let prefs_path = settings_env.prefs_path();
-        let prefs = prefs_path
+        let mut prefs = prefs_path
             .as_deref()
             .and_then(|p| DeskPrefs::load(p).ok())
             .unwrap_or_default();
+        if let Some(theme) = opts.theme {
+            prefs.theme = theme;
+        }
+        let appearance_sub = cx.observe_window_appearance(window, |_, window, _| window.refresh());
 
         let mode = start_mode(&opts);
         let start_env = mode.can_start().is_ok().then(|| discovery_env(&opts));
         let mut desk = Self {
             blur: opts.blur,
+            frame_mode: None,
             opts,
             backend,
             store,
@@ -446,7 +473,7 @@ impl Desk {
             emit,
             mock_seq: 1000,
             _pump: pump,
-            _subs: vec![composer_sub],
+            _subs: vec![composer_sub, appearance_sub],
         };
         if desk.opts.mock {
             desk.load_mock(cx);
@@ -1909,6 +1936,7 @@ mod tests {
             view: None,
             addr: None,
             run_file: None,
+            theme: None,
         };
         cx.add_window_view(|window, cx| Desk::new(opts, window, cx))
     }

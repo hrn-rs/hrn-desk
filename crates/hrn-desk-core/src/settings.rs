@@ -409,9 +409,62 @@ impl ToolCards {
     }
 }
 
+/// Palette the desk paints with.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Mode {
+    #[default]
+    Dark,
+    Light,
+}
+
+/// Appearance setting: a fixed palette or the Windows app theme.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ThemeChoice {
+    #[default]
+    Dark,
+    Light,
+    System,
+}
+
+impl ThemeChoice {
+    pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dark => "dark",
+            Self::Light => "light",
+            Self::System => "system",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Dark => "Dark",
+            Self::Light => "Light",
+            Self::System => "System",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+
+    pub const fn resolve(self, system_dark: bool) -> Mode {
+        match self {
+            Self::Dark => Mode::Dark,
+            Self::Light => Mode::Light,
+            Self::System if system_dark => Mode::Dark,
+            Self::System => Mode::Light,
+        }
+    }
+}
+
 /// hrn-desk's own preferences.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskPrefs {
+    pub theme: ThemeChoice,
     /// Window base alpha over a blurring backdrop.
     pub tint: f32,
     /// Strength of the ambient gradient, which carries the look when nothing blurs (RDP).
@@ -428,6 +481,7 @@ pub struct DeskPrefs {
 impl Default for DeskPrefs {
     fn default() -> Self {
         Self {
+            theme: ThemeChoice::Dark,
             tint: 0.82,
             gradient: 1.,
             models: BTreeMap::new(),
@@ -452,6 +506,14 @@ impl DeskPrefs {
                 .and_then(|v| v.as_float().or_else(|| v.as_integer().map(|i| i as f64)))
                 .map(|v| v as f32)
         };
+        if let Some(v) = doc
+            .get("appearance")
+            .and_then(|t| t.get("theme"))
+            .and_then(Item::as_str)
+            .and_then(ThemeChoice::parse)
+        {
+            prefs.theme = v;
+        }
         if let Some(v) = num("appearance", "tint") {
             prefs.tint = clamp_to(v, TINT_RANGE);
         }
@@ -497,6 +559,7 @@ impl DeskPrefs {
         edit_toml(path, |doc| {
             let round = |v: f32| (f64::from(v) * 100.).round() / 100.;
             let appearance = table(doc, "appearance");
+            set(appearance, "theme", self.theme.as_str());
             set(appearance, "tint", round(self.tint));
             set(appearance, "gradient", round(self.gradient));
             let transcript = table(doc, "transcript");
@@ -733,6 +796,41 @@ mod tests {
         assert!(text.contains("tool_calls = \"compact\""), "{text}");
         assert_eq!(DeskPrefs::load(&path).unwrap(), prefs);
         assert_eq!(ToolCards::parse(" Collapsed "), Some(ToolCards::Collapsed));
+    }
+
+    #[test]
+    fn theme_defaults_dark_persists_and_ignores_unknown_values() {
+        let dir = Scratch::new("theme");
+        let path = dir.0.join("prefs.toml");
+        assert_eq!(DeskPrefs::load(&path).unwrap().theme, ThemeChoice::Dark);
+        std::fs::write(&path, "[appearance]\ntheme = \"sepia\"\ntint = 0.7\n").unwrap();
+        assert_eq!(DeskPrefs::load(&path).unwrap().theme, ThemeChoice::Dark);
+        for choice in ThemeChoice::ALL {
+            let prefs = DeskPrefs {
+                theme: choice,
+                ..DeskPrefs::load(&path).unwrap()
+            };
+            prefs.save(&path).unwrap();
+            let text = std::fs::read_to_string(&path).unwrap();
+            assert!(
+                text.contains(&format!("theme = \"{}\"", choice.as_str())),
+                "{text}"
+            );
+            let back = DeskPrefs::load(&path).unwrap();
+            assert_eq!(back.theme, choice);
+            assert_eq!(back.tint, 0.7);
+        }
+        assert_eq!(ThemeChoice::parse(" LIGHT "), Some(ThemeChoice::Light));
+    }
+
+    #[test]
+    fn system_theme_follows_the_windows_app_theme() {
+        assert_eq!(ThemeChoice::System.resolve(true), Mode::Dark);
+        assert_eq!(ThemeChoice::System.resolve(false), Mode::Light);
+        for system_dark in [true, false] {
+            assert_eq!(ThemeChoice::Dark.resolve(system_dark), Mode::Dark);
+            assert_eq!(ThemeChoice::Light.resolve(system_dark), Mode::Light);
+        }
     }
 
     #[test]

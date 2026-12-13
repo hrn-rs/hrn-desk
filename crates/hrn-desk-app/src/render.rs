@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    Render, SharedString, Stateful, Window, WindowControlArea, div, hsla, list, px, rgb, svg,
+    Render, SharedString, Stateful, Window, WindowControlArea, div, list, px, svg,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
@@ -18,8 +18,9 @@ use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
 use crate::settings::Section;
 use crate::theme::{
-    ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient,
-    base, chip, glass, ink, mono, rail_fill, red, scrim, white,
+    BrandLayer, ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4,
+    W5, ambient, base, brand, chip, fail, glass, ink, mono, on_accent, rail_fill, rim, scrim,
+    term_well, tone,
 };
 use crate::widgets::tip;
 
@@ -138,9 +139,9 @@ fn brand_mark() -> Div {
         .relative()
         .size(px(16.))
         .flex_shrink_0()
-        .child(layer(crate::assets::MARK_BUS).text_color(hsla(230. / 360., 0.45, 0.93, 0.28)))
-        .child(layer(crate::assets::MARK_BRIGHT).text_color(rgb(0xF5F6FA)))
-        .child(layer(crate::assets::MARK_ACCENT).text_color(rgb(0x8E97E6)))
+        .child(layer(crate::assets::MARK_BUS).text_color(brand(BrandLayer::Bus)))
+        .child(layer(crate::assets::MARK_BRIGHT).text_color(brand(BrandLayer::Bright)))
+        .child(layer(crate::assets::MARK_ACCENT).text_color(brand(BrandLayer::Accent)))
 }
 
 impl Desk {
@@ -160,9 +161,9 @@ impl Desk {
                 .text_color(ink(W3))
                 .hover(move |s| {
                     if close {
-                        s.bg(hsla(0., 0., 0.85, 0.16)).text_color(ink(1.))
+                        s.bg(tone(0.14)).text_color(ink(1.))
                     } else {
-                        s.bg(white(0.06)).text_color(ink(W1))
+                        s.bg(tone(0.06)).text_color(ink(W1))
                     }
                 })
                 .window_control_area(area)
@@ -194,26 +195,23 @@ impl Desk {
         let read_only = self.read_only();
         let (dot, tooltip) = match &self.store.connection {
             Connection::Connecting => (
-                div().border_1().border_color(white(0.35)),
+                div().border_1().border_color(tone(0.35)),
                 "Connecting to the daemon".to_owned(),
             ),
             Connection::Live { .. } if read_only => (
-                div().border_1().border_color(white(0.7)),
+                div().border_1().border_color(tone(0.7)),
                 "Connected \u{00B7} read-only".to_owned(),
             ),
-            Connection::Live { .. } => (div().bg(white(0.72)), "Connected".to_owned()),
+            Connection::Live { .. } => (div().bg(tone(0.72)), "Connected".to_owned()),
             Connection::Offline(err) => (
-                div().border_1().border_color(red(0.95)),
+                div().border_1().border_color(fail(0.95)),
                 format!("Offline: {}", short(err, 80)),
             ),
             Connection::Reconnecting(err) => (
-                div().border_1().border_color(red(0.6)),
+                div().border_1().border_color(fail(0.6)),
                 format!("Reconnecting: {}", short(err, 80)),
             ),
-            Connection::Demo => (
-                div().bg(white(0.3)),
-                "Demo data: nothing is sent".to_owned(),
-            ),
+            Connection::Demo => (div().bg(tone(0.3)), "Demo data: nothing is sent".to_owned()),
         };
         let conn = div()
             .id("conn")
@@ -224,7 +222,7 @@ impl Desk {
             .justify_center()
             .rounded(px(6.))
             .cursor_pointer()
-            .hover(|d| d.bg(white(0.05)))
+            .hover(|d| d.bg(tone(0.05)))
             .tooltip(tip(format!("{tooltip} \u{00B7} details in Settings")))
             .on_click(cx.listener(|desk, _: &ClickEvent, window, cx| {
                 desk.open_settings(Section::Connection, window, cx);
@@ -279,9 +277,9 @@ impl Desk {
                                     .px(px(7.))
                                     .rounded(px(5.))
                                     .border_1()
-                                    .border_color(white(0.07))
+                                    .border_color(tone(0.07))
                                     .cursor_pointer()
-                                    .hover(|d| d.text_color(ink(W2)).bg(white(0.05)))
+                                    .hover(|d| d.text_color(ink(W2)).bg(tone(0.05)))
                                     .on_click(cx.listener(|_, _: &ClickEvent, window, cx| {
                                         window.dispatch_action(
                                             Box::new(crate::desk::TogglePalette),
@@ -325,12 +323,12 @@ impl Desk {
             (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => {
                 dot.size(px(7.)).border_1().border_color(ink(W1))
             }
-            (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(red(0.9)),
-            (TabStatus::Working, _) => dot.bg(white(0.88)),
-            (TabStatus::Starting, _) => dot.bg(white(0.5)),
-            (_, Priority::Done) => dot.bg(white(0.55)),
-            (TabStatus::Idle, _) => dot.bg(white(0.2)),
-            _ => dot.border_1().border_color(white(0.16)),
+            (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(fail(0.9)),
+            (TabStatus::Working, _) => dot.bg(tone(0.88)),
+            (TabStatus::Starting, _) => dot.bg(tone(0.5)),
+            (_, Priority::Done) => dot.bg(tone(0.55)),
+            (TabStatus::Idle, _) => dot.bg(tone(0.2)),
+            _ => dot.border_1().border_color(tone(0.16)),
         }
     }
 
@@ -349,7 +347,7 @@ impl Desk {
         );
         let state = match (tab.status, priority) {
             (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => Some(("needs you", ink(W1))),
-            (TabStatus::Error, _) => Some(("error", red(0.95))),
+            (TabStatus::Error, _) => Some(("error", fail(0.95))),
             (TabStatus::Working, _) => Some(("working", ink(W3))),
             _ => None,
         };
@@ -375,9 +373,9 @@ impl Desk {
             .pr(px(8.))
             .rounded(px(8.))
             .border_1()
-            .border_color(if selected { white(0.07) } else { white(0.) })
-            .when(selected, |d| d.bg(white(0.065)))
-            .when(!selected, |d| d.hover(|d| d.bg(white(0.035))))
+            .border_color(if selected { tone(0.07) } else { tone(0.) })
+            .when(selected, |d| d.bg(tone(0.065)))
+            .when(!selected, |d| d.hover(|d| d.bg(tone(0.035))))
             .cursor_pointer()
             .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                 desk.settings = None;
@@ -540,9 +538,9 @@ impl Desk {
                 let dot = if blocked {
                     dot.border_1().border_color(ink(W1))
                 } else if failed {
-                    dot.bg(red(0.9))
+                    dot.bg(fail(0.9))
                 } else {
-                    dot.bg(white(0.88))
+                    dot.bg(tone(0.88))
                 };
                 div()
                     .flex()
@@ -614,7 +612,7 @@ impl Desk {
                     .px(px(10.))
                     .mt(px(8.))
                     .rounded(px(8.))
-                    .hover(|d| d.bg(white(0.035)))
+                    .hover(|d| d.bg(tone(0.035)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                         if let Some(id) = &toggle_id
@@ -693,9 +691,9 @@ impl Desk {
             .pb(px(10.))
             .bg(rail_fill())
             .border_r_1()
-            .border_color(white(0.055))
+            .border_color(tone(0.055))
             .child(inbox_el)
-            .child(div().mx(px(10.)).h(px(1.)).bg(white(0.05)))
+            .child(div().mx(px(10.)).h(px(1.)).bg(tone(0.05)))
             .child(
                 div()
                     .flex_1()
@@ -720,9 +718,9 @@ impl Desk {
             .rounded(px(8.))
             .cursor_pointer()
             .text_color(ink(if open { W1 } else { W3 }))
-            .when(open, |d| d.bg(white(0.065)))
+            .when(open, |d| d.bg(tone(0.065)))
             .when(!open, |d| {
-                d.hover(|d| d.bg(white(0.035)).text_color(ink(W2)))
+                d.hover(|d| d.bg(tone(0.035)).text_color(ink(W2)))
             })
             .on_click(|_, window, cx| {
                 window.dispatch_action(Box::new(crate::desk::OpenSettings), cx);
@@ -780,7 +778,7 @@ impl Desk {
                 .w(px(3.))
                 .h(px(height))
                 .rounded_full()
-                .bg(white(0.16)),
+                .bg(tone(0.16)),
         )
     }
 
@@ -798,7 +796,7 @@ impl Desk {
                 .rounded(px(6.))
                 .text_size(px(11.5))
                 .text_color(ink(if active { W1 } else { W4 }))
-                .when(active, |d| d.bg(white(0.09)))
+                .when(active, |d| d.bg(tone(0.09)))
                 .hover(|d| d.text_color(ink(W1)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
@@ -857,7 +855,7 @@ impl Desk {
                             .text_size(px(11.5))
                             .text_color(ink(W3))
                             .cursor_pointer()
-                            .hover(|d| d.bg(white(0.06)).text_color(ink(W1)))
+                            .hover(|d| d.bg(tone(0.06)).text_color(ink(W1)))
                             .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                                 desk.stop_tab(&id, cx);
                             }))
@@ -874,7 +872,7 @@ impl Desk {
                         .gap(px(2.))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(white(0.07))
+                        .border_color(tone(0.07))
                         .child(segment(
                             "seg-feed",
                             "Transcript",
@@ -928,7 +926,7 @@ impl Desk {
                 .px(px(8.))
                 .rounded(px(11.))
                 .border_1()
-                .border_color(white(0.07))
+                .border_color(tone(0.07))
                 .font_family(MONO)
                 .text_size(px(10.5))
                 .text_color(ink(level))
@@ -943,9 +941,9 @@ impl Desk {
                 .items_center()
                 .justify_center()
                 .border_1()
-                .border_color(white(0.22))
+                .border_color(tone(0.22))
                 .cursor_pointer()
-                .hover(|d| d.bg(white(0.08)))
+                .hover(|d| d.bg(tone(0.08)))
                 .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| desk.stop_selected(cx)))
                 .child(div().size(px(9.)).rounded(px(2.)).bg(ink(W1)))
         } else {
@@ -956,7 +954,7 @@ impl Desk {
                 .flex()
                 .items_center()
                 .justify_center()
-                .bg(if has_text { ink(W1) } else { white(0.08) })
+                .bg(if has_text { ink(W1) } else { tone(0.08) })
                 .cursor_pointer()
                 .when(has_text, |d| d.hover(|d| d.bg(ink(1.))))
                 .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
@@ -966,11 +964,7 @@ impl Desk {
                     div()
                         .font_family(ICONS)
                         .text_size(px(12.))
-                        .text_color(if has_text {
-                            hsla(0., 0., 0.05, 1.)
-                        } else {
-                            ink(W4)
-                        })
+                        .text_color(if has_text { on_accent() } else { ink(W4) })
                         .child("\u{E74A}"),
                 )
         };
@@ -1016,7 +1010,7 @@ impl Desk {
                                                     .w(px(36.))
                                                     .h(px(3.))
                                                     .rounded_full()
-                                                    .bg(white(0.1))
+                                                    .bg(tone(0.1))
                                                     .child(
                                                         div()
                                                             .h_full()
@@ -1082,14 +1076,12 @@ impl Desk {
                 .h(px(30.))
                 .rounded(px(8.))
                 .cursor_pointer()
-                .when(primary, |d| {
-                    d.bg(ink(W1)).text_color(hsla(0., 0., 0.04, 1.))
-                })
+                .when(primary, |d| d.bg(ink(W1)).text_color(on_accent()))
                 .when(!primary, |d| {
                     d.border_1()
-                        .border_color(white(0.12))
+                        .border_color(tone(0.12))
                         .text_color(ink(W2))
-                        .hover(|d| d.bg(white(0.06)))
+                        .hover(|d| d.bg(tone(0.06)))
                 })
                 .child(
                     div()
@@ -1124,12 +1116,7 @@ impl Desk {
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(
-                        div()
-                            .h(px(2.))
-                            .w(gpui::relative(rim_width))
-                            .bg(white(rim_alpha)),
-                    )
+                    .child(rim(rim_alpha).w(gpui::relative(rim_width)))
                     .child(
                         div()
                             .px(px(18.))
@@ -1215,8 +1202,8 @@ impl Desk {
                     .h(px(32.))
                     .px(px(12.))
                     .rounded(px(8.))
-                    .when(i == selected, |d| d.bg(white(0.085)))
-                    .hover(|d| d.bg(white(0.05)))
+                    .when(i == selected, |d| d.bg(tone(0.085)))
+                    .hover(|d| d.bg(tone(0.05)))
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
                         desk.run_palette_action(action.clone(), window, cx);
@@ -1264,7 +1251,7 @@ impl Desk {
                                 .px(px(10.))
                                 .h(px(38.))
                                 .border_b_1()
-                                .border_color(white(0.07))
+                                .border_color(tone(0.07))
                                 .child(icon(GLYPH_SEARCH, 14.).text_color(ink(W4)))
                                 .child(
                                     div()
@@ -1282,6 +1269,7 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.smoke.frames += 1;
+        self.apply_theme(window);
         let tab = self.selected_tab().cloned();
         let mode = tab.as_ref().map(|t| self.view_mode(t));
         let tray = self.tray_approval();
@@ -1338,8 +1326,8 @@ impl Render for Desk {
                             .min_h(px(0.))
                             .rounded(px(12.))
                             .border_1()
-                            .border_color(white(0.06))
-                            .bg(hsla(0., 0., 0.03, 0.55))
+                            .border_color(tone(0.06))
+                            .bg(term_well())
                             .overflow_hidden()
                             .font_family(MONO)
                             .child(term),
@@ -1387,8 +1375,8 @@ impl Render for Desk {
                     .py(px(10.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(red(0.35))
-                    .bg(white(0.03))
+                    .border_color(fail(0.35))
+                    .bg(tone(0.03))
                     .flex()
                     .flex_col()
                     .gap(px(8.))
