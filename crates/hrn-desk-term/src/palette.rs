@@ -2,6 +2,8 @@
 //! other in normal output (red/green, blue/magenta) get levels far enough apart to stay
 //! distinguishable; errors (red) read brighter than success (green).
 
+use std::cell::Cell;
+
 use alacritty_terminal::term::color::Colors;
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 
@@ -16,6 +18,24 @@ impl Lum {
 
     pub fn brightened(self) -> Self {
         Self((self.0 + 0.08).min(1.0))
+    }
+}
+
+thread_local! {
+    static LIGHT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Paints the grid for a light window: every level is mirrored, so the order stays.
+pub fn set_light(light: bool) {
+    LIGHT.with(|l| l.set(light));
+}
+
+/// Lightness to paint `lum` with under the current window theme.
+pub fn shade(lum: Lum) -> f32 {
+    if LIGHT.with(Cell::get) {
+        1.0 - 0.97 * lum.0
+    } else {
+        lum.0
     }
 }
 
@@ -94,6 +114,15 @@ mod tests {
         let red = resolve(Color::Named(NamedColor::Red), true, &colors);
         let green = resolve(Color::Named(NamedColor::Green), true, &colors);
         assert!((red.0 - green.0).abs() > 0.15);
+    }
+
+    #[test]
+    fn light_mirrors_levels_and_keeps_their_order() {
+        set_light(true);
+        assert!(shade(FOREGROUND) < 0.2 && shade(BACKGROUND) > 0.9);
+        assert!(shade(Lum(0.3)) > shade(Lum(0.6)));
+        set_light(false);
+        assert_eq!(shade(FOREGROUND), FOREGROUND.0);
     }
 
     #[test]

@@ -5,7 +5,7 @@
 use gpui::prelude::*;
 use gpui::{
     ClickEvent, Context, Div, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent,
-    MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window, div, hsla, px,
+    MouseDownEvent, Pixels, Point, SharedString, Stateful, Subscription, Window, div, px,
 };
 use hrn_desk_core::ops::{
     MuxOp, TransportChoice, interrupt_op, is_busy, is_prunable, offers_transport, optional,
@@ -19,7 +19,8 @@ use hrn_desk_core::streams;
 use crate::desk::{Backend, Desk, ViewMode, now_ms};
 use crate::input::{InputEvent, TextInput};
 use crate::theme::{
-    ICONS, MONO, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, glass, ink, mono, red, scrim, white,
+    ICONS, MONO, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, fail, glass, ink, mono, on_accent, scrim,
+    tone,
 };
 
 pub const MODAL_CONTEXT: &str = "Modal";
@@ -149,7 +150,7 @@ pub fn icon_button(id: impl Into<SharedString>, glyph: &'static str) -> Stateful
         .rounded(px(6.))
         .text_color(ink(W4))
         .cursor_pointer()
-        .hover(|d| d.bg(white(0.07)).text_color(ink(W1)))
+        .hover(|d| d.bg(tone(0.07)).text_color(ink(W1)))
 }
 
 pub const GLYPH_MORE: &str = "\u{E712}";
@@ -644,12 +645,12 @@ impl Desk {
                 .rounded(px(6.))
                 .text_size(px(12.5))
                 .text_color(if item.danger {
-                    red(0.95)
+                    fail(0.95)
                 } else {
                     ink(if active { W1 } else { W2 })
                 })
-                .when(active, |d| d.bg(white(0.08)))
-                .hover(|d| d.bg(white(0.06)))
+                .when(active, |d| d.bg(tone(0.08)))
+                .hover(|d| d.bg(tone(0.06)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
                     window.focus(&desk.focus);
@@ -1138,8 +1139,8 @@ impl Desk {
                     } else {
                         W5
                     }))
-                    .when(active, |d| d.bg(white(0.1)))
-                    .when(!active, |d| d.hover(|d| d.bg(white(0.05))))
+                    .when(active, |d| d.bg(tone(0.1)))
+                    .when(!active, |d| d.hover(|d| d.bg(tone(0.05))))
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
                         desk.set_modal_driver(driver, cx);
@@ -1160,7 +1161,7 @@ impl Desk {
             // 3 px around 6 px options.
             .rounded(px(9.))
             .border_1()
-            .border_color(white(if focused { 0.24 } else { 0.08 }))
+            .border_color(tone(if focused { 0.24 } else { 0.08 }))
             .children(options)
     }
 
@@ -1219,8 +1220,8 @@ impl Desk {
                             .py(px(6.))
                             .rounded(px(8.))
                             .border_1()
-                            .border_color(white(if focused { 0.24 } else { 0.08 }))
-                            .bg(white(0.03))
+                            .border_color(tone(if focused { 0.24 } else { 0.08 }))
+                            .bg(tone(0.03))
                             .text_size(px(13.))
                             .child(field.input.clone()),
                     )
@@ -1238,13 +1239,13 @@ impl Desk {
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(primary && !danger, |d| {
-                    d.bg(ink(W1)).text_color(hsla(0., 0., 0.04, 1.))
+                    d.bg(ink(W1)).text_color(on_accent())
                 })
                 .when(primary && danger, |d| {
-                    d.bg(red(0.9)).text_color(hsla(0., 0., 0.04, 1.))
+                    d.bg(fail(0.9)).text_color(on_accent())
                 })
                 .when(!primary, |d| {
-                    d.text_color(ink(W2)).hover(|d| d.bg(white(0.06)))
+                    d.text_color(ink(W2)).hover(|d| d.bg(tone(0.06)))
                 })
                 .child(label)
         };
@@ -1323,7 +1324,7 @@ impl Desk {
                             |d| d.child(self.advanced_block(modal, cx)),
                         )
                         .when_some(modal.error.clone(), |d, err| {
-                            d.child(div().text_size(px(12.)).text_color(red(0.95)).child(err))
+                            d.child(div().text_size(px(12.)).text_color(fail(0.95)).child(err))
                         })
                         .child(
                             div()

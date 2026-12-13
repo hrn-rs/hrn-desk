@@ -23,8 +23,9 @@ use gpui::{
 };
 
 use crate::desk::{Desk, Options, Smoke};
+use hrn_desk_core::settings::ThemeChoice;
 
-const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--select TAB] [--view feed|terminal] \
+const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--theme dark|light|system] [--select TAB] [--view feed|terminal] \
 [--addr HOST:PORT] [--run-file PATH] [--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] \
 [--hidden] [--version]";
 
@@ -50,6 +51,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         view: None,
         addr: None,
         run_file: None,
+        theme: None,
     };
     let mut window = None;
     let mut no_activate = false;
@@ -63,6 +65,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             "--mock" => opts.mock = true,
             "--read-only" => opts.read_only = true,
             "--no-blur" => opts.blur = false,
+            "--theme" => {
+                let raw = value("--theme")?;
+                opts.theme =
+                    Some(ThemeChoice::parse(&raw).ok_or_else(|| {
+                        format!("--theme expects dark, light or system, got {raw}")
+                    })?);
+            }
             "--select" => opts.select = Some(value("--select")?),
             "--view" => {
                 opts.view = Some(match value("--view")?.as_str() {

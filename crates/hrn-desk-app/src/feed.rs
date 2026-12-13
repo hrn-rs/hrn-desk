@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, Hsla, SharedString, Stateful,
-    StyledText, TextRun, Window, div, font, hsla, px,
+    StyledText, TextRun, Window, div, font, px,
 };
 use std::sync::Arc;
 
@@ -21,7 +21,7 @@ use crate::desk::Desk;
 use crate::diff::{self, LineKind};
 use crate::markdown;
 use crate::theme::{
-    ICONS, MONO, STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, green, ink, mono, red, white,
+    ICONS, MONO, STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, code_bg, fail, ink, mono, ok, tone,
 };
 
 /// Expansion key: (turn, step, item). Steps use `usize::MAX` for the prompt row.
@@ -340,7 +340,7 @@ fn pending_mark() -> Div {
         .size(px(7.))
         .rounded_full()
         .border_1()
-        .border_color(white(0.45))
+        .border_color(tone(0.45))
         .flex_shrink_0()
 }
 
@@ -350,11 +350,11 @@ fn status_mark(done: bool, error: bool, pulse: f32) -> Div {
         return div()
             .size(px(7.))
             .rounded_full()
-            .bg(hsla(0., 0., 1., 0.35 + 0.6 * pulse))
+            .bg(tone(0.35 + 0.6 * pulse))
             .flex_shrink_0();
     }
     if error {
-        icon("\u{E711}", 10., W1).text_color(red(0.9))
+        icon("\u{E711}", 10., W1).text_color(fail(0.9))
     } else {
         icon("\u{E73E}", 10., W4)
     }
@@ -487,13 +487,13 @@ impl Desk {
                 .flex()
                 .items_center()
                 .gap(px(10.))
-                .child(div().flex_1().h(px(1.)).bg(white(0.06)))
+                .child(div().flex_1().h(px(1.)).bg(tone(0.06)))
                 .child(mono(10.5, W5).child(if turn.attachments > 0 {
                     format!("{} attachment(s) \u{00B7} {when}", turn.attachments)
                 } else {
                     format!("continued \u{00B7} {when}")
                 }))
-                .child(div().flex_1().h(px(1.)).bg(white(0.06)));
+                .child(div().flex_1().h(px(1.)).bg(tone(0.06)));
         }
 
         if let Some((kind, glyph, summary, rest)) = system_prompt(text) {
@@ -513,7 +513,7 @@ impl Desk {
                             .h(px(26.))
                             .px(px(10.))
                             .rounded(px(8.))
-                            .hover(|d| d.bg(white(0.035)))
+                            .hover(|d| d.bg(tone(0.035)))
                             .child(icon(glyph, 11., W4))
                             .child(mono(11., W4).flex_shrink_0().child(kind))
                             .child(
@@ -582,9 +582,9 @@ impl Desk {
                     .px(px(16.))
                     .py(px(12.))
                     .rounded(px(14.))
-                    .bg(white(0.05))
+                    .bg(tone(0.05))
                     .border_1()
-                    .border_color(white(0.07))
+                    .border_color(tone(0.07))
                     .flex()
                     .flex_col()
                     .gap(px(6.))
@@ -656,9 +656,9 @@ impl Desk {
                 .rounded(px(6.))
                 .text_size(px(11.5))
                 .text_color(ink(if strong { W1 } else { W3 }))
-                .when(strong, |d| d.bg(white(0.08)))
+                .when(strong, |d| d.bg(tone(0.08)))
                 .cursor_pointer()
-                .hover(|d| d.bg(white(0.12)).text_color(ink(W1)))
+                .hover(|d| d.bg(tone(0.12)).text_color(ink(W1)))
                 .child(label)
         };
         let id = p.id.clone();
@@ -704,14 +704,15 @@ impl Desk {
                     .items_center()
                     .gap(px(8.))
                     .px(px(2.))
-                    .child(icon("\u{E823}", 10., level).when(live, |d| {
-                        d.text_color(hsla(0., 0., W1, 0.45 + 0.55 * pulse))
-                    }))
+                    .child(
+                        icon("\u{E823}", 10., level)
+                            .when(live, |d| d.text_color(ink(W1).opacity(0.45 + 0.55 * pulse))),
+                    )
                     .child(
                         div()
                             .text_size(px(12.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(if failed { red(0.95) } else { ink(level) })
+                            .text_color(if failed { fail(0.95) } else { ink(level) })
                             .child(word),
                     )
                     .child(mono(10.5, W5).flex_1().min_w(px(0.)).truncate().child(note))
@@ -725,8 +726,8 @@ impl Desk {
                     .py(px(10.))
                     .rounded(px(14.))
                     .border_1()
-                    .border_color(if failed { red(0.3) } else { white(0.1) })
-                    .bg(white(0.025))
+                    .border_color(if failed { fail(0.3) } else { tone(0.1) })
+                    .bg(tone(0.025))
                     .text_size(px(14.))
                     .line_height(px(22.))
                     .text_color(ink(W2))
@@ -749,12 +750,12 @@ impl Desk {
                 div()
                     .size(px(7.))
                     .rounded_full()
-                    .bg(hsla(0., 0., 1., 0.3 + 0.65 * pulse)),
+                    .bg(tone(0.3 + 0.65 * pulse)),
             )
             .child(
                 div()
                     .text_size(px(12.5))
-                    .text_color(hsla(0., 0., W2, 0.6 + 0.4 * pulse))
+                    .text_color(ink(W2).opacity(0.6 + 0.4 * pulse))
                     .child("Working"),
             )
             .child(mono(10.5, W5).child(elapsed))
@@ -999,7 +1000,7 @@ impl Desk {
                                 .ml(px(18.))
                                 .pl(px(12.))
                                 .border_l_1()
-                                .border_color(white(0.08))
+                                .border_color(tone(0.08))
                                 .flex()
                                 .flex_col()
                                 .children(
@@ -1053,13 +1054,12 @@ impl Desk {
                     .rounded(px(6.))
                     .when(has_text, |d| {
                         d.cursor_pointer()
-                            .hover(|d| d.bg(white(0.03)))
+                            .hover(|d| d.bg(tone(0.03)))
                             .on_click(self.toggler(key, cx))
                     })
                     .child(
-                        icon("\u{E945}", 10., if live { W2 } else { W4 }).when(live, |d| {
-                            d.text_color(hsla(0., 0., W1, 0.45 + 0.55 * pulse))
-                        }),
+                        icon("\u{E945}", 10., if live { W2 } else { W4 })
+                            .when(live, |d| d.text_color(ink(W1).opacity(0.45 + 0.55 * pulse))),
                     )
                     .child(
                         div()
@@ -1090,7 +1090,7 @@ impl Desk {
                         .pl(px(14.))
                         .py(px(2.))
                         .border_l_2()
-                        .border_color(white(0.07))
+                        .border_color(tone(0.07))
                         .text_size(px(13.))
                         .line_height(px(21.))
                         .text_color(ink(W4))
@@ -1216,9 +1216,9 @@ impl Desk {
             .rounded(px(9.))
             .when(!nested, |d| {
                 d.border_1()
-                    .border_color(white(if open { 0.08 } else { 0.05 }))
+                    .border_color(tone(if open { 0.08 } else { 0.05 }))
             })
-            .when(open, |d| d.bg(white(0.025)))
+            .when(open, |d| d.bg(tone(0.025)))
             .overflow_hidden()
             .child(
                 hit(format!("tool-h-{}-{}-{}", key.0, key.1, key.2))
@@ -1230,7 +1230,7 @@ impl Desk {
                     .when(has_output, |d| {
                         d.cursor_pointer().on_click(self.toggler(key, cx))
                     })
-                    .hover(|d| d.bg(white(0.035)))
+                    .hover(|d| d.bg(tone(0.035)))
                     .child(icon(kind.glyph(), 11.5, W3).w(px(14.)))
                     .child(
                         div()
@@ -1256,8 +1256,8 @@ impl Desk {
                                 .flex_shrink_0()
                                 .px(px(6.))
                                 .rounded(px(5.))
-                                .bg(red(0.16))
-                                .text_color(red(0.95))
+                                .bg(fail(0.16))
+                                .text_color(fail(0.95))
                                 .child(e),
                         )
                     })
@@ -1303,7 +1303,7 @@ impl Desk {
                                     .px(px(12.))
                                     .py(px(8.))
                                     .rounded(px(8.))
-                                    .bg(hsla(0., 0., 0., 0.3))
+                                    .bg(code_bg())
                                     .flex()
                                     .flex_col()
                                     .overflow_hidden()
@@ -1394,7 +1394,7 @@ impl Desk {
             .flex_col()
             .rounded(px(9.))
             .border_1()
-            .border_color(white(if open { 0.08 } else { 0.05 }))
+            .border_color(tone(if open { 0.08 } else { 0.05 }))
             .overflow_hidden()
             .child(
                 hit(format!("group-h-{ti}-{si}-{}", run[0].0))
@@ -1404,7 +1404,7 @@ impl Desk {
                     .h(px(32.))
                     .px(px(12.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(white(0.035)))
+                    .hover(|d| d.bg(tone(0.035)))
                     .on_click(self.toggler(key, cx))
                     .child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 9., W4).w(px(14.)))
                     .child(
@@ -1438,7 +1438,7 @@ impl Desk {
                 .flex()
                 .flex_col()
                 .border_t_1()
-                .border_color(white(0.05))
+                .border_color(tone(0.05))
                 .py(px(2.));
             for (ii, tool) in run {
                 rows = rows.child(self.tool_row((ti, si, *ii), tool, true, cx));
@@ -1483,9 +1483,9 @@ impl Desk {
         };
         let line_bg = |kind: LineKind| -> Hsla {
             match kind {
-                LineKind::Added => green(0.085),
-                LineKind::Removed => red(0.085),
-                _ => hsla(0., 0., 0., 0.),
+                LineKind::Added => ok(0.085),
+                LineKind::Removed => fail(0.085),
+                _ => tone(0.),
             }
         };
         let target = path.to_owned();
@@ -1498,7 +1498,7 @@ impl Desk {
                     .h(px(34.))
                     .px(px(12.))
                     .border_b_1()
-                    .border_color(white(0.05))
+                    .border_color(tone(0.05))
                     .child(icon("\u{E70F}", 11.5, W3).w(px(14.)))
                     .child(
                         div()
@@ -1526,12 +1526,12 @@ impl Desk {
                     )
                     .child(
                         mono(11., W1)
-                            .text_color(green(0.95))
+                            .text_color(ok(0.95))
                             .child(format!("+{added}")),
                     )
                     .child(
                         mono(11., W1)
-                            .text_color(red(0.95))
+                            .text_color(fail(0.95))
                             .child(format!("\u{2212}{removed}")),
                     )
                     .when(!state_word.is_empty(), |d| {
@@ -1577,9 +1577,9 @@ impl Desk {
                         .flex()
                         .items_center()
                         .border_t_1()
-                        .border_color(white(0.05))
+                        .border_color(tone(0.05))
                         .cursor_pointer()
-                        .hover(|d| d.bg(white(0.03)))
+                        .hover(|d| d.bg(tone(0.03)))
                         .on_click(self.toggler(key, cx))
                         .child(
                             div()
@@ -1647,8 +1647,8 @@ impl Desk {
                     mono(10.5, W2)
                         .px(px(6.))
                         .rounded(px(5.))
-                        .bg(white(0.06))
-                        .hover(|d| d.bg(white(0.1)))
+                        .bg(tone(0.06))
+                        .hover(|d| d.bg(tone(0.1)))
                         .cursor_pointer()
                         .child(label),
                 )
@@ -1742,8 +1742,8 @@ fn card() -> Div {
         .flex_col()
         .rounded(px(10.))
         .border_1()
-        .border_color(white(0.07))
-        .bg(white(0.02))
+        .border_color(tone(0.07))
+        .bg(tone(0.02))
         .overflow_hidden()
 }
 
@@ -1755,11 +1755,11 @@ fn diagnostic(message: &str, error: bool) -> Div {
         .px(px(12.))
         .py(px(8.))
         .rounded(px(9.))
-        .bg(if error { red(0.1) } else { white(0.03) })
+        .bg(if error { fail(0.1) } else { tone(0.03) })
         .border_1()
-        .border_color(if error { red(0.22) } else { white(0.06) })
+        .border_color(if error { fail(0.22) } else { tone(0.06) })
         .child(icon("\u{E7BA}", 11., W1).mt(px(2.)).text_color(if error {
-            red(0.95)
+            fail(0.95)
         } else {
             ink(W3)
         }))

@@ -119,7 +119,8 @@ Ctrl+, opens Settings:
   and sub-director driver and model, notifications. Fleet values go through the daemon
   (`PUT /v1/mux/config`); the approval mode is written to `[tools] approval_mode` of the hrn
   config, keeping comments and a `.bak` copy.
-- Appearance: glass tint and gradient strength, saved to `%APPDATA%\hrn-desk\prefs.toml`.
+- Appearance: Dark, Light or System theme (System follows the Windows app theme), glass tint
+  and gradient strength, saved to `%APPDATA%\hrn-desk\prefs.toml`.
 - Connection: daemon address, version, protocol, capabilities, hrn binary and config paths.
 
 ## Window
@@ -173,6 +174,7 @@ target\release\hrn-desk.exe --mock          # offline demo fleet, writes only to
 | `--no-activate` | open behind the foreground window without taking focus |
 | `--hidden` | never show the window (implies `--no-activate`); for headless checks with `GPUI_FRAME_DUMP` |
 | `--no-blur` | start with blur off |
+| `--theme dark\|light\|system` | theme for this run, overriding the saved one |
 | `--select TAB` | select a tab by id or title fragment |
 | `--view feed\|terminal` | initial view of the selected tab |
 | `--window X,Y,W,H` | window bounds |

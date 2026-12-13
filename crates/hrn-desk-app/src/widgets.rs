@@ -6,11 +6,11 @@ use std::rc::Rc;
 use gpui::prelude::*;
 use gpui::{
     BoxShadow, ClickEvent, Context, Div, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    SharedString, Stateful, Window, div, hsla, point, px, relative,
+    SharedString, Stateful, Window, div, point, px, relative,
 };
 
 use crate::desk::Desk;
-use crate::theme::{W1, W2, W3, W4, W5, ink, white};
+use crate::theme::{W1, W2, W3, W4, W5, elevated, ink, on_accent, shadow, tone};
 
 type Pick = Rc<dyn Fn(&mut Desk, usize, &mut Window, &mut Context<Desk>)>;
 
@@ -62,10 +62,10 @@ pub fn segmented(
                 (false, true) => W3,
                 (false, false) => W5,
             }))
-            .when(seg.active, |d| d.bg(white(0.1)))
+            .when(seg.active, |d| d.bg(tone(0.1)))
             .when(!seg.active && seg.enabled, |d| {
                 d.cursor_pointer()
-                    .hover(|d| d.bg(white(0.05)).text_color(ink(W2)))
+                    .hover(|d| d.bg(tone(0.05)).text_color(ink(W2)))
             })
             .when(seg.enabled, |d| {
                 d.on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
@@ -82,7 +82,7 @@ pub fn segmented(
         // 3 px around 6 px segments.
         .rounded(px(9.))
         .border_1()
-        .border_color(white(0.08))
+        .border_color(tone(0.08))
         .children(options)
 }
 
@@ -94,11 +94,10 @@ pub fn switch(
     on_flip: impl Fn(&mut Desk, &mut Window, &mut Context<Desk>) + 'static,
     cx: &mut Context<Desk>,
 ) -> Stateful<Div> {
-    let knob = div().size(px(14.)).rounded_full().bg(if on {
-        hsla(0., 0., 0.06, 1.)
-    } else {
-        white(0.62)
-    });
+    let knob = div()
+        .size(px(14.))
+        .rounded_full()
+        .bg(if on { on_accent() } else { tone(0.62) });
     div()
         .id(id)
         .flex()
@@ -126,7 +125,7 @@ pub fn switch(
                 .flex()
                 .items_center()
                 .when(on, |d| d.justify_end().bg(ink(W1)))
-                .when(!on, |d| d.bg(white(0.1)))
+                .when(!on, |d| d.bg(tone(0.1)))
                 .rounded_full()
                 .child(knob),
         )
@@ -184,7 +183,7 @@ pub fn slider(
                 .top(px(9.))
                 .h(px(4.))
                 .rounded_full()
-                .bg(white(0.1))
+                .bg(tone(0.1))
                 .child(
                     div()
                         .h_full()
@@ -209,7 +208,7 @@ pub fn slider(
                         .rounded_full()
                         .bg(ink(W1))
                         .shadow(vec![BoxShadow {
-                            color: hsla(0., 0., 0., 0.45),
+                            color: shadow(),
                             offset: point(px(0.), px(1.)),
                             blur_radius: px(4.),
                             spread_radius: px(0.),
@@ -226,8 +225,8 @@ pub fn field_box(focused: bool) -> Div {
         .py(px(5.))
         .rounded(px(8.))
         .border_1()
-        .border_color(white(if focused { 0.24 } else { 0.08 }))
-        .bg(white(0.03))
+        .border_color(tone(if focused { 0.24 } else { 0.08 }))
+        .bg(tone(0.03))
         .text_size(px(13.))
 }
 
@@ -246,8 +245,8 @@ impl gpui::Render for Tip {
             .py(px(4.))
             .rounded(px(6.))
             .border_1()
-            .border_color(white(0.1))
-            .bg(hsla(228. / 360., 0.16, 0.1, 0.98))
+            .border_color(tone(0.1))
+            .bg(elevated())
             .font_family(crate::theme::SANS)
             .text_size(px(12.))
             .text_color(ink(W2))

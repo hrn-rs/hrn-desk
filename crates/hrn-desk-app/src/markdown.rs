@@ -6,10 +6,10 @@ use std::ops::Range;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, App, ClipboardItem, Div, ElementId, Font, FontStyle, FontWeight, InteractiveText,
-    SharedString, StyledText, TextRun, UnderlineStyle, div, font, hsla, px,
+    SharedString, StyledText, TextRun, UnderlineStyle, div, font, px,
 };
 
-use crate::theme::{ICONS, MONO, SANS, W1, W2, W3, W4, W5, ink, mono, white};
+use crate::theme::{ICONS, MONO, SANS, W1, W2, W3, W4, W5, code_bg, ink, mono, tone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanStyle {
@@ -401,10 +401,10 @@ fn styled(
             len: span.text.len(),
             font,
             color,
-            background_color: span.style.code.then(|| white(0.07)),
+            background_color: span.style.code.then(|| tone(0.07)),
             underline: span.link.as_ref().map(|_| UnderlineStyle {
                 thickness: px(1.),
-                color: Some(white(0.28)),
+                color: Some(tone(0.28)),
                 wavy: false,
             }),
             strikethrough: None,
@@ -516,7 +516,7 @@ pub fn render(id: &str, text: &str) -> AnyElement {
                     div()
                         .pl(px(14.))
                         .border_l_2()
-                        .border_color(white(0.16))
+                        .border_color(tone(0.16))
                         .text_size(px(BODY_SIZE))
                         .line_height(px(BODY_LINE))
                         .child(render_spans(bid(""), &spans, W3, FontWeight::NORMAL)),
@@ -524,7 +524,7 @@ pub fn render(id: &str, text: &str) -> AnyElement {
             }
             Block::Code { lang, text } => col = col.child(code_block(bid("-code"), &lang, &text)),
             Block::Table(rows) => col = col.child(table(&bid(""), rows)),
-            Block::Rule => col = col.child(div().h(px(1.)).bg(white(0.08)).my(px(4.))),
+            Block::Rule => col = col.child(div().h(px(1.)).bg(tone(0.08)).my(px(4.))),
         }
     }
     if let Some(list) = list_run {
@@ -540,13 +540,13 @@ fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>) -> Div {
         .flex_col()
         .rounded(px(10.))
         .border_1()
-        .border_color(white(0.07))
+        .border_color(tone(0.07))
         .overflow_hidden();
     for (ri, row) in rows.into_iter().enumerate() {
         let mut line = div()
             .flex()
-            .when(ri == 0, |d| d.bg(white(0.04)))
-            .when(ri > 0, |d| d.border_t_1().border_color(white(0.05)));
+            .when(ri == 0, |d| d.bg(tone(0.04)))
+            .when(ri > 0, |d| d.border_t_1().border_color(tone(0.05)));
         for ci in 0..columns {
             let spans = row.get(ci).cloned().unwrap_or_default();
             line = line.child(
@@ -585,8 +585,8 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
         .flex_col()
         .rounded(px(10.))
         .border_1()
-        .border_color(white(0.07))
-        .bg(hsla(0., 0., 0., 0.3))
+        .border_color(tone(0.07))
+        .bg(code_bg())
         .overflow_hidden()
         .child(
             div()
@@ -597,7 +597,7 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
                 .pl(px(12.))
                 .pr(px(4.))
                 .border_b_1()
-                .border_color(white(0.05))
+                .border_color(tone(0.05))
                 .child(mono(10.5, W4).child(if lang.is_empty() {
                     "text".to_owned()
                 } else {
@@ -614,7 +614,7 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
                         .rounded(px(6.))
                         .cursor_pointer()
                         .text_color(ink(W4))
-                        .hover(|d| d.bg(white(0.07)).text_color(ink(W1)))
+                        .hover(|d| d.bg(tone(0.07)).text_color(ink(W1)))
                         .on_click(move |_, _, cx| {
                             cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
                         })

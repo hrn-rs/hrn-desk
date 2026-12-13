@@ -8,21 +8,21 @@ use std::path::PathBuf;
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
-    ScrollHandle, SharedString, Subscription, Window, div, hsla, px,
+    ScrollHandle, SharedString, Subscription, Window, div, px,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::autostart::{INSTALL_UNIX, INSTALL_WINDOWS, StartError};
 use hrn_desk_core::protocol::{AgentDriverKind, MuxConfigDto};
 use hrn_desk_core::settings::{
     APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField, TINT_RANGE,
-    ToolCards, approval_mode, check_model, read_approval_mode, write_approval_mode,
+    ThemeChoice, ToolCards, approval_mode, check_model, read_approval_mode, write_approval_mode,
 };
 use hrn_desk_core::streams::CoreMsg;
 
 use crate::controls::GLYPH_CLOSE;
 use crate::desk::{Backend, DaemonStart, Desk};
 use crate::input::{InputEvent, TextInput};
-use crate::theme::{MONO, W1, W2, W3, W4, W5, chip, ink, mono, red, white};
+use crate::theme::{MONO, W1, W2, W3, W4, W5, chip, fail, ink, mono, on_accent, tone};
 use crate::widgets::{Segment, field_box, segmented, slider, switch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -481,9 +481,9 @@ impl Desk {
                     .rounded(px(8.))
                     .text_size(px(13.))
                     .text_color(ink(if active { W1 } else { W3 }))
-                    .when(active, |d| d.bg(white(0.065)))
+                    .when(active, |d| d.bg(tone(0.065)))
                     .when(!active, |d| {
-                        d.hover(|d| d.bg(white(0.035)).text_color(ink(W2)))
+                        d.hover(|d| d.bg(tone(0.035)).text_color(ink(W2)))
                     })
                     .cursor_pointer()
                     .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
@@ -590,7 +590,7 @@ impl Desk {
             .gap(px(8.))
             .py(px(12.))
             .border_t_1()
-            .border_color(white(0.06))
+            .border_color(tone(0.06))
             .child(
                 div()
                     .flex_1()
@@ -894,6 +894,25 @@ impl Desk {
         let window = group("Window")
             .child(
                 row(
+                    "Theme",
+                    Some("System follows the Windows app theme."),
+                )
+                .child(segmented(
+                    "set-theme",
+                    ThemeChoice::ALL
+                        .iter()
+                        .map(|m| Segment::new(m.label(), *m == self.prefs.theme))
+                        .collect(),
+                    |desk, i, window, cx| {
+                        desk.prefs.theme = ThemeChoice::ALL[i];
+                        desk.save_prefs(cx);
+                        window.refresh();
+                    },
+                    cx,
+                )),
+            )
+            .child(
+                row(
                     "Glass tint",
                     Some("How much of the desktop shows through when Windows blurs behind the window."),
                 )
@@ -986,7 +1005,7 @@ impl Desk {
                     .flex()
                     .items_center()
                     .gap(px(10.))
-                    .child(div().size(px(7.)).rounded_full().bg(white(0.6)))
+                    .child(div().size(px(7.)).rounded_full().bg(tone(0.6)))
                     .child(mono(12., W2).child(format!("Starting hrn daemon: {step}"))),
             ),
             DaemonStart::Failed(StartError::NoBinary) => {
@@ -1008,7 +1027,7 @@ impl Desk {
                                         .px(px(10.))
                                         .py(px(6.))
                                         .rounded(px(7.))
-                                        .bg(white(0.05))
+                                        .bg(tone(0.05))
                                         .child(cmd),
                                 )
                                 .child(
@@ -1251,7 +1270,7 @@ pub(crate) fn note(text: &'static str) -> Div {
 }
 
 pub(crate) fn error_line(text: String) -> Div {
-    div().text_size(px(12.)).text_color(red(0.95)).child(text)
+    div().text_size(px(12.)).text_color(fail(0.95)).child(text)
 }
 
 pub(crate) fn button(
@@ -1271,17 +1290,17 @@ pub(crate) fn button(
         .font_weight(FontWeight::MEDIUM)
         .when(primary && enabled, |d| {
             d.bg(ink(W1))
-                .text_color(hsla(0., 0., 0.04, 1.))
+                .text_color(on_accent())
                 .cursor_pointer()
                 .hover(|d| d.bg(ink(1.)))
         })
         .when(primary && !enabled, |d| {
-            d.bg(white(0.08)).text_color(ink(W4))
+            d.bg(tone(0.08)).text_color(ink(W4))
         })
         .when(!primary, |d| {
             d.text_color(ink(W2))
                 .cursor_pointer()
-                .hover(|d| d.bg(white(0.06)))
+                .hover(|d| d.bg(tone(0.06)))
         })
         .child(label)
 }

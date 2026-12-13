@@ -18,7 +18,7 @@ use hrn_desk_core::streams::{CoreMsg, RemoteMsg};
 
 use crate::desk::{Backend, Desk, now_ms};
 use crate::settings::{SettingsState, button, error_line, group, info, note, row};
-use crate::theme::{W1, W2, W3, W4, W5, chip, green, ink, mono, red, white};
+use crate::theme::{ICONS, W1, W2, W3, W4, W5, chip, fail, ink, mono, ok, tone, warn, warn_ink};
 use crate::widgets::{Segment, field_box, segmented, switch, tip};
 
 #[derive(Default)]
@@ -234,9 +234,9 @@ impl Desk {
                 .px(px(7.))
                 .rounded(px(5.))
                 .border_1()
-                .border_color(white(0.07))
+                .border_color(tone(0.07))
                 .cursor_pointer()
-                .hover(|d| d.text_color(ink(W2)).bg(white(0.05)))
+                .hover(|d| d.text_color(ink(W2)).bg(tone(0.05)))
                 .tooltip(tip(format!(
                     "{n} phone{} paired \u{00B7} Settings, Remote",
                     if n == 1 { "" } else { "s" }
@@ -244,7 +244,7 @@ impl Desk {
                 .on_click(cx.listener(|desk, _: &ClickEvent, window, cx| {
                     desk.open_settings(crate::settings::Section::Remote, window, cx);
                 }))
-                .child(div().size(px(6.)).rounded_full().bg(green(0.9)))
+                .child(div().size(px(6.)).rounded_full().bg(ok(0.9)))
                 .child(format!("{n} phone{}", if n == 1 { "" } else { "s" })),
         )
     }
@@ -359,13 +359,13 @@ impl Desk {
                     .px(px(10.))
                     .py(px(8.))
                     .rounded(px(8.))
-                    .bg(hsla(40. / 360., 0.55, 0.62, 0.08))
+                    .bg(warn(0.08))
                     .border_1()
-                    .border_color(hsla(40. / 360., 0.55, 0.62, 0.3))
+                    .border_color(warn(0.3))
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(hsla(40. / 360., 0.55, 0.72, 1.))
+                            .text_color(warn_ink())
                             .child(w),
                     )
             }))
@@ -416,7 +416,8 @@ impl Desk {
                             },
                         )),
                     ),
-                );
+                )
+                .child(phone_app(cx));
         };
         let left = pairing.expires_ms.saturating_sub(now_ms()) / 1000;
         let url = pairing.url.clone();
@@ -450,7 +451,7 @@ impl Desk {
                                 .px(px(10.))
                                 .py(px(6.))
                                 .rounded(px(7.))
-                                .bg(white(0.05))
+                                .bg(tone(0.05))
                                 .child(short_link(&pairing.url)),
                         )
                         .child(
@@ -477,7 +478,8 @@ impl Desk {
                                         cx.notify();
                                     }),
                                 )),
-                        ),
+                        )
+                        .child(phone_app(cx)),
                 ),
         )
     }
@@ -533,7 +535,7 @@ impl Desk {
                             false,
                             !read_only,
                         )
-                        .text_color(red(0.95))
+                        .text_color(fail(0.95))
                         .on_click(cx.listener(
                             move |desk, _: &ClickEvent, _, cx| {
                                 desk.revoke(Some(id.clone()), cx);
@@ -550,7 +552,7 @@ impl Desk {
                     false,
                     !read_only,
                 )
-                .text_color(red(0.95))
+                .text_color(fail(0.95))
                 .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| desk.revoke(None, cx))),
             ),
         )
@@ -558,6 +560,45 @@ impl Desk {
 }
 
 /// `http://100.64.0.7:4100/#pair=<code>` with the code shortened; the full link is in Copy.
+pub const MOBILE_RELEASES: &str = "https://github.com/hrn-rs/hrn-mobile/releases/latest";
+
+/// Where to get the phone app: the Android build, and the iPhone home-screen route.
+fn phone_app(cx: &mut Context<Desk>) -> Div {
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(
+            div()
+                .id("remote-android-app")
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .min_h(px(28.))
+                .cursor_pointer()
+                .text_size(px(12.5))
+                .text_color(ink(W1))
+                .hover(|s| s.underline())
+                .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
+                    cx.open_url(MOBILE_RELEASES);
+                }))
+                .child("Download Android app")
+                .child(
+                    div()
+                        .font_family(ICONS)
+                        .text_size(px(10.))
+                        .text_color(ink(W3))
+                        .child("\u{E8A7}"),
+                ),
+        )
+        .child(
+            div()
+                .text_size(px(12.))
+                .text_color(ink(W4))
+                .child("iPhone: open the link in Safari, Share, Add to Home Screen"),
+        )
+}
+
 fn short_link(url: &str) -> String {
     match url.split_once("#pair=") {
         Some((base, code)) if code.len() > 10 => format!("{base}#pair={}\u{2026}", &code[..6]),

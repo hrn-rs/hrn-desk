@@ -39,7 +39,7 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 fn gray(lum: Lum, alpha: f32) -> Hsla {
-    hsla(0., 0., lum.0, alpha)
+    hsla(0., 0., palette::shade(lum), alpha)
 }
 
 pub enum TermSource {

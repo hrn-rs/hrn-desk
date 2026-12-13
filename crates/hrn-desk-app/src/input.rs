@@ -13,7 +13,7 @@ use gpui::{
     UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
 };
 
-use crate::theme::{W1, W4, ink, white};
+use crate::theme::{W1, W4, ink, tone};
 
 /// Height of one wrapped input line.
 pub const LINE_H: f32 = 22.;
@@ -408,7 +408,7 @@ impl Render for TextInput {
             let runs = vec![
                 text_style.to_run(selection.start),
                 TextRun {
-                    background_color: Some(white(0.22)),
+                    background_color: Some(tone(0.22)),
                     ..text_style.to_run(selection.len())
                 },
                 text_style.to_run(self.text.len() - selection.end),
