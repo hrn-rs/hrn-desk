@@ -16,6 +16,18 @@ use crate::store::Turn;
 use crate::transcript::TranscriptTail;
 
 #[derive(Clone, Debug)]
+pub enum RemoteMsg {
+    Status(Result<crate::remote::RemoteStatusDto, String>),
+    Devices(Result<Vec<crate::remote::DeviceInfo>, String>),
+    Pairing(Result<crate::remote::PairingDto, String>),
+    /// A revoke or config change finished; `None` on success.
+    Done {
+        label: String,
+        error: Option<String>,
+    },
+}
+
+#[derive(Clone, Debug)]
 pub enum CoreMsg {
     Connected {
         addr: String,
@@ -38,6 +50,8 @@ pub enum CoreMsg {
         config: Option<Box<serde_json::Value>>,
         error: Option<String>,
     },
+    /// Answer to a `/v1/remote*` call made for Settings -> Remote.
+    Remote(RemoteMsg),
     TabEvents {
         tab_id: String,
         events: Vec<TabEventEnvelope>,

@@ -14,6 +14,10 @@ use crate::protocol::{
     TabApproveRequest, TabAskAnswerRequest, TabCommand, TabDto, TabTransport, WorkspaceDto,
     is_valid_artifact_id,
 };
+use crate::remote::{
+    CreatePairingRequest, DeviceInfo, PairingDto, RemoteConfigDto, RemoteRole, RemoteStatusDto,
+    RevokeAllResponse,
+};
 
 #[derive(Debug)]
 pub enum ClientError {
@@ -289,6 +293,63 @@ impl Client {
             &SwitchTransportRequest { transport, force },
         )
     }
+
+    /// Sends `body` and decodes the answer. Mutating, so a read-only client refuses it.
+    fn send_json<T: DeserializeOwned>(
+        &self,
+        what: &'static str,
+        method: &str,
+        path: &str,
+        body: &impl Serialize,
+    ) -> Result<T, ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly(what));
+        }
+        let body = serde_json::to_vec(body).map_err(|e| ClientError::Decode(e.to_string()))?;
+        let ep = self.endpoint()?;
+        let resp = http::request(&ep.addr, &ep.token, method, path, Some(&body))?;
+        serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
+    }
+
+    pub fn remote(&self) -> Result<RemoteStatusDto, ClientError> {
+        self.get("/v1/remote")
+    }
+
+    pub fn put_remote_config(
+        &self,
+        config: &RemoteConfigDto,
+    ) -> Result<RemoteStatusDto, ClientError> {
+        self.send_json("phone access", "PUT", "/v1/remote/config", config)
+    }
+
+    pub fn create_pairing(&self, role: RemoteRole) -> Result<PairingDto, ClientError> {
+        let req = CreatePairingRequest {
+            role: Some(role),
+            ttl_secs: None,
+        };
+        self.send_json("pairing code", "POST", "/v1/remote/pairings", &req)
+    }
+
+    pub fn remote_devices(&self) -> Result<Vec<DeviceInfo>, ClientError> {
+        self.get("/v1/remote/devices")
+    }
+
+    pub fn revoke_device(&self, device_id: &str) -> Result<(), ClientError> {
+        self.post(
+            "revoke",
+            &format!("/v1/remote/devices/{device_id}/revoke"),
+            &serde_json::json!({}),
+        )
+    }
+
+    pub fn revoke_all_devices(&self) -> Result<RevokeAllResponse, ClientError> {
+        self.send_json(
+            "revoke",
+            "POST",
+            "/v1/remote/devices/revoke-all",
+            &serde_json::json!({}),
+        )
+    }
 }
 
 #[cfg(test)]
@@ -338,6 +399,18 @@ mod tests {
         assert!(matches!(
             client.mux(&MuxOp::PruneTabs),
             Err(ClientError::ReadOnly("prune exited"))
+        ));
+        assert!(matches!(
+            client.create_pairing(RemoteRole::Control),
+            Err(ClientError::ReadOnly("pairing code"))
+        ));
+        assert!(matches!(
+            client.put_remote_config(&RemoteConfigDto::default()),
+            Err(ClientError::ReadOnly("phone access"))
+        ));
+        assert!(matches!(
+            client.revoke_all_devices(),
+            Err(ClientError::ReadOnly("revoke"))
         ));
     }
 }
