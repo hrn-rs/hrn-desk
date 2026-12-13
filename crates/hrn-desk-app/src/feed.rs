@@ -12,6 +12,7 @@ use hrn_desk_core::client::ArtifactBody;
 use hrn_desk_core::protocol::{
     ArtifactRef, DiagnosticSeverity, DiffState, SubagentStatus, TabStatus, TodoStatus, ToolStatus,
 };
+use hrn_desk_core::settings::ToolCards;
 use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
 
@@ -31,7 +32,9 @@ const COLLAPSED_PROMPT_CHARS: usize = 900;
 const COLLAPSED_PROMPT_LINES: usize = 10;
 const DIFF_PREVIEW_LINES: usize = 14;
 const DIFF_FULL_LINES: usize = 400;
-const TOOL_OUTPUT_LINES: usize = 40;
+const TOOL_PREVIEW_LINES: usize = 10;
+const PREVIEW_SLACK: usize = 2;
+const TOOL_OUTPUT_LINES: usize = 400;
 const ARTIFACT_VIEW_LINES: usize = 1200;
 const DIFF_ARTIFACT_LINES: usize = 2000;
 
@@ -161,6 +164,28 @@ pub fn tool_subject(tool: &ToolCall) -> String {
     let Some(v) = parsed else {
         return first_line(&tool.arguments, 160);
     };
+    let mut subject = first_line(&main_arg(&v), 160);
+    if let (Some(start), Some(end)) = (
+        v.get("StartLine").and_then(serde_json::Value::as_u64),
+        v.get("EndLine").and_then(serde_json::Value::as_u64),
+    ) {
+        subject.push_str(&format!(":{start}-{end}"));
+    }
+    if let Some(server) = v.get("ServerName").and_then(|x| x.as_str()) {
+        subject = format!("{server} \u{00B7} {subject}");
+    }
+    subject
+}
+
+/// The whole main argument, every line of a multi-line command included.
+pub fn tool_command(tool: &ToolCall) -> String {
+    match serde_json::from_str::<serde_json::Value>(&tool.arguments) {
+        Ok(v) => main_arg(&v).trim().to_owned(),
+        Err(_) => tool.arguments.trim().to_owned(),
+    }
+}
+
+fn main_arg(v: &serde_json::Value) -> String {
     const KEYS: &[&str] = &[
         "command",
         "CommandLine",
@@ -183,26 +208,28 @@ pub fn tool_subject(tool: &ToolCall) -> String {
         "TaskId",
         "Message",
     ];
-    let pick = KEYS
-        .iter()
+    KEYS.iter()
         .find_map(|k| v.get(*k).and_then(|x| x.as_str()).map(str::to_owned))
         .or_else(|| {
             v.as_object()?
                 .values()
                 .find_map(|x| x.as_str().map(str::to_owned))
         })
-        .unwrap_or_default();
-    let mut subject = first_line(&pick, 160);
-    if let (Some(start), Some(end)) = (
-        v.get("StartLine").and_then(serde_json::Value::as_u64),
-        v.get("EndLine").and_then(serde_json::Value::as_u64),
-    ) {
-        subject.push_str(&format!(":{start}-{end}"));
+        .unwrap_or_default()
+}
+
+/// Lines `range` of `total` that a tool card shows, and how many it leaves out. Output that
+/// overshoots `limit` by a line or two is shown whole: a "Show all 11 lines" saves nothing.
+pub fn output_window(total: usize, limit: usize, tail: bool) -> (std::ops::Range<usize>, usize) {
+    if total <= limit + PREVIEW_SLACK {
+        return (0..total, 0);
     }
-    if let Some(server) = v.get("ServerName").and_then(|x| x.as_str()) {
-        subject = format!("{server} \u{00B7} {subject}");
+    let hidden = total - limit;
+    if tail {
+        (hidden..total, hidden)
+    } else {
+        (0..limit, hidden)
     }
-    subject
 }
 
 pub fn first_line(text: &str, max: usize) -> String {
@@ -859,7 +886,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let has_text = !text.trim().is_empty();
-        let open = has_text && self.is_open(key, false);
+        let open = has_text && self.is_open(key, self.fold.unwrap_or(self.prefs.full_reasoning));
         let label = if live {
             "Thinking".to_owned()
         } else {
@@ -870,52 +897,49 @@ impl Desk {
             }
         };
         let pulse = self.pulse();
-        let preview = if live || !open {
-            first_line(text, 140)
-        } else {
+        let preview = if open {
             String::new()
+        } else {
+            first_line(text, 140)
         };
-        hit(format!("think-{}-{}-{}", key.0, key.1, key.2))
+        div()
             .flex()
             .flex_col()
-            .gap(px(6.))
-            .when(has_text, |d| {
-                d.cursor_pointer().on_click(self.toggler(key, cx))
-            })
+            .gap(px(4.))
             .child(
-                div()
+                hit(format!("think-{}-{}-{}", key.0, key.1, key.2))
                     .flex()
                     .items_center()
                     .gap(px(8.))
                     .h(px(24.))
+                    .px(px(2.))
+                    .rounded(px(6.))
+                    .when(has_text, |d| {
+                        d.cursor_pointer()
+                            .hover(|d| d.bg(white(0.03)))
+                            .on_click(self.toggler(key, cx))
+                    })
+                    .child(
+                        icon("\u{E945}", 10., if live { W2 } else { W4 }).when(live, |d| {
+                            d.text_color(hsla(0., 0., W1, 0.45 + 0.55 * pulse))
+                        }),
+                    )
                     .child(
                         div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.))
-                            .px(px(9.))
-                            .h(px(22.))
-                            .rounded(px(11.))
-                            .border_1()
-                            .border_color(white(0.07))
-                            .hover(|d| d.bg(white(0.04)))
-                            .child(
-                                icon("\u{E945}", 10., if live { W2 } else { W4 }).when(live, |d| {
-                                    d.text_color(hsla(0., 0., W1, 0.45 + 0.55 * pulse))
-                                }),
-                            )
-                            .child(div().text_size(px(11.5)).text_color(ink(W3)).child(label))
-                            .when(has_text, |d| {
-                                d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
-                            }),
+                            .flex_shrink_0()
+                            .text_size(px(12.))
+                            .text_color(ink(W3))
+                            .child(label),
                     )
+                    .when(has_text, |d| {
+                        d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
+                    })
                     .when(!preview.is_empty(), |d| {
                         d.child(
                             div()
                                 .flex_1()
                                 .min_w(px(0.))
                                 .truncate()
-                                .italic()
                                 .text_size(px(12.))
                                 .text_color(ink(W5))
                                 .child(preview),
@@ -925,18 +949,31 @@ impl Desk {
             .when(open, |d| {
                 d.child(
                     div()
-                        .ml(px(10.))
+                        .ml(px(6.))
                         .pl(px(14.))
-                        .border_l_1()
-                        .border_color(white(0.1))
-                        .text_size(px(12.5))
-                        .line_height(px(20.))
-                        .italic()
+                        .py(px(2.))
+                        .border_l_2()
+                        .border_color(white(0.07))
+                        .text_size(px(13.))
+                        .line_height(px(21.))
                         .text_color(ink(W4))
-                        .child(text.to_owned()),
+                        .child(text.trim().to_owned()),
                 )
             })
             .into_any_element()
+    }
+
+    /// Whether a tool card starts open, before the user toggles it.
+    pub(crate) fn tool_default_open(&self, state: ToolStatus) -> bool {
+        if let Some(all) = self.fold {
+            return all;
+        }
+        match self.prefs.tool_cards {
+            ToolCards::Expanded => state != ToolStatus::Pending,
+            ToolCards::Compact | ToolCards::Collapsed => {
+                matches!(state, ToolStatus::Running | ToolStatus::Error)
+            }
+        }
     }
 
     fn tool_row(
@@ -949,18 +986,27 @@ impl Desk {
         let kind = ToolKind::of_tool(tool);
         let state = tool.state();
         let failed = state == ToolStatus::Error;
-        // Failures open by default so the error is in view.
-        let open = self.is_open(key, failed && !nested);
         let mut subject = tool_subject(tool);
         if subject.is_empty()
             && let Some(title) = &tool.title
         {
             subject = first_line(title, 160);
         }
+        let command = tool_command(tool);
+        let long_command = command.chars().count() > 80 || command.contains('\n');
         let pulse = self.pulse();
-        let has_output = !tool.output.trim().is_empty()
-            || subject.chars().count() > 80
-            || tool.artifact.is_some();
+        let has_output = !tool.output.trim().is_empty() || long_command || tool.artifact.is_some();
+        // A one-line result such as "ok" or "412 lines" says nothing a card would add.
+        let worth_opening = failed
+            || state == ToolStatus::Running
+            || long_command
+            || tool.artifact.is_some()
+            || tool.output.trim().lines().nth(1).is_some();
+        let open = has_output
+            && self.is_open(
+                key,
+                self.tool_default_open(state) && (worth_opening || self.fold == Some(true)),
+            );
         let label = if tool.name.is_empty() {
             kind.label().to_owned()
         } else if kind == ToolKind::Other || kind == ToolKind::Mcp {
@@ -972,28 +1018,61 @@ impl Desk {
         } else {
             kind.label().to_owned()
         };
-        let full = tool.artifact.as_ref().and_then(|a| self.artifact_body(a));
+        let show_all = open && self.full_output.contains(&key);
+        let full = tool
+            .artifact
+            .as_ref()
+            .filter(|_| show_all)
+            .and_then(|a| self.artifact_body(a));
         let exit = tool
             .exit_code
             .filter(|c| *c != 0)
             .map(|c| format!("exit {c}"));
-        let (text, keep) = match &full {
-            Some(body) => (body.text.as_str(), ARTIFACT_VIEW_LINES),
-            None => (tool.output.as_str(), TOOL_OUTPUT_LINES),
-        };
-        let output: Vec<String> = if open {
-            let lines: Vec<&str> = text.lines().collect();
-            let skip = lines.len().saturating_sub(keep);
-            lines[skip..].iter().map(|l| (*l).to_owned()).collect()
+        let text = full
+            .as_ref()
+            .map_or(tool.output.as_str(), |b| b.text.as_str());
+        // Running and failed calls matter at the end of their output; finished ones at the start.
+        let tail = state != ToolStatus::Ok;
+        let (output, hidden_lines, total) = if open {
+            let lines: Vec<&str> = text.trim_end().lines().collect();
+            let total = lines.len();
+            let limit = match (show_all, &full) {
+                (false, _) => TOOL_PREVIEW_LINES,
+                (true, Some(_)) => ARTIFACT_VIEW_LINES,
+                (true, None) => TOOL_OUTPUT_LINES,
+            };
+            let (range, hidden) = output_window(total, limit, tail || show_all);
+            let shown: Vec<String> = lines[range].iter().map(|l| (*l).to_owned()).collect();
+            (shown, hidden, total)
         } else {
-            Vec::new()
+            (Vec::new(), 0, 0)
         };
-        let hidden_lines = text.lines().count().saturating_sub(keep);
+        let more = if !open {
+            None
+        } else if !show_all && (hidden_lines > 0 || tool.artifact.is_some()) {
+            Some(if tool.artifact.is_some() {
+                "Show full output".to_owned()
+            } else {
+                format!("Show all {total} lines")
+            })
+        } else if show_all
+            && (total > TOOL_PREVIEW_LINES + PREVIEW_SLACK || tool.artifact.is_some())
+        {
+            Some("Show less".to_owned())
+        } else {
+            None
+        };
         let artifact_bar = tool
             .artifact
             .as_ref()
-            .filter(|_| open)
+            .filter(|_| show_all)
             .map(|a| self.artifact_bar(key, a, "output", cx));
+        let prompt = if kind == ToolKind::Shell {
+            "$"
+        } else {
+            "\u{203A}"
+        };
+        let show_command = long_command;
         hit(format!("tool-{}-{}-{}", key.0, key.1, key.2))
             .flex()
             .flex_col()
@@ -1032,7 +1111,7 @@ impl Desk {
                             .text_size(px(12.))
                             .text_color(ink(W4))
                             .truncate()
-                            .child(subject.clone()),
+                            .child(subject),
                     )
                     .when_some(exit, |d, e| {
                         d.child(
@@ -1053,6 +1132,9 @@ impl Desk {
                             .flex_shrink_0()
                             .child(duration(tool.duration_ms)),
                     )
+                    .when(has_output, |d| {
+                        d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
+                    })
                     .child(div().w(px(12.)).flex().justify_center().child(
                         if state == ToolStatus::Pending {
                             pending_mark()
@@ -1065,29 +1147,19 @@ impl Desk {
                 d.child(
                     div()
                         .px(px(14.))
-                        .pt(px(4.))
+                        .pt(px(2.))
                         .pb(px(10.))
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .when(
-                            subject.chars().count() > 80 || kind == ToolKind::Shell,
-                            |d| {
-                                d.child(mono(11.5, W2).child(format!(
-                                    "{} {}",
-                                    if kind == ToolKind::Shell {
-                                        "$"
-                                    } else {
-                                        "\u{203A}"
-                                    },
-                                    subject
-                                )))
-                            },
-                        )
-                        .when_some(artifact_bar, |d, bar| d.child(bar))
-                        .when(hidden_lines > 0, |d| {
-                            d.child(mono(10.5, W5).child(format!("{hidden_lines} earlier lines")))
+                        .when(show_command && !command.is_empty(), |d| {
+                            d.child(
+                                mono(11.5, W2)
+                                    .line_height(px(18.))
+                                    .child(format!("{prompt} {command}")),
+                            )
                         })
+                        .when_some(artifact_bar, |d, bar| d.child(bar))
                         .when(!output.is_empty(), |d| {
                             d.child(
                                 div()
@@ -1098,11 +1170,41 @@ impl Desk {
                                     .flex()
                                     .flex_col()
                                     .overflow_hidden()
+                                    .when(hidden_lines > 0 && (tail || show_all), |d| {
+                                        d.child(
+                                            mono(10.5, W5)
+                                                .pb(px(4.))
+                                                .child(format!("{hidden_lines} earlier lines")),
+                                        )
+                                    })
                                     .children(output.into_iter().map(|line| {
                                         mono(11.5, if failed { W2 } else { W3 })
                                             .whitespace_nowrap()
                                             .child(line)
-                                    })),
+                                    }))
+                                    .when(hidden_lines > 0 && !tail && !show_all, |d| {
+                                        d.child(
+                                            mono(10.5, W5)
+                                                .pt(px(4.))
+                                                .child(format!("{hidden_lines} more lines")),
+                                        )
+                                    }),
+                            )
+                        })
+                        .when_some(more, |d, label| {
+                            d.child(
+                                hit(format!("tool-more-{}-{}-{}", key.0, key.1, key.2))
+                                    .text_size(px(11.5))
+                                    .text_color(ink(W4))
+                                    .cursor_pointer()
+                                    .hover(|d| d.text_color(ink(W1)))
+                                    .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                                        if !desk.full_output.remove(&key) {
+                                            desk.full_output.insert(key);
+                                        }
+                                        cx.notify();
+                                    }))
+                                    .child(label),
                             )
                         }),
                 )
@@ -1122,7 +1224,12 @@ impl Desk {
             .filter(|(_, t)| t.state() == ToolStatus::Error)
             .count();
         let key = (ti, si, GROUP_BASE + run[0].0);
-        let open = self.is_open(key, running > 0 || failed > 0);
+        let open = self.is_open(
+            key,
+            self.fold.unwrap_or(
+                self.prefs.tool_cards != ToolCards::Collapsed || running > 0 || failed > 0,
+            ),
+        );
         let mut counts: Vec<(ToolKind, usize)> = Vec::new();
         for (_, tool) in run {
             let kind = ToolKind::of_tool(tool);
@@ -1634,6 +1741,31 @@ mod tests {
             ..ToolCall::default()
         };
         assert_eq!(ToolKind::of_tool(&tool), ToolKind::Search);
+    }
+
+    #[test]
+    fn output_preview_keeps_ten_lines_and_counts_the_rest() {
+        assert_eq!(output_window(0, 10, false), (0..0, 0));
+        assert_eq!(output_window(12, 10, false), (0..12, 0));
+        assert_eq!(output_window(13, 10, false), (0..10, 3));
+        assert_eq!(output_window(13, 10, true), (3..13, 3));
+        assert_eq!(output_window(500, 400, true), (100..500, 100));
+    }
+
+    #[test]
+    fn command_keeps_every_line_the_header_cuts() {
+        let tool = ToolCall {
+            name: "Bash".into(),
+            arguments: r#"{"command":"cd x &&\n  cargo test"}"#.into(),
+            ..ToolCall::default()
+        };
+        assert_eq!(tool_subject(&tool), "cd x &&");
+        assert_eq!(tool_command(&tool), "cd x &&\n  cargo test");
+        let raw = ToolCall {
+            arguments: "not json".into(),
+            ..ToolCall::default()
+        };
+        assert_eq!(tool_command(&raw), "not json");
     }
 
     #[test]

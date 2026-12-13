@@ -17,7 +17,7 @@ use hrn_desk_core::protocol::{
     TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
 };
 use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
-use hrn_desk_core::settings::{DeskPrefs, SettingsEnv};
+use hrn_desk_core::settings::{DeskPrefs, SettingsEnv, ToolCards};
 use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
@@ -46,6 +46,7 @@ actions!(
         NewWorkspace,
         RenameTab,
         OpenSettings,
+        FoldAll,
         Ws1,
         Ws2,
         Ws3,
@@ -73,6 +74,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-,", OpenSettings, Some(ROOT_CONTEXT)),
         KeyBinding::new("ctrl-t", NewTab, Some(NOT_TERMINAL)),
         KeyBinding::new("ctrl-shift-n", NewWorkspace, Some(NOT_TERMINAL)),
+        KeyBinding::new("ctrl-e", FoldAll, Some(NOT_TERMINAL)),
         KeyBinding::new("f2", RenameTab, Some(NAV)),
         KeyBinding::new("j", NextTab, Some(NAV)),
         KeyBinding::new("k", PrevTab, Some(NAV)),
@@ -156,6 +158,7 @@ pub enum PaletteAction {
     SwitchTransport(TabTransport),
     Command(TabCommand),
     MarkAllSeen,
+    FoldAll,
     Control(Control),
     Settings,
     Quit,
@@ -190,6 +193,10 @@ pub struct Desk {
     transcript_order: Vec<String>,
     tick_pending: bool,
     pub(crate) expanded: HashSet<(usize, usize, usize)>,
+    /// Tool cards showing their whole output instead of the preview.
+    pub(crate) full_output: HashSet<(usize, usize, usize)>,
+    /// Ctrl+E: everything open or everything closed, over the prefs' defaults.
+    pub(crate) fold: Option<bool>,
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) composer: Entity<TextInput>,
     pub(crate) palette: Option<PaletteState>,
@@ -374,6 +381,8 @@ impl Desk {
             transcript_order: Vec::new(),
             tick_pending: false,
             expanded: HashSet::new(),
+            full_output: HashSet::new(),
+            fold: None,
             open_workspaces: HashSet::new(),
             composer,
             palette: None,
@@ -765,6 +774,31 @@ impl Desk {
         self.rows = keys;
     }
 
+    pub(crate) fn all_unfolded(&self) -> bool {
+        self.fold
+            .unwrap_or(self.prefs.full_reasoning && self.prefs.tool_cards == ToolCards::Expanded)
+    }
+
+    /// Flips between everything open and everything closed.
+    pub fn fold_all(&mut self, cx: &mut Context<Self>) {
+        self.fold = Some(!self.all_unfolded());
+        self.reset_folds();
+        cx.notify();
+    }
+
+    /// Drops per-item toggles after the defaults changed, and the cached row heights with them.
+    pub(crate) fn reset_folds(&mut self) {
+        self.expanded.clear();
+        self.full_output.clear();
+        // Two splices around the top row: one over it would scroll the list to that row's start.
+        let n = self.list.item_count();
+        let top = self.list.logical_scroll_top().item_ix.min(n);
+        if top + 1 < n {
+            self.list.splice(top + 1..n, n - top - 1);
+        }
+        self.list.splice(0..top, top);
+    }
+
     pub fn select_tab(&mut self, id: &str, cx: &mut Context<Self>) {
         if self.store.tab(id).is_none() {
             return;
@@ -772,6 +806,7 @@ impl Desk {
         self.selected = Some(id.to_owned());
         self.store.mark_seen(id);
         self.expanded.clear();
+        self.full_output.clear();
         if let Some(ws) = self.store.tab(id).and_then(|t| t.workspace_id.clone()) {
             self.open_workspaces.insert(ws);
         }
@@ -1118,6 +1153,7 @@ impl Desk {
                 }
             }
             PaletteAction::Quit => cx.quit(),
+            PaletteAction::FoldAll => self.fold_all(cx),
             PaletteAction::Control(control) => self.run_control(control, window, cx),
             PaletteAction::SwitchTransport(transport) => {
                 self.post_tab_action("switch-transport", cx, move |client, tab| {
@@ -1289,6 +1325,15 @@ impl Desk {
             }
         }
         items.push(cmd("Settings", "Ctrl+,", PaletteAction::Settings));
+        items.push(cmd(
+            if self.all_unfolded() {
+                "Collapse all"
+            } else {
+                "Expand all"
+            },
+            "Ctrl+E",
+            PaletteAction::FoldAll,
+        ));
         items.push(cmd("Toggle blur", "B", PaletteAction::ToggleBlur));
         items.push(cmd(
             "Mark everything seen",
@@ -1490,6 +1535,7 @@ impl Desk {
         .on_action(cx.listener(|desk, _: &NewWorkspace, window, cx| {
             desk.run_control(Control::NewWorkspace, window, cx);
         }))
+        .on_action(cx.listener(|desk, _: &FoldAll, _, cx| desk.fold_all(cx)))
         .on_action(cx.listener(|desk, _: &OpenSettings, window, cx| {
             if desk.settings.is_some() {
                 desk.close_settings(window, cx);
@@ -1645,6 +1691,39 @@ mod tests {
             assert!(d.asks["ask_1"].error.is_some());
         });
         assert_eq!(open_asks(&desk, "tab_core_sd", cx), 1);
+    }
+
+    #[gpui::test]
+    fn ctrl_e_folds_everything_then_unfolds_it(cx: &mut TestAppContext) {
+        use hrn_desk_core::protocol::ToolStatus;
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.select_tab("tab_core_dag", cx);
+            window.focus(&d.focus);
+            assert!(d.prefs.full_reasoning);
+            assert_eq!(d.prefs.tool_cards, ToolCards::Expanded);
+            assert!(d.all_unfolded());
+            assert!(d.tool_default_open(ToolStatus::Ok));
+            assert!(!d.tool_default_open(ToolStatus::Pending));
+            d.expanded.insert((0, 0, 0));
+        });
+        cx.simulate_keystrokes("ctrl-e");
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.fold, Some(false));
+            assert!(d.expanded.is_empty());
+            assert!(!d.tool_default_open(ToolStatus::Error));
+        });
+        cx.simulate_keystrokes("ctrl-e");
+        desk.update(cx, |d, _| {
+            assert_eq!(d.fold, Some(true));
+            d.fold = None;
+            d.prefs.tool_cards = ToolCards::Compact;
+            assert!(!d.tool_default_open(ToolStatus::Ok));
+            assert!(d.tool_default_open(ToolStatus::Running));
+            d.prefs.tool_cards = ToolCards::Collapsed;
+            assert!(d.tool_default_open(ToolStatus::Error));
+            assert!(!d.all_unfolded());
+        });
     }
 
     #[gpui::test]

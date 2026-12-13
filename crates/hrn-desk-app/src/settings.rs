@@ -14,7 +14,7 @@ use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{AgentDriverKind, MuxConfigDto};
 use hrn_desk_core::settings::{
     APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField, TINT_RANGE,
-    approval_mode, check_model, read_approval_mode, write_approval_mode,
+    ToolCards, approval_mode, check_model, read_approval_mode, write_approval_mode,
 };
 use hrn_desk_core::streams::CoreMsg;
 
@@ -815,7 +815,41 @@ impl Desk {
         let from = |f: f32, (lo, hi): (f32, f32)| lo + f * (hi - lo);
         let defaults = DeskPrefs::default();
         let changed = self.prefs.tint != defaults.tint || self.prefs.gradient != defaults.gradient;
-        group("Window")
+        let full_reasoning = self.prefs.full_reasoning;
+        let transcript = group("Transcript")
+            .child(switch(
+                "set-full-reasoning",
+                "Show full reasoning by default",
+                full_reasoning,
+                move |desk, _, cx| {
+                    desk.prefs.full_reasoning = !full_reasoning;
+                    desk.fold = None;
+                    desk.reset_folds();
+                    desk.save_prefs(cx);
+                },
+                cx,
+            ))
+            .child(
+                row(
+                    "Tool calls",
+                    Some("How finished calls first appear. Running and failed calls stay open; Ctrl+E opens or closes everything."),
+                )
+                .child(segmented(
+                    "set-tool-cards",
+                    ToolCards::ALL
+                        .iter()
+                        .map(|m| Segment::new(m.label(), *m == self.prefs.tool_cards))
+                        .collect(),
+                    |desk, i, _, cx| {
+                        desk.prefs.tool_cards = ToolCards::ALL[i];
+                        desk.fold = None;
+                        desk.reset_folds();
+                        desk.save_prefs(cx);
+                    },
+                    cx,
+                )),
+            );
+        let window = group("Window")
             .child(
                 row(
                     "Glass tint",
@@ -866,16 +900,19 @@ impl Desk {
                     .when(changed, |d| {
                         d.child(button("appearance-reset", "Reset", false, true).on_click(
                             cx.listener(|desk, _: &ClickEvent, _, cx| {
-                                let models = std::mem::take(&mut desk.prefs.models);
-                                desk.prefs = DeskPrefs {
-                                    models,
-                                    ..DeskPrefs::default()
-                                };
+                                desk.prefs.tint = DeskPrefs::default().tint;
+                                desk.prefs.gradient = DeskPrefs::default().gradient;
                                 desk.save_prefs(cx);
                             }),
                         ))
                     }),
-            )
+            );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(28.))
+            .child(window)
+            .child(transcript)
     }
 
     fn connection_section(&self) -> Div {

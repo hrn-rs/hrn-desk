@@ -371,6 +371,44 @@ pub fn write_approval_mode(path: &Path, mode: &str) -> Result<(), String> {
 pub const TINT_RANGE: (f32, f32) = (0.55, 0.97);
 pub const GRADIENT_RANGE: (f32, f32) = (0., 1.5);
 
+/// How tool calls first appear in a transcript.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ToolCards {
+    /// Open cards with a short output preview.
+    #[default]
+    Expanded,
+    /// One line per call; running and failed calls stay open.
+    Compact,
+    /// Runs of three or more calls fold into one group line.
+    Collapsed,
+}
+
+impl ToolCards {
+    pub const ALL: [Self; 3] = [Self::Expanded, Self::Compact, Self::Collapsed];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Expanded => "expanded",
+            Self::Compact => "compact",
+            Self::Collapsed => "collapsed",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Expanded => "Expanded",
+            Self::Compact => "Compact",
+            Self::Collapsed => "Collapsed",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|m| m.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+}
+
 /// hrn-desk's own preferences.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskPrefs {
@@ -380,6 +418,9 @@ pub struct DeskPrefs {
     pub gradient: f32,
     /// Model a New tab starts with, per driver; the desk fills it in, the daemon never sees it.
     pub models: BTreeMap<AgentDriverKind, String>,
+    /// Reasoning blocks start open.
+    pub full_reasoning: bool,
+    pub tool_cards: ToolCards,
 }
 
 impl Default for DeskPrefs {
@@ -388,6 +429,8 @@ impl Default for DeskPrefs {
             tint: 0.82,
             gradient: 1.,
             models: BTreeMap::new(),
+            full_reasoning: true,
+            tool_cards: ToolCards::Expanded,
         }
     }
 }
@@ -412,6 +455,20 @@ impl DeskPrefs {
         if let Some(v) = num("appearance", "gradient") {
             prefs.gradient = clamp_to(v, GRADIENT_RANGE);
         }
+        let transcript = doc.get("transcript");
+        if let Some(v) = transcript
+            .and_then(|t| t.get("full_reasoning"))
+            .and_then(Item::as_bool)
+        {
+            prefs.full_reasoning = v;
+        }
+        if let Some(v) = transcript
+            .and_then(|t| t.get("tool_calls"))
+            .and_then(Item::as_str)
+            .and_then(ToolCards::parse)
+        {
+            prefs.tool_cards = v;
+        }
         if let Some(models) = doc.get("models").and_then(Item::as_table_like) {
             for (key, item) in models.iter() {
                 let driver = serde_json::from_value::<AgentDriverKind>(Value::String(key.into()));
@@ -432,6 +489,9 @@ impl DeskPrefs {
             let appearance = table(doc, "appearance");
             set(appearance, "tint", round(self.tint));
             set(appearance, "gradient", round(self.gradient));
+            let transcript = table(doc, "transcript");
+            set(transcript, "full_reasoning", self.full_reasoning);
+            set(transcript, "tool_calls", self.tool_cards.as_str());
             let models = table(doc, "models");
             for driver in AgentDriverKind::ALL {
                 let key = driver_key(driver);
@@ -635,6 +695,33 @@ mod tests {
         let back = DeskPrefs::load(&path).unwrap();
         assert_eq!(back.tint, 0.7);
         assert_eq!(back.model_for(AgentDriverKind::Codex), Some("gpt-5.5"));
+    }
+
+    #[test]
+    fn transcript_prefs_default_open_and_persist() {
+        let dir = Scratch::new("transcript");
+        let path = dir.0.join("prefs.toml");
+        let prefs = DeskPrefs::load(&path).unwrap();
+        assert!(prefs.full_reasoning);
+        assert_eq!(prefs.tool_cards, ToolCards::Expanded);
+
+        std::fs::write(&path, "[transcript]\ntool_calls = \"bogus\"\n").unwrap();
+        assert_eq!(
+            DeskPrefs::load(&path).unwrap().tool_cards,
+            ToolCards::Expanded
+        );
+
+        let prefs = DeskPrefs {
+            full_reasoning: false,
+            tool_cards: ToolCards::Compact,
+            ..DeskPrefs::default()
+        };
+        prefs.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("full_reasoning = false"), "{text}");
+        assert!(text.contains("tool_calls = \"compact\""), "{text}");
+        assert_eq!(DeskPrefs::load(&path).unwrap(), prefs);
+        assert_eq!(ToolCards::parse(" Collapsed "), Some(ToolCards::Collapsed));
     }
 
     #[test]
