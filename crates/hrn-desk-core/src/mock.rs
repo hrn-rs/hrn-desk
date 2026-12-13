@@ -38,6 +38,7 @@ pub fn capabilities() -> Vec<String> {
         "artifacts",
         "tab_events_sse",
         "context_window",
+        "prompt_queue",
     ]
     .map(str::to_owned)
     .to_vec()
@@ -444,6 +445,29 @@ impl MockDaemon {
                     .cloned()
                     .ok_or_else(|| format!("unknown pane {pane_id}"))?;
                 vec![updated(tab, &|t| t.status = TabStatus::Idle)]
+            }
+            MuxOp::CancelQueued { id, queued_id } => {
+                let tab = find_tab(id)?;
+                if !tab.queued_prompts.iter().any(|q| &q.id == queued_id) {
+                    return Err(format!("no queued prompt {queued_id}"));
+                }
+                vec![updated(tab, &|t| {
+                    t.queued_prompts.retain(|q| &q.id != queued_id)
+                })]
+            }
+            MuxOp::SteerQueued { id, queued_id } => {
+                let tab = find_tab(id)?;
+                let pos = tab
+                    .queued_prompts
+                    .iter()
+                    .position(|q| &q.id == queued_id)
+                    .ok_or_else(|| format!("no queued prompt {queued_id}"))?;
+                vec![updated(tab, &|t| {
+                    let mut item = t.queued_prompts.remove(pos);
+                    item.steer = true;
+                    t.queued_prompts.insert(0, item);
+                    t.status = TabStatus::Idle;
+                })]
             }
         })
     }

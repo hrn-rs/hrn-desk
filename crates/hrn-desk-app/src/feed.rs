@@ -12,7 +12,7 @@ use hrn_desk_core::client::ArtifactBody;
 use hrn_desk_core::protocol::{
     ArtifactRef, DiagnosticSeverity, DiffState, SubagentStatus, TabStatus, TodoStatus, ToolStatus,
 };
-use hrn_desk_core::queue::{QueueState, QueuedPrompt};
+use hrn_desk_core::queue::{QueueState, QueuedPrompt, daemon_queued};
 use hrn_desk_core::settings::ToolCards;
 use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
@@ -622,7 +622,10 @@ impl Desk {
     /// Prompts waiting for the selected tab, under its last turn.
     fn queued_blocks(&self, cx: &mut Context<Self>) -> Option<Div> {
         let tab = self.selected_tab()?.clone();
-        let items: Vec<QueuedPrompt> = self.queue.for_tab(&tab.id).cloned().collect();
+        let items: Vec<QueuedPrompt> = daemon_queued(&tab)
+            .into_iter()
+            .chain(self.queue.for_tab(&tab.id).cloned())
+            .collect();
         if items.is_empty() {
             return None;
         }
@@ -682,8 +685,7 @@ impl Desk {
             let id = id.clone();
             action("q-cancel", if failed { "Dismiss" } else { "Cancel" }, false).on_click(
                 cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                    desk.queue.cancel(&id);
-                    desk.sync_list();
+                    desk.cancel_queued(&id, cx);
                     cx.notify();
                 }),
             )

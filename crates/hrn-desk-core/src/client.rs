@@ -213,6 +213,7 @@ impl Client {
         prompt: &str,
         notify_tab_id: Option<String>,
         client_msg_id: String,
+        steer: bool,
     ) -> Result<(), ClientError> {
         self.post(
             "prompt",
@@ -221,6 +222,7 @@ impl Client {
                 prompt: prompt.to_owned(),
                 notify_tab_id,
                 client_msg_id: Some(client_msg_id),
+                mode: steer.then(|| "steer".to_owned()),
             },
         )
     }
@@ -308,7 +310,7 @@ mod tests {
         };
         let client = Client::new(&run, true);
         assert!(matches!(
-            client.send_prompt("tab_1", "hi", None, "m1".into()),
+            client.send_prompt("tab_1", "hi", None, "m1".into(), false),
             Err(ClientError::ReadOnly("prompt"))
         ));
         assert!(matches!(
