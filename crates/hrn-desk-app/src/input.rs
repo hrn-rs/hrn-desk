@@ -41,6 +41,8 @@ pub fn reveal(scroll: f32, viewport: f32, top: f32, bottom: f32) -> f32 {
 pub enum InputEvent {
     Submit {
         to_parent: bool,
+        /// Alt+Enter: deliver now, interrupting the running turn.
+        steer: bool,
     },
     Cancel,
     Up,
@@ -311,6 +313,7 @@ impl TextInput {
             "enter" if m.shift && self.multiline => self.insert("\n", cx),
             "enter" => cx.emit(InputEvent::Submit {
                 to_parent: m.control,
+                steer: m.alt,
             }),
             "escape" => cx.emit(InputEvent::Cancel),
             "tab" => cx.emit(InputEvent::Tab { back: m.shift }),

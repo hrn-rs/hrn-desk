@@ -78,8 +78,15 @@ fn section_label(text: &str) -> Div {
 
 /// Keyboard hint for the composer, shortened as the stage narrows so it never crowds the
 /// pills on its left.
-fn composer_hint(stage_width: f32, parent: Option<&str>) -> Option<String> {
+fn composer_hint(stage_width: f32, parent: Option<&str>, busy: bool) -> Option<String> {
     let composer = (stage_width - 56.).min(STAGE_MAX_WIDTH);
+    if busy {
+        return match composer {
+            c if c >= 700. => Some("Enter queue \u{00B7} Alt+Enter steer".to_owned()),
+            c if c >= 560. => Some("Enter queue".to_owned()),
+            _ => None,
+        };
+    }
     let send = "Enter send";
     let newline = "Shift+Enter newline";
     let dot = " \u{00B7} ";
@@ -906,6 +913,7 @@ impl Desk {
             .and_then(|id| self.store.parent_of(id))
             .map(|p| p.title.clone());
         let running = tab.is_some_and(|t| t.status == TabStatus::Working);
+        let busy = tab.is_some_and(hrn_desk_core::ops::is_busy);
         let has_text = !self.composer.read(cx).text().trim().is_empty();
         let model = tab
             .and_then(|t| t.model.clone())
@@ -950,9 +958,9 @@ impl Desk {
                 .bg(if has_text { ink(W1) } else { white(0.08) })
                 .cursor_pointer()
                 .when(has_text, |d| d.hover(|d| d.bg(ink(1.))))
-                .on_click(
-                    cx.listener(|desk, _: &ClickEvent, _, cx| desk.submit_composer(false, cx)),
-                )
+                .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                    desk.submit_composer(false, false, cx);
+                }))
                 .child(
                     div()
                         .font_family(ICONS)
@@ -1025,15 +1033,18 @@ impl Desk {
                                 })
                             })
                             .child(div().flex_1())
-                            .when_some(composer_hint(stage_width, parent.as_deref()), |d, hint| {
-                                d.child(
-                                    mono(10.5, W5)
-                                        .mr(px(6.))
-                                        .min_w(px(0.))
-                                        .truncate()
-                                        .child(hint),
-                                )
-                            })
+                            .when_some(
+                                composer_hint(stage_width, parent.as_deref(), busy),
+                                |d, hint| {
+                                    d.child(
+                                        mono(10.5, W5)
+                                            .mr(px(6.))
+                                            .min_w(px(0.))
+                                            .truncate()
+                                            .child(hint),
+                                    )
+                                },
+                            )
                             .child(action),
                     ),
             )
@@ -1418,12 +1429,19 @@ mod tests {
 
     #[test]
     fn composer_hint_shortens_with_the_stage() {
-        let full = composer_hint(1180., Some("Sub-director")).unwrap();
+        let full = composer_hint(1180., Some("Sub-director"), false).unwrap();
         assert!(full.contains("Shift+Enter") && full.contains("Sub-director"));
-        let mid = composer_hint(784., Some("Sub-director")).unwrap();
+        let mid = composer_hint(784., Some("Sub-director"), false).unwrap();
         assert!(!mid.contains("Shift+Enter") && mid.contains("Sub-director"));
-        assert_eq!(composer_hint(640., None).as_deref(), Some("Enter send"));
-        assert_eq!(composer_hint(560., Some("x")), None);
+        assert_eq!(
+            composer_hint(640., None, false).as_deref(),
+            Some("Enter send")
+        );
+        assert_eq!(composer_hint(560., Some("x"), false), None);
+        assert_eq!(
+            composer_hint(784., None, true).as_deref(),
+            Some("Enter queue \u{00B7} Alt+Enter steer")
+        );
     }
 
     #[test]

@@ -12,6 +12,7 @@ use hrn_desk_core::client::ArtifactBody;
 use hrn_desk_core::protocol::{
     ArtifactRef, DiagnosticSeverity, DiffState, SubagentStatus, TabStatus, TodoStatus, ToolStatus,
 };
+use hrn_desk_core::queue::{QueueState, QueuedPrompt};
 use hrn_desk_core::settings::ToolCards;
 use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
@@ -428,6 +429,25 @@ impl Desk {
             }
             column.pt(px(14.)).child(inner.child(body))
         };
+        if ix + 1 == self.rows.len()
+            && let Some(queued) = self.queued_blocks(cx)
+        {
+            return div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .child(body)
+                .child(
+                    div().w_full().px(px(28.)).pt(px(14.)).child(
+                        div()
+                            .w_full()
+                            .max_w(px(STAGE_MAX_WIDTH))
+                            .mx_auto()
+                            .child(queued),
+                    ),
+                )
+                .into_any_element();
+        }
         body.into_any_element()
     }
 
@@ -596,6 +616,121 @@ impl Desk {
                                 .child(if open { "Show less" } else { "Show more" }),
                         )
                     }),
+            )
+    }
+
+    /// Prompts waiting for the selected tab, under its last turn.
+    fn queued_blocks(&self, cx: &mut Context<Self>) -> Option<Div> {
+        let tab = self.selected_tab()?.clone();
+        let items: Vec<QueuedPrompt> = self.queue.for_tab(&tab.id).cloned().collect();
+        if items.is_empty() {
+            return None;
+        }
+        let can_steer = self.can_steer(&tab);
+        let mut col = div().flex().flex_col().gap(px(8.));
+        for (i, p) in items.into_iter().enumerate() {
+            col = col.child(self.queued_block(p, can_steer && i == 0, cx));
+        }
+        Some(col)
+    }
+
+    fn queued_block(&self, p: QueuedPrompt, can_steer: bool, cx: &mut Context<Self>) -> Div {
+        let pulse = self.pulse();
+        let (word, note, level) = match &p.state {
+            QueueState::Waiting => ("Queued", "sends when the turn ends".to_owned(), W3),
+            QueueState::Steering { .. } => ("Steering", "interrupting the turn".to_owned(), W2),
+            QueueState::Sending => ("Sending", String::new(), W2),
+            QueueState::Sent { .. } => ("Sent", "waiting for the agent".to_owned(), W3),
+            QueueState::Failed(err) => ("Not sent", first_line(err, 160), W1),
+        };
+        let failed = matches!(p.state, QueueState::Failed(_));
+        let action = |id: &str, label: &'static str, strong: bool| {
+            hit(format!("{id}-{}", p.id))
+                .px(px(8.))
+                .h(px(22.))
+                .flex()
+                .items_center()
+                .rounded(px(6.))
+                .text_size(px(11.5))
+                .text_color(ink(if strong { W1 } else { W3 }))
+                .when(strong, |d| d.bg(white(0.08)))
+                .cursor_pointer()
+                .hover(|d| d.bg(white(0.12)).text_color(ink(W1)))
+                .child(label)
+        };
+        let id = p.id.clone();
+        let steer = (can_steer && matches!(p.state, QueueState::Waiting)).then(|| {
+            let id = id.clone();
+            action("q-steer", "Steer now", true).on_click(cx.listener(
+                move |desk, _: &ClickEvent, _, cx| {
+                    desk.steer_queued(&id, cx);
+                    cx.notify();
+                },
+            ))
+        });
+        let retry = failed.then(|| {
+            let id = id.clone();
+            action("q-retry", "Retry", true).on_click(cx.listener(
+                move |desk, _: &ClickEvent, _, cx| {
+                    desk.queue.retry(&id);
+                    desk.pump_queue(cx);
+                    cx.notify();
+                },
+            ))
+        });
+        let cancel = p.cancellable().then(|| {
+            let id = id.clone();
+            action("q-cancel", if failed { "Dismiss" } else { "Cancel" }, false).on_click(
+                cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                    desk.queue.cancel(&id);
+                    desk.sync_list();
+                    cx.notify();
+                }),
+            )
+        });
+        let live = matches!(
+            p.state,
+            QueueState::Steering { .. } | QueueState::Sending | QueueState::Sent { .. }
+        );
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .px(px(2.))
+                    .child(icon("\u{E823}", 10., level).when(live, |d| {
+                        d.text_color(hsla(0., 0., W1, 0.45 + 0.55 * pulse))
+                    }))
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if failed { red(0.95) } else { ink(level) })
+                            .child(word),
+                    )
+                    .child(mono(10.5, W5).flex_1().min_w(px(0.)).truncate().child(note))
+                    .children(steer)
+                    .children(retry)
+                    .children(cancel),
+            )
+            .child(
+                div()
+                    .px(px(16.))
+                    .py(px(10.))
+                    .rounded(px(14.))
+                    .border_1()
+                    .border_color(if failed { red(0.3) } else { white(0.1) })
+                    .bg(white(0.025))
+                    .text_size(px(14.))
+                    .line_height(px(22.))
+                    .text_color(ink(W2))
+                    .max_h(px(22. * 8.))
+                    .overflow_hidden()
+                    .child(p.text.clone()),
             )
     }
 

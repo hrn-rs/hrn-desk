@@ -12,11 +12,13 @@ use gpui::{
     ScrollHandle, Subscription, Task, Window, actions, px,
 };
 use hrn_desk_core::endpoint::{Endpoint, EndpointSource};
+use hrn_desk_core::ops::is_busy;
 use hrn_desk_core::protocol::{
     ApprovalDecision, ApprovalGrantScope, ApprovalRequest, ArtifactRef, StructuredProtocol,
     TabCommand, TabDto, TabEvent, TabEventEnvelope, TabTransport,
 };
 use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
+use hrn_desk_core::queue::{PromptQueue, steer_op};
 use hrn_desk_core::settings::{DeskPrefs, SettingsEnv, ToolCards};
 use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
 use hrn_desk_core::streams::{self, StreamHandle};
@@ -64,6 +66,7 @@ const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal && !Modal"
 const NOT_TERMINAL: &str = "HrnDesk && !Terminal";
 const MAX_TERMINALS: usize = 6;
 const MAX_TRANSCRIPTS: usize = 6;
+const QUEUE_LABEL: &str = "queued prompt ";
 
 pub fn bind_keys(cx: &mut App) {
     hrn_desk_term::view::bind_keys(cx);
@@ -197,6 +200,9 @@ pub struct Desk {
     pub(crate) full_output: HashSet<(usize, usize, usize)>,
     /// Ctrl+E: everything open or everything closed, over the prefs' defaults.
     pub(crate) fold: Option<bool>,
+    /// Prompts typed while their tab was busy.
+    pub(crate) queue: PromptQueue,
+    queue_tick: bool,
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) composer: Entity<TextInput>,
     pub(crate) palette: Option<PaletteState>,
@@ -319,7 +325,9 @@ impl Desk {
             &composer,
             window,
             |desk, _, event: &InputEvent, window, cx| match event {
-                InputEvent::Submit { to_parent } => desk.submit_composer(*to_parent, cx),
+                InputEvent::Submit { to_parent, steer } => {
+                    desk.submit_composer(*to_parent, *steer, cx);
+                }
                 InputEvent::Cancel => window.focus(&desk.focus),
                 _ => {}
             },
@@ -383,6 +391,8 @@ impl Desk {
             expanded: HashSet::new(),
             full_output: HashSet::new(),
             fold: None,
+            queue: PromptQueue::default(),
+            queue_tick: false,
             open_workspaces: HashSet::new(),
             composer,
             palette: None,
@@ -491,6 +501,17 @@ impl Desk {
             }
             CoreMsg::TabEvents { tab_id, events } => {
                 self.smoke.tab_events += events.len() as u64;
+                for env in &events {
+                    if let TabEvent::TurnStart {
+                        user_text,
+                        client_msg_id,
+                        ..
+                    } = &env.event
+                    {
+                        self.queue
+                            .on_turn_start(&tab_id, client_msg_id.as_deref(), user_text);
+                    }
+                }
                 self.store.apply_tab_events(&tab_id, &events);
                 if self.store.has_events(&tab_id) {
                     self.drop_transcript(&tab_id);
@@ -519,6 +540,13 @@ impl Desk {
             CoreMsg::Config(config) => self.set_config(*config),
             CoreMsg::SettingsSaved { config, error } => self.on_settings_saved(config, error, cx),
             CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
+            CoreMsg::ActionDone { label, error } if label.starts_with(QUEUE_LABEL) => {
+                let id = &label[QUEUE_LABEL.len()..];
+                if let Some(err) = &error {
+                    self.show_toast(format!("queued prompt not sent: {err}"), cx);
+                }
+                self.queue.on_send_result(id, error, now_ms());
+            }
             CoreMsg::ActionDone { label, error } => {
                 if label == "answer" || label == "dismiss" {
                     for draft in self.asks.values_mut() {
@@ -532,6 +560,7 @@ impl Desk {
                 self.show_toast(text, cx);
             }
         }
+        self.pump_queue(cx);
         self.sync_list();
     }
 
@@ -962,7 +991,7 @@ impl Desk {
 
     // ---- actions against the daemon ----
 
-    pub(crate) fn submit_composer(&mut self, to_parent: bool, cx: &mut Context<Self>) {
+    pub(crate) fn submit_composer(&mut self, to_parent: bool, steer: bool, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_owned();
         if text.is_empty() {
             return;
@@ -988,14 +1017,24 @@ impl Desk {
         } else {
             tab.clone()
         };
+        if self.read_only() {
+            self.show_toast("read-only session: prompt not sent".into(), cx);
+            return;
+        }
+        let notify = to_parent.then(|| tab.id.clone());
+        if is_busy(&target) || self.queue.for_tab(&target.id).next().is_some() {
+            let id = self.queue.push(&target.id, &text, notify, now_ms());
+            if steer {
+                self.steer_queued(&id, cx);
+            }
+            self.composer.update(cx, |input, cx| input.set_text("", cx));
+            self.pump_queue(cx);
+            cx.notify();
+            return;
+        }
         match &self.backend {
             Backend::Live(client) => {
-                if client.is_read_only() {
-                    self.show_toast("read-only session: prompt not sent".into(), cx);
-                    return;
-                }
                 let client = client.clone();
-                let notify = to_parent.then(|| tab.id.clone());
                 let msg_id = format!("desk-{}", now_ms());
                 let label = format!("prompt -> {}", target.title);
                 let target_id = target.id.clone();
@@ -1010,6 +1049,96 @@ impl Desk {
         self.composer.update(cx, |input, cx| input.set_text("", cx));
         self.sync_list();
         cx.notify();
+    }
+
+    /// Posts each tab's oldest queued prompt once the tab can take it.
+    pub(crate) fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        if self.queue.is_empty() {
+            return;
+        }
+        let now = now_ms();
+        for tab_id in self.queue.tabs() {
+            let tab = self.store.tab(&tab_id).cloned();
+            self.queue.sweep(tab.as_ref(), &tab_id, now);
+            let Some(tab) = tab else {
+                continue;
+            };
+            let Some(prompt) = self.queue.next_ready(&tab, now).cloned() else {
+                continue;
+            };
+            self.queue.mark_sending(&prompt.id);
+            match &self.backend {
+                Backend::Live(client) => {
+                    let client = client.clone();
+                    streams::spawn_action(
+                        format!("{QUEUE_LABEL}{}", prompt.id),
+                        self.emit.clone(),
+                        move || {
+                            client
+                                .send_prompt(
+                                    &prompt.tab_id,
+                                    &prompt.text,
+                                    prompt.notify_tab_id,
+                                    prompt.id,
+                                )
+                                .map_err(|e| e.to_string())
+                        },
+                    );
+                }
+                Backend::Mock => {
+                    self.mock_prompt(&prompt.tab_id, &prompt.text);
+                    self.queue.on_send_result(&prompt.id, None, now);
+                    self.queue
+                        .on_turn_start(&prompt.tab_id, Some(&prompt.id), &prompt.text);
+                }
+            }
+        }
+        self.sync_list();
+        if !self.queue.is_empty() && !self.queue_tick {
+            // Steer grace and unconfirmed sends run out without any daemon event.
+            self.queue_tick = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(500))
+                    .await;
+                let _ = this.update(cx, |desk, cx| {
+                    desk.queue_tick = false;
+                    desk.pump_queue(cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// "Steer now": interrupt the running turn as this tab and daemon allow, then deliver.
+    pub(crate) fn steer_queued(&mut self, id: &str, cx: &mut Context<Self>) {
+        let Some(tab) = self
+            .queue
+            .get(id)
+            .and_then(|p| self.store.tab(&p.tab_id))
+            .cloned()
+        else {
+            return;
+        };
+        let Some(op) = steer_op(&tab, &self.store.caps) else {
+            self.show_toast(
+                "this daemon cannot interrupt the tab: it stays queued".into(),
+                cx,
+            );
+            return;
+        };
+        if !self.queue.steer(id, now_ms()) {
+            return;
+        }
+        if is_busy(&tab) {
+            self.run_op(op, cx);
+        }
+        self.pump_queue(cx);
+    }
+
+    pub(crate) fn can_steer(&self, tab: &TabDto) -> bool {
+        steer_op(tab, &self.store.caps).is_some()
     }
 
     pub(crate) fn stop_selected(&mut self, cx: &mut Context<Self>) {
@@ -1691,6 +1820,38 @@ mod tests {
             assert!(d.asks["ask_1"].error.is_some());
         });
         assert_eq!(open_asks(&desk, "tab_core_sd", cx), 1);
+    }
+
+    #[gpui::test]
+    fn a_prompt_to_a_busy_tab_queues_and_steer_delivers_it(cx: &mut TestAppContext) {
+        use hrn_desk_core::protocol::TabStatus;
+        use hrn_desk_core::queue::QueueState;
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            d.select_tab("tab_core_dag", cx);
+            assert_eq!(d.selected_tab().unwrap().status, TabStatus::WaitingInput);
+            let turns = d.turns.len();
+            d.composer
+                .update(cx, |c, cx| c.set_text("cap first, then replay", cx));
+            d.submit_composer(false, false, cx);
+            assert!(d.composer.read(cx).text().is_empty(), "the composer clears");
+            assert_eq!(d.turns.len(), turns, "nothing sent yet");
+            let queued: Vec<_> = d.queue.for_tab("tab_core_dag").cloned().collect();
+            assert_eq!(queued.len(), 1);
+            assert_eq!(queued[0].state, QueueState::Waiting);
+            assert!(d.can_steer(d.selected_tab().unwrap()));
+
+            d.composer.update(cx, |c, cx| c.set_text("dropped", cx));
+            d.submit_composer(false, false, cx);
+            let second = d.queue.for_tab("tab_core_dag").nth(1).unwrap().id.clone();
+            assert!(d.queue.cancel(&second));
+
+            d.steer_queued(&queued[0].id, cx);
+            assert_eq!(d.selected_tab().unwrap().status, TabStatus::Idle);
+            assert!(d.queue.is_empty(), "delivered once the turn stopped");
+            assert_eq!(d.turns.len(), turns + 1);
+            assert_eq!(d.turns.last().unwrap().user_text, "cap first, then replay");
+        });
     }
 
     #[gpui::test]
