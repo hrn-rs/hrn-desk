@@ -40,3 +40,45 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: cargo clippy --locked --workspace --all-targets -- -D warnings
       - run: cargo test --locked --workspace
+
+  install-sh:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: shellcheck install.sh
+      - name: Install from a local archive into a scratch HOME
+        run: |
+          set -eu
+          dist="$RUNNER_TEMP/dist"
+          stage="$RUNNER_TEMP/stage"
+          mkdir -p "$dist" "$stage"
+          printf '#!/bin/sh\necho "hrn-desk 0.0.0-test"\n' >"$stage/hrn-desk"
+          chmod 755 "$stage/hrn-desk"
+          cp assets/hrn-desk-256.png "$stage/hrn-desk.png"
+          cp LICENSE README.md "$stage/"
+          tar -C "$stage" -czf "$dist/hrn-desk-x86_64-unknown-linux-gnu.tar.gz" hrn-desk LICENSE README.md hrn-desk.png
+          (cd "$dist" && sha256sum hrn-desk-* >SHA256SUMS.txt)
+
+          home="$RUNNER_TEMP/home"
+          mkdir -p "$home"
+          HOME="$home" XDG_DATA_HOME= HRN_DESK_DOWNLOAD_BASE="$dist" sh install.sh
+          test -x "$home/.local/bin/hrn-desk"
+          entry="$home/.local/share/applications/hrn-desk.desktop"
+          cat "$entry"
+          grep -qx 'Name=hrn desk' "$entry"
+          grep -qx "Exec=\"$home/.local/bin/hrn-desk\"" "$entry"
+          grep -qx 'Icon=hrn-desk' "$entry"
+          grep -qx 'Categories=Development;' "$entry"
+          cmp assets/hrn-desk-256.png "$home/.local/share/icons/hicolor/256x256/apps/hrn-desk.png"
+          if command -v desktop-file-validate >/dev/null; then desktop-file-validate "$entry"; fi
+          # A reinstall replaces both files in place.
+          HOME="$home" XDG_DATA_HOME= HRN_DESK_DOWNLOAD_BASE="$dist" sh install.sh
+          test "$(find "$home/.local/share" -name '.hrn-desk*' | wc -l)" -eq 0
+
+          bare="$RUNNER_TEMP/bare"
+          mkdir -p "$bare"
+          HOME="$bare" XDG_DATA_HOME= HRN_DESK_DOWNLOAD_BASE="$dist" sh install.sh --no-shortcut
+          HOME="$bare" XDG_DATA_HOME= HRN_DESK_NO_SHORTCUT=1 HRN_DESK_DOWNLOAD_BASE="$dist" sh install.sh
+          test -x "$bare/.local/bin/hrn-desk"
+          test ! -e "$bare/.local/share/applications/hrn-desk.desktop"
+          test ! -e "$bare/.local/share/icons"

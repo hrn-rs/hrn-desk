@@ -3,8 +3,13 @@
 #   irm https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.ps1 | iex
 #
 # Env: HRN_DESK_VERSION (tag such as v0.1.1, default latest), HRN_DESK_INSTALL_DIR (default
-# $env:LOCALAPPDATA\hrn\bin, next to hrn), HRN_DESK_NO_MODIFY_PATH=1 to leave the User PATH alone.
+# $env:LOCALAPPDATA\hrn\bin, next to hrn), HRN_DESK_NO_MODIFY_PATH=1 to leave the User PATH alone,
+# HRN_DESK_NO_SHORTCUT=1 (or -NoShortcut when run as a file) to skip the Start Menu shortcut.
+# HRN_DESK_DOWNLOAD_BASE takes the archives from another URL or a local directory instead of
+# the GitHub release, and HRN_DESK_START_MENU_DIR puts the shortcut elsewhere (both for tests).
 # Works on Windows PowerShell 5.1 and PowerShell 7+.
+
+param([switch]$NoShortcut)
 
 & {
     Set-StrictMode -Version 2.0
@@ -31,7 +36,9 @@
     if ($version -cnotmatch '^(latest|v?[0-9][A-Za-z0-9.+-]*)$') {
         Fail "invalid HRN_DESK_VERSION: $version"
     }
-    if ($version -eq 'latest') {
+    if ($env:HRN_DESK_DOWNLOAD_BASE) {
+        $base = $env:HRN_DESK_DOWNLOAD_BASE.TrimEnd('/', '\')
+    } elseif ($version -eq 'latest') {
         $base = "https://github.com/$repo/releases/latest/download"
     } else {
         if (-not $version.StartsWith('v')) { $version = "v$version" }
@@ -50,6 +57,14 @@
     # Windows PowerShell 5.1 may default to TLS 1.0.
     [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
 
+    function Fetch([string]$name, [string]$out) {
+        if (Test-Path -LiteralPath $base -PathType Container) {
+            Copy-Item -LiteralPath (Join-Path $base $name) -Destination $out
+        } else {
+            Invoke-WebRequest -UseBasicParsing -Uri "$base/$name" -OutFile $out
+        }
+    }
+
     $asset = "hrn-desk-$target.zip"
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ("hrn-desk-install-" + [Guid]::NewGuid().ToString('N'))
     New-Item -ItemType Directory -Path $tmp | Out-Null
@@ -58,8 +73,8 @@
         Write-Host "hrn-desk-install: downloading $asset ($version)"
         $zip = Join-Path $tmp $asset
         $sums = Join-Path $tmp 'SHA256SUMS.txt'
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/$asset" -OutFile $zip
-        Invoke-WebRequest -UseBasicParsing -Uri "$base/SHA256SUMS.txt" -OutFile $sums
+        Fetch $asset $zip
+        Fetch 'SHA256SUMS.txt' $sums
 
         $expected = $null
         foreach ($line in [IO.File]::ReadAllLines($sums)) {
@@ -123,6 +138,36 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
         }
         if (($env:Path.Split(';') | ForEach-Object { $_.TrimEnd('\') }) -notcontains $installDir.TrimEnd('\')) {
             $env:Path = "$env:Path;$installDir"
+        }
+    }
+
+    if ($NoShortcut -or $env:HRN_DESK_NO_SHORTCUT -eq '1') {
+        Write-Host 'hrn-desk-install: Start Menu shortcut skipped'
+    } else {
+        $programs = if ($env:HRN_DESK_START_MENU_DIR) {
+            $env:HRN_DESK_START_MENU_DIR
+        } else {
+            Join-Path $env:APPDATA 'Microsoft\Windows\Start Menu\Programs'
+        }
+        $lnk = Join-Path $programs 'hrn desk.lnk'
+        try {
+            New-Item -ItemType Directory -Force -Path $programs | Out-Null
+            # Rewritten from scratch, so a reinstall to another directory leaves no stale target.
+            Remove-Item -LiteralPath $lnk -Force -ErrorAction SilentlyContinue
+            $shell = New-Object -ComObject WScript.Shell
+            try {
+                $sc = $shell.CreateShortcut($lnk)
+                $sc.TargetPath = $exe
+                $sc.WorkingDirectory = $installDir
+                $sc.IconLocation = "$exe,0"
+                $sc.Description = 'hrn desk'
+                $sc.Save()
+            } finally {
+                [void][Runtime.InteropServices.Marshal]::ReleaseComObject($shell)
+            }
+            Write-Host "hrn-desk-install: Start Menu shortcut $lnk"
+        } catch {
+            Write-Warning "hrn-desk-install: Start Menu shortcut not created: $_"
         }
     }
 

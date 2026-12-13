@@ -104,7 +104,13 @@ jobs:
           stage="$RUNNER_TEMP/stage"
           mkdir -p "$stage" dist
           cp "target/$TARGET/release/hrn-desk" LICENSE README.md "$stage/"
-          COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/$ASSET" hrn-desk LICENSE README.md
+          files="hrn-desk LICENSE README.md"
+          # install.sh puts it in the hicolor theme next to the desktop entry.
+          case "$TARGET" in
+            *-linux-*) cp assets/hrn-desk-256.png "$stage/hrn-desk.png"; files="$files hrn-desk.png" ;;
+          esac
+          # shellcheck disable=SC2086
+          COPYFILE_DISABLE=1 tar -C "$stage" -czf "dist/$ASSET" $files
           check="$RUNNER_TEMP/check"
           mkdir -p "$check"
           tar -C "$check" -xzf "dist/$ASSET"
