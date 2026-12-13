@@ -14,6 +14,19 @@ backdrops. The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
 
 Both are the built-in `--mock` fleet on a physical display with Acrylic.
 
+<table>
+  <tr>
+    <td><img src="docs/assets/hrn_desk_light.png" alt="Light theme, transcript"></td>
+    <td><img src="docs/assets/hrn_desk_approval_light.png" alt="Light theme, approval card with a diff"></td>
+  </tr>
+  <tr>
+    <td align="center"><sub>Light theme: transcript</sub></td>
+    <td align="center"><sub>Light theme: tool approval with the pending diff</sub></td>
+  </tr>
+</table>
+
+The light shots were taken over remote desktop, so the window base is opaque instead of Acrylic.
+
 ## Quickstart
 
 Windows (PowerShell 5.1 or 7+):
@@ -122,6 +135,29 @@ Ctrl+, opens Settings:
 - Appearance: Dark, Light or System theme (System follows the Windows app theme), glass tint
   and gradient strength, saved to `%APPDATA%\hrn-desk\prefs.toml`.
 - Connection: daemon address, version, protocol, capabilities, hrn binary and config paths.
+- Remote: the phone listener and pairing, see below.
+
+## Phone companion
+
+<table>
+  <tr>
+    <td width="62%"><img src="docs/assets/hrn_desk_remote.png" alt="Settings, Remote: pairing QR"></td>
+    <td><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_mobile_dark.png" width="150" alt="hrn-mobile, dark"></a></td>
+    <td><a href="https://github.com/hrn-rs/hrn-mobile"><img src="docs/assets/hrn_mobile_light.png" width="150" alt="hrn-mobile, light"></a></td>
+  </tr>
+</table>
+
+Settings > Remote turns on the daemon's phone listener and pairs phones with it:
+
+- Network: Tailscale, Local network or This computer (loopback). An optional public URL covers
+  a reverse proxy or tunnel.
+- Pair a phone shows a QR code and a link with a one-time code that expires after a few minutes.
+  The code rides in the URL fragment (`#pair=`), so it does not reach proxy logs.
+- Each phone gets its own device token. Paired phones are listed below the QR and can be
+  disconnected one by one or all at once.
+- Download Android app opens the [hrn-mobile](https://github.com/hrn-rs/hrn-mobile) releases: a
+  native Flutter client for Android, and an unsigned `.ipa` for iPhone sideloading. Without it,
+  open the pairing link in Safari, then Share, Add to Home Screen to use the daemon's PWA.
 
 ## Window
 
