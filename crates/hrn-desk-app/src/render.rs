@@ -1308,8 +1308,10 @@ impl Render for Desk {
             (None, _) => div()
                 .flex_1()
                 .flex()
+                .flex_col()
                 .items_center()
                 .justify_center()
+                .gap(px(18.))
                 .child(mono(12., W4).child(match &self.store.connection {
                     Connection::Offline(err) => format!("daemon offline: {}", short(err, 120)),
                     Connection::Reconnecting(err) => {
@@ -1317,6 +1319,7 @@ impl Render for Desk {
                     }
                     _ => "no tabs yet".to_owned(),
                 }))
+                .children(self.daemon_start_panel("stage", cx).map(|p| p.w(px(620.))))
                 .into_any_element(),
             (Some(t), Some(ViewMode::Terminal)) if self.terminals.contains_key(&t.id) => {
                 let term = self.terminals[&t.id].clone();
@@ -1362,6 +1365,35 @@ impl Render for Desk {
                 .into_any_element(),
         };
 
+        // With a tab on screen the empty stage is hidden, so the Start button rides above it.
+        let banner = tab
+            .as_ref()
+            .filter(|_| !in_settings)
+            .and_then(|_| self.daemon_start_panel("banner", cx))
+            .map(|panel| {
+                let why = match &self.store.connection {
+                    Connection::Offline(err) => format!("Daemon offline: {}", short(err, 100)),
+                    Connection::Reconnecting(err) => {
+                        format!("Daemon not running: {}", short(err, 100))
+                    }
+                    _ => "Daemon not connected".to_owned(),
+                };
+                div()
+                    .flex_shrink_0()
+                    .mx(px(20.))
+                    .mt(px(10.))
+                    .px(px(14.))
+                    .py(px(10.))
+                    .rounded(px(10.))
+                    .border_1()
+                    .border_color(red(0.35))
+                    .bg(white(0.03))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.))
+                    .child(mono(11.5, W3).child(why))
+                    .child(panel)
+            });
         let root = div()
             .id("desk-root")
             .key_context(ROOT_CONTEXT)
@@ -1391,6 +1423,7 @@ impl Render for Desk {
                             .relative()
                             .flex()
                             .flex_col()
+                            .children(banner)
                             .when_some(tab.clone().filter(|_| !in_settings), |d, t| {
                                 d.child(self.stage_header(&t, cx))
                             })

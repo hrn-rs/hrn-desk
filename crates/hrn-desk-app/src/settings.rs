@@ -7,10 +7,11 @@ use std::path::PathBuf;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, Focusable, FontWeight, ScrollHandle,
-    SharedString, Subscription, Window, div, hsla, px,
+    AnyElement, ClickEvent, ClipboardItem, Context, Div, ElementId, Entity, Focusable, FontWeight,
+    ScrollHandle, SharedString, Subscription, Window, div, hsla, px,
 };
 use hrn_desk_core::Connection;
+use hrn_desk_core::autostart::{INSTALL_UNIX, INSTALL_WINDOWS, StartError};
 use hrn_desk_core::protocol::{AgentDriverKind, MuxConfigDto};
 use hrn_desk_core::settings::{
     APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField, TINT_RANGE,
@@ -19,7 +20,7 @@ use hrn_desk_core::settings::{
 use hrn_desk_core::streams::CoreMsg;
 
 use crate::controls::GLYPH_CLOSE;
-use crate::desk::{Backend, Desk};
+use crate::desk::{Backend, DaemonStart, Desk};
 use crate::input::{InputEvent, TextInput};
 use crate::theme::{MONO, W1, W2, W3, W4, W5, chip, ink, mono, red, white};
 use crate::widgets::{Segment, field_box, segmented, slider, switch};
@@ -454,7 +455,7 @@ impl Desk {
         let sections = vec![
             section_block(Section::General, self.general_section(state, window, cx)),
             section_block(Section::Appearance, self.appearance_section(cx)),
-            section_block(Section::Connection, self.connection_section()),
+            section_block(Section::Connection, self.connection_section(cx)),
         ];
         let footer = self.settings_footer(state, cx);
         div()
@@ -915,7 +916,98 @@ impl Desk {
             .child(transcript)
     }
 
-    fn connection_section(&self) -> Div {
+    /// The Start button, its progress and error, or the install lines when there is no `hrn`.
+    /// `None` while connected, and for a desk that may not start a daemon.
+    pub(crate) fn daemon_start_panel(&self, place: &str, cx: &mut Context<Self>) -> Option<Div> {
+        self.start_env.as_ref()?;
+        let down = matches!(
+            self.store.connection,
+            Connection::Offline(_) | Connection::Reconnecting(_)
+        );
+        if !down && self.daemon_start == DaemonStart::Idle
+            || matches!(self.store.connection, Connection::Live { .. })
+        {
+            return None;
+        }
+        let start = |label: &'static str, primary: bool, cx: &mut Context<Self>| {
+            button(
+                ElementId::Name(format!("{place}-start-daemon").into()),
+                label,
+                primary,
+                true,
+            )
+            .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| desk.start_daemon(cx)))
+        };
+        let panel = div().flex().flex_col().gap(px(10.));
+        Some(match &self.daemon_start {
+            DaemonStart::Busy(step) => panel.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.))
+                    .child(div().size(px(7.)).rounded_full().bg(white(0.6)))
+                    .child(mono(12., W2).child(format!("Starting hrn daemon: {step}"))),
+            ),
+            DaemonStart::Failed(StartError::NoBinary) => {
+                let line = |os: &'static str, cmd: &'static str, cx: &mut Context<Self>| {
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.))
+                        .child(div().text_size(px(11.5)).text_color(ink(W4)).child(os))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .child(
+                                    mono(11.5, W2)
+                                        .flex_1()
+                                        .min_w(px(0.))
+                                        .px(px(10.))
+                                        .py(px(6.))
+                                        .rounded(px(7.))
+                                        .bg(white(0.05))
+                                        .child(cmd),
+                                )
+                                .child(
+                                    button(
+                                        ElementId::Name(format!("{place}-copy-{os}").into()),
+                                        "Copy",
+                                        false,
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |desk, _: &ClickEvent, _, cx| {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(
+                                                cmd.to_owned(),
+                                            ));
+                                            desk.show_toast("Copied".into(), cx);
+                                        },
+                                    )),
+                                ),
+                        )
+                };
+                panel
+                    .child(
+                        div().text_size(px(12.5)).text_color(ink(W2)).child(
+                            "hrn is not installed. Run one of these, then start the daemon:",
+                        ),
+                    )
+                    .child(line("Windows", INSTALL_WINDOWS, cx))
+                    .child(line("Linux / macOS", INSTALL_UNIX, cx))
+                    .child(div().flex().child(start("Start hrn daemon", true, cx)))
+            }
+            DaemonStart::Failed(err) => panel
+                .child(div().flex().child(start("Start hrn daemon", true, cx)))
+                .child(error_line(err.to_string())),
+            DaemonStart::Idle => {
+                panel.child(div().flex().child(start("Start hrn daemon", true, cx)))
+            }
+        })
+    }
+
+    fn connection_section(&self, cx: &mut Context<Self>) -> Div {
         let (status, addr, version, protocol) = match &self.store.connection {
             Connection::Live {
                 addr,
@@ -965,6 +1057,27 @@ impl Desk {
             .as_ref()
             .map(|p| p.display().to_string())
             .unwrap_or_default();
+        let autostart = self.prefs.autostart;
+        let local = self.start_env.is_some().then(|| {
+            group("Local daemon")
+                .child(
+                    row(
+                        "Auto-start",
+                        Some("Starts hrn daemon in the background when the desk opens and none is running. Closing the desk leaves it running."),
+                    )
+                    .child(switch(
+                        "set-autostart",
+                        "Auto-start local daemon",
+                        autostart,
+                        move |desk, _, cx| {
+                            desk.prefs.autostart = !autostart;
+                            desk.save_prefs(cx);
+                        },
+                        cx,
+                    )),
+                )
+                .children(self.daemon_start_panel("settings", cx))
+        });
         div()
             .flex()
             .flex_col()
@@ -989,6 +1102,7 @@ impl Desk {
                         ),
                     ),
             )
+            .children(local)
             .child(
                 group("Files")
                     .child(info(
@@ -1099,8 +1213,8 @@ fn error_line(text: String) -> Div {
     div().text_size(px(12.)).text_color(red(0.95)).child(text)
 }
 
-fn button(
-    id: &'static str,
+pub(crate) fn button(
+    id: impl Into<gpui::ElementId>,
     label: &'static str,
     primary: bool,
     enabled: bool,

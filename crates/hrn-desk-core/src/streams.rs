@@ -64,6 +64,8 @@ pub enum CoreMsg {
         artifact_id: String,
         result: Result<ArtifactBody, String>,
     },
+    /// A local daemon start, from launch or the Start button.
+    DaemonStart(crate::autostart::Progress),
     /// Turns rebuilt from the agent's own session log.
     Transcript {
         tab_id: String,
@@ -156,7 +158,9 @@ pub fn spawn_mux_stream(client: Client, emit: Emit) -> StreamHandle {
                     CoreMsg::Disconnected(msg)
                 });
                 if attempt > 0 {
-                    sleep_unless_cancelled(&thread_handle, backoff(attempt));
+                    // A daemon the desk just started switches the endpoint and ends the wait.
+                    let generation = client.generation();
+                    wait_for_retry(&thread_handle, &client, generation, backoff(attempt));
                 }
             }
         })
@@ -377,6 +381,38 @@ fn replay_hole(
         last_seq = last_seq.max(env.seq);
     }
     None
+}
+
+/// Starts a local daemon off the UI thread. With `auto`, only when the startup decision says
+/// so; a start that succeeds re-reads the run file before reporting, so the mux stream
+/// reconnects at once.
+pub fn spawn_daemon_start(
+    discovery: crate::discovery::DiscoveryEnv,
+    client: Client,
+    auto: Option<(crate::autostart::Mode, bool)>,
+    emit: Emit,
+) {
+    use crate::autostart::{self, Progress};
+    std::thread::Builder::new()
+        .name("hrn-desk-daemon-start".into())
+        .spawn(move || {
+            if let Some((mode, enabled)) = auto
+                && autostart::auto_start(mode, enabled, autostart::probe(&discovery)).is_err()
+            {
+                return;
+            }
+            let step_emit = emit.clone();
+            let result = autostart::start_local(
+                &discovery,
+                &autostart::BinaryEnv::from_process(),
+                &|step| step_emit(CoreMsg::DaemonStart(Progress::Step(step))),
+            );
+            if result.is_ok() {
+                client.rediscover();
+            }
+            emit(CoreMsg::DaemonStart(Progress::Done(result)));
+        })
+        .ok();
 }
 
 /// Runs a fleet operation off the UI thread and reports the outcome.

@@ -1,5 +1,6 @@
 //! Protocol client and normalized store for `hrn-desk`.
 
+pub mod autostart;
 pub mod client;
 pub mod context;
 pub mod discovery;

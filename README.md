@@ -35,6 +35,19 @@ example `v0.1.1`) to pin a release, `HRN_DESK_INSTALL_DIR` for another directory
 `HRN_DESK_NO_MODIFY_PATH=1` to keep the PATH unchanged. Archives are named
 `hrn-desk-<target>.zip` / `.tar.gz`, the same scheme as `hrn`.
 
+The installers also add a launcher: `hrn desk.lnk` in the Start Menu on Windows (icon from the
+exe, rewritten on every reinstall), and `~/.local/share/applications/hrn-desk.desktop` with a
+256px icon in `~/.local/share/icons/hicolor` on Linux. Skip it with `HRN_DESK_NO_SHORTCUT=1`, or
+with `-NoShortcut` / `--no-shortcut` when you run the script from a file
+(`curl ... | sh -s -- --no-shortcut`).
+
+When no daemon is running, the desk starts `hrn daemon` in the background at launch (Settings >
+Connection > Auto-start local daemon, on by default). It looks for `hrn` on `PATH`, then in
+`~/.cargo/bin`, `%LOCALAPPDATA%\hrn\bin` and `~/.local/bin`. The daemon keeps running after the
+desk closes. If it stops later, the desk shows a Start hrn daemon button; without an `hrn`
+binary it shows the install commands instead. The desk never starts a daemon with `--mock`,
+`--read-only`, `--addr` / `HRN_DESK_ADDR` or `--run-file`.
+
 On Linux the binary needs the X11/Wayland, xkbcommon, fontconfig and Vulkan runtime libraries your
 desktop already ships. Other platforms: build from source below.
 

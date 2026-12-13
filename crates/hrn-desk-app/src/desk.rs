@@ -11,6 +11,8 @@ use gpui::{
     App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
     ScrollHandle, Subscription, Task, Window, actions, px,
 };
+use hrn_desk_core::autostart::{self, Progress, StartError, Step};
+use hrn_desk_core::discovery::DiscoveryEnv;
 use hrn_desk_core::endpoint::{Endpoint, EndpointSource};
 use hrn_desk_core::ops::is_busy;
 use hrn_desk_core::protocol::{
@@ -147,6 +149,15 @@ pub enum Backend {
     Mock,
 }
 
+/// The Start button's state.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum DaemonStart {
+    #[default]
+    Idle,
+    Busy(String),
+    Failed(StartError),
+}
+
 pub struct PaletteState {
     pub input: Entity<TextInput>,
     pub selected: usize,
@@ -218,6 +229,9 @@ pub struct Desk {
     pub(crate) prefs_path: Option<PathBuf>,
     pub(crate) settings: Option<SettingsState>,
     pub(crate) hrn_binary: Option<HrnBinary>,
+    /// Where a desk-started daemon writes its run file; `None` when this desk may not start one.
+    pub(crate) start_env: Option<DiscoveryEnv>,
+    pub(crate) daemon_start: DaemonStart,
     /// Drafts of open `ask` forms by ask id.
     pub(crate) asks: HashMap<String, AskDraft>,
     /// `--mock` keeps its config files here, never in the real ones.
@@ -237,18 +251,29 @@ fn env_var(key: &str) -> Option<String> {
     std::env::var(key).ok().filter(|v| !v.trim().is_empty())
 }
 
+fn discovery_env(opts: &Options) -> DiscoveryEnv {
+    let mut env = DiscoveryEnv::from_process();
+    if opts.profile.is_some() {
+        env.profile.clone_from(&opts.profile);
+    }
+    env
+}
+
+pub(crate) fn start_mode(opts: &Options) -> autostart::Mode {
+    autostart::Mode {
+        mock: opts.mock,
+        read_only: opts.read_only,
+        pinned: opts.addr.is_some() || env_var("HRN_DESK_ADDR").is_some(),
+        run_file: opts.run_file.is_some(),
+    }
+}
+
 /// `--addr` or `HRN_DESK_ADDR` pins the address (token from `HRN_DESK_TOKEN`, else the run
 /// file read once); otherwise the client follows the run file across daemon restarts.
 fn live_client(opts: &Options) -> (Client, Option<String>) {
     let source = match &opts.run_file {
         Some(path) => EndpointSource::RunFile(path.clone()),
-        None => {
-            let mut env = hrn_desk_core::discovery::DiscoveryEnv::from_process();
-            if opts.profile.is_some() {
-                env.profile.clone_from(&opts.profile);
-            }
-            EndpointSource::Discover(env)
-        }
+        None => EndpointSource::Discover(discovery_env(opts)),
     };
     let Some(addr) = opts.addr.clone().or_else(|| env_var("HRN_DESK_ADDR")) else {
         return Client::discover(source, opts.read_only);
@@ -367,6 +392,8 @@ impl Desk {
             .and_then(|p| DeskPrefs::load(p).ok())
             .unwrap_or_default();
 
+        let mode = start_mode(&opts);
+        let start_env = mode.can_start().is_ok().then(|| discovery_env(&opts));
         let mut desk = Self {
             blur: opts.blur,
             opts,
@@ -406,6 +433,8 @@ impl Desk {
             prefs_path,
             settings: None,
             hrn_binary: None,
+            start_env,
+            daemon_start: DaemonStart::Idle,
             asks: HashMap::new(),
             mock_dir,
             toast: None,
@@ -419,6 +448,14 @@ impl Desk {
         };
         if desk.opts.mock {
             desk.load_mock(cx);
+        }
+        if let (Some(env), Some(client)) = (desk.start_env.clone(), desk.client().cloned()) {
+            streams::spawn_daemon_start(
+                env,
+                client,
+                Some((mode, desk.prefs.autostart)),
+                desk.emit.clone(),
+            );
         }
         if let Some(smoke) = desk.opts.smoke.clone() {
             desk.schedule_smoke(smoke, cx);
@@ -537,6 +574,7 @@ impl Desk {
                 self.smoke.transcript_updates += 1;
                 self.transcripts.insert(tab_id, turns);
             }
+            CoreMsg::DaemonStart(progress) => self.on_daemon_start(progress, cx),
             CoreMsg::Config(config) => self.set_config(*config),
             CoreMsg::SettingsSaved { config, error } => self.on_settings_saved(config, error, cx),
             CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
@@ -899,6 +937,39 @@ impl Desk {
             let old = self.terminal_order.remove(0);
             self.terminals.remove(&old);
         }
+    }
+
+    /// Runs the same start as launch does, whatever the auto-start pref says.
+    pub(crate) fn start_daemon(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.daemon_start, DaemonStart::Busy(_)) {
+            return;
+        }
+        let (Some(env), Some(client)) = (self.start_env.clone(), self.client().cloned()) else {
+            return;
+        };
+        self.daemon_start = DaemonStart::Busy("looking for hrn".into());
+        streams::spawn_daemon_start(env, client, None, self.emit.clone());
+        cx.notify();
+    }
+
+    fn on_daemon_start(&mut self, progress: Progress, cx: &mut Context<Self>) {
+        self.daemon_start = match progress {
+            Progress::Step(Step::WaitingForOtherDesk) => {
+                DaemonStart::Busy("another hrn desk is starting it".into())
+            }
+            Progress::Step(Step::Spawning(exe)) => {
+                DaemonStart::Busy(format!("launching {}", exe.display()))
+            }
+            Progress::Step(Step::Waiting { pid }) => {
+                DaemonStart::Busy(format!("waiting for pid {pid} to write run.json"))
+            }
+            Progress::Done(Ok(autostart::Outcome::Started { pid })) => {
+                self.show_toast(format!("Started hrn daemon, pid {pid}"), cx);
+                DaemonStart::Idle
+            }
+            Progress::Done(Ok(autostart::Outcome::Running { .. })) => DaemonStart::Idle,
+            Progress::Done(Err(err)) => DaemonStart::Failed(err),
+        };
     }
 
     pub fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
@@ -1577,6 +1648,7 @@ impl Desk {
             "streamed_tabs": self.tab_streams.len(),
             "artifact_cache_bytes": self.store.artifacts.bytes(),
             "read_only": self.read_only(),
+            "daemon_start": format!("{:?}", self.daemon_start),
             "workspaces": self.store.workspaces.len(),
             "tabs": self.store.tabs.len(),
             "structured_tabs": self.store.tabs.iter().filter(|t| t.is_structured()).count(),

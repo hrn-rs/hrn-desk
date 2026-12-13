@@ -421,6 +421,8 @@ pub struct DeskPrefs {
     /// Reasoning blocks start open.
     pub full_reasoning: bool,
     pub tool_cards: ToolCards,
+    /// Start `hrn daemon` at launch when none is running.
+    pub autostart: bool,
 }
 
 impl Default for DeskPrefs {
@@ -431,6 +433,7 @@ impl Default for DeskPrefs {
             models: BTreeMap::new(),
             full_reasoning: true,
             tool_cards: ToolCards::Expanded,
+            autostart: true,
         }
     }
 }
@@ -469,6 +472,13 @@ impl DeskPrefs {
         {
             prefs.tool_cards = v;
         }
+        if let Some(v) = doc
+            .get("daemon")
+            .and_then(|t| t.get("autostart"))
+            .and_then(Item::as_bool)
+        {
+            prefs.autostart = v;
+        }
         if let Some(models) = doc.get("models").and_then(Item::as_table_like) {
             for (key, item) in models.iter() {
                 let driver = serde_json::from_value::<AgentDriverKind>(Value::String(key.into()));
@@ -492,6 +502,7 @@ impl DeskPrefs {
             let transcript = table(doc, "transcript");
             set(transcript, "full_reasoning", self.full_reasoning);
             set(transcript, "tool_calls", self.tool_cards.as_str());
+            set(table(doc, "daemon"), "autostart", self.autostart);
             let models = table(doc, "models");
             for driver in AgentDriverKind::ALL {
                 let key = driver_key(driver);
@@ -722,6 +733,25 @@ mod tests {
         assert!(text.contains("tool_calls = \"compact\""), "{text}");
         assert_eq!(DeskPrefs::load(&path).unwrap(), prefs);
         assert_eq!(ToolCards::parse(" Collapsed "), Some(ToolCards::Collapsed));
+    }
+
+    #[test]
+    fn autostart_defaults_on_and_persists() {
+        let dir = Scratch::new("autostart");
+        let path = dir.0.join("prefs.toml");
+        assert!(DeskPrefs::load(&path).unwrap().autostart);
+        std::fs::write(&path, "[appearance]\ntint = 0.7\n").unwrap();
+        assert!(DeskPrefs::load(&path).unwrap().autostart);
+        let prefs = DeskPrefs {
+            autostart: false,
+            ..DeskPrefs::load(&path).unwrap()
+        };
+        prefs.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[daemon]\nautostart = false"), "{text}");
+        let back = DeskPrefs::load(&path).unwrap();
+        assert!(!back.autostart);
+        assert_eq!(back.tint, 0.7);
     }
 
     #[test]
