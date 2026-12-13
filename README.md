@@ -35,7 +35,22 @@ example `v0.1.1`) to pin a release, `HRN_DESK_INSTALL_DIR` for another directory
 `HRN_DESK_NO_MODIFY_PATH=1` to keep the PATH unchanged. Archives are named
 `hrn-desk-<target>.zip` / `.tar.gz`, the same scheme as `hrn`.
 
-The installers also add a launcher: `hrn desk.lnk` in the Start Menu on Windows (icon from the
+Package managers: [hrn-rs/homebrew-tap](https://github.com/hrn-rs/homebrew-tap) (macOS, Linux)
+and [hrn-rs/scoop-bucket](https://github.com/hrn-rs/scoop-bucket) (Windows).
+
+```bash
+brew install hrn-rs/tap/hrn-desk
+```
+
+```powershell
+scoop bucket add hrn-rs https://github.com/hrn-rs/scoop-bucket
+scoop install hrn-desk
+```
+
+Scoop also adds the Start Menu shortcut `hrn desk`. Upgrade with `brew upgrade hrn-desk` or
+`scoop update hrn-desk`.
+
+install.ps1 and install.sh also add a launcher: `hrn desk.lnk` in the Start Menu on Windows (icon from the
 exe, rewritten on every reinstall), and `~/.local/share/applications/hrn-desk.desktop` with a
 256px icon in `~/.local/share/icons/hicolor` on Linux. Skip it with `HRN_DESK_NO_SHORTCUT=1`, or
 with `-NoShortcut` / `--no-shortcut` when you run the script from a file
