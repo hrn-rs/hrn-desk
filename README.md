@@ -136,6 +136,25 @@ Ctrl+, opens Settings:
   and gradient strength, saved to `%APPDATA%\hrn-desk\prefs.toml`.
 - Connection: daemon address, version, protocol, capabilities, hrn binary and config paths.
 - Remote: the phone listener and pairing, see below.
+- Updates: hrn-desk and hrn daemon versions, see below.
+
+## Updates
+
+Once a day hrn-desk asks `api.github.com` for the latest hrn-rs/hrn-desk release (with the
+cached ETag, so an unchanged answer costs no rate limit) and shows a small pill in the title bar
+when a newer one exists; its cross hides that version. Nothing identifying is sent. Turn it off
+with the Settings switch (`[update] auto_check = false` in `prefs.toml`) or `HRN_NO_UPDATE_CHECK=1`;
+Check now still works. The answer is cached in `%APPDATA%\hrn-desk\update-check.json`.
+
+Update & Restart (standalone installs only) downloads the release archive and
+`SHA256SUMS.txt` over https from GitHub hosts only, refuses the archive unless its SHA-256
+matches, extracts only the `hrn-desk` binary, swaps it in through `hrn-desk.exe.old` and
+reopens the desk without taking focus. Scoop, Homebrew and WinGet installs show the package
+manager's command instead.
+
+With hrn 0.1.5 or newer, the same section shows the daemon's own update state
+(`GET /v1/update`). Stage update asks the daemon to download and verify `hrn.exe.new` next to its
+binary; the running daemon and its tabs are not touched.
 
 ## Phone companion
 

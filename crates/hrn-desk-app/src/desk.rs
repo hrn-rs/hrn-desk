@@ -235,6 +235,7 @@ pub struct Desk {
     pub(crate) settings: Option<SettingsState>,
     pub(crate) hrn_binary: Option<HrnBinary>,
     pub(crate) remote: crate::remote::RemoteView,
+    pub(crate) updates: crate::updates::UpdateView,
     /// Where a desk-started daemon writes its run file; `None` when this desk may not start one.
     pub(crate) start_env: Option<DiscoveryEnv>,
     pub(crate) daemon_start: DaemonStart,
@@ -467,6 +468,7 @@ impl Desk {
             settings: None,
             hrn_binary: None,
             remote: crate::remote::RemoteView::default(),
+            updates: crate::updates::UpdateView::default(),
             start_env,
             daemon_start: DaemonStart::Idle,
             asks: HashMap::new(),
@@ -490,6 +492,9 @@ impl Desk {
                 Some((mode, desk.prefs.autostart)),
                 desk.emit.clone(),
             );
+        }
+        if desk.opts.smoke.is_none() {
+            desk.init_updates(cx);
         }
         if let Some(smoke) = desk.opts.smoke.clone() {
             desk.schedule_smoke(smoke, cx);
