@@ -16,6 +16,7 @@ pub mod settings;
 pub mod store;
 pub mod streams;
 pub mod transcript;
+pub mod update;
 
 pub use client::{Client, ClientError};
 pub use store::{Connection, Item, Priority, Store, Timeline, Turn, TurnState};

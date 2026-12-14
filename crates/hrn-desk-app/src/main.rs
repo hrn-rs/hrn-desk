@@ -13,6 +13,7 @@ mod remote;
 mod render;
 mod settings;
 mod theme;
+mod updates;
 mod widgets;
 
 use std::path::PathBuf;
@@ -259,6 +260,10 @@ mod tests {
             Some(Section::Remote)
         );
         assert_eq!(Section::from_select("Settings"), Some(Section::General));
+        assert_eq!(
+            Section::from_select("settings:updates"),
+            Some(Section::Updates)
+        );
         assert_eq!(Section::from_select("settings:nope"), None);
         assert_eq!(Section::from_select("director"), None);
     }

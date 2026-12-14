@@ -31,14 +31,16 @@ pub enum Section {
     Appearance,
     Connection,
     Remote,
+    Updates,
 }
 
 impl Section {
-    const ALL: [Self; 4] = [
+    const ALL: [Self; 5] = [
         Self::General,
         Self::Appearance,
         Self::Connection,
         Self::Remote,
+        Self::Updates,
     ];
 
     const fn label(self) -> &'static str {
@@ -47,6 +49,7 @@ impl Section {
             Self::Appearance => "Appearance",
             Self::Connection => "Connection",
             Self::Remote => "Remote",
+            Self::Updates => "Updates",
         }
     }
 
@@ -229,6 +232,7 @@ impl Desk {
             },
         ));
         self.refresh_remote();
+        self.refresh_daemon_update(cx);
         if self.hrn_binary.is_none() {
             self.hrn_binary = Some(HrnBinary::default());
             cx.spawn(async move |this, cx| {
@@ -494,7 +498,7 @@ impl Desk {
         // A short last section never reaches the upper third; at the bottom it is the one in view.
         let max = f32::from(scroll.max_offset().height);
         let current = if max > 0. && -f32::from(scroll.offset().y) >= max - 1. {
-            Section::Remote
+            Section::Updates
         } else {
             current
         };
@@ -530,6 +534,7 @@ impl Desk {
             section_block(Section::Appearance, self.appearance_section(cx)),
             section_block(Section::Connection, self.connection_section(cx)),
             section_block(Section::Remote, self.remote_section(state, window, cx)),
+            section_block(Section::Updates, self.updates_section(cx)),
         ];
         let footer = self.settings_footer(state, cx);
         div()

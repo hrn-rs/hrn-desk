@@ -19,7 +19,11 @@ alacritty_terminal = "0.26"
 base64 = "0.22"
 futures = "0.3"
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
+flate2 = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-native-certs = "0.8"
 serde = { version = "1", features = ["derive"] }
+sha2 = "0.10"
 serde_json = "1"
 toml_edit = "0.25"
 tungstenite = { version = "0.30", default-features = false, features = ["handshake"] }

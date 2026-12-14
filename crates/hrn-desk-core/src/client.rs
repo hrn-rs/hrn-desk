@@ -20,6 +20,7 @@ use crate::remote::{
     PairingState, PairingStatusDto, RemoteConfigDto, RemoteRole, RemoteStatusDto,
     RevokeAllResponse,
 };
+use crate::update::{DaemonUpdate, ManagedRefusal};
 
 /// Slack on top of `wait_ms` before a long-poll counts as a dead connection.
 const LONG_POLL_SLACK: Duration = Duration::from_secs(10);
@@ -49,6 +50,24 @@ impl std::error::Error for ClientError {}
 impl From<HttpError> for ClientError {
     fn from(err: HttpError) -> Self {
         Self::Http(err)
+    }
+}
+
+/// Why `POST /v1/update/stage` did not stage.
+#[derive(Debug)]
+pub enum StageError {
+    /// A package manager owns the daemon binary; its update command, when the daemon sent one.
+    Managed(Option<String>),
+    Client(ClientError),
+}
+
+impl std::fmt::Display for StageError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Managed(Some(cmd)) => write!(f, "installed by a package manager: run `{cmd}`"),
+            Self::Managed(None) => write!(f, "installed by a package manager"),
+            Self::Client(err) => write!(f, "{err}"),
+        }
     }
 }
 
@@ -316,6 +335,50 @@ impl Client {
         serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
     }
 
+    /// `GET /v1/update`; `None` from a daemon that predates the route.
+    pub fn update_status(&self) -> Result<Option<DaemonUpdate>, ClientError> {
+        match self.get("/v1/update") {
+            Ok(status) => Ok(Some(status)),
+            Err(ClientError::Http(err)) if matches!(err.status(), Some(404 | 405)) => Ok(None),
+            Err(err) => Err(err),
+        }
+    }
+
+    /// `POST /v1/update/check`: the daemon asks GitHub now.
+    pub fn update_check(&self) -> Result<DaemonUpdate, ClientError> {
+        self.send_json(
+            "update check",
+            "POST",
+            "/v1/update/check",
+            &serde_json::json!({}),
+        )
+    }
+
+    /// `POST /v1/update/stage`: the daemon downloads and verifies `hrn.exe.new` next to its
+    /// binary. It keeps running; nothing is replaced.
+    pub fn update_stage(&self) -> Result<DaemonUpdate, StageError> {
+        match self.send_json(
+            "update stage",
+            "POST",
+            "/v1/update/stage",
+            &serde_json::json!({}),
+        ) {
+            Ok(status) => Ok(status),
+            Err(ClientError::Http(HttpError::Status(409, body))) => {
+                match serde_json::from_str::<ManagedRefusal>(&body) {
+                    Ok(refusal) => Err(StageError::Managed(refusal.command)),
+                    Err(_) => Err(StageError::Client(ClientError::Http(HttpError::Status(
+                        409, body,
+                    )))),
+                }
+            }
+            Err(ClientError::Http(HttpError::Api {
+                status: 409, code, ..
+            })) if code == "managed_install" => Err(StageError::Managed(None)),
+            Err(err) => Err(StageError::Client(err)),
+        }
+    }
+
     pub fn remote(&self) -> Result<RemoteStatusDto, ClientError> {
         self.get("/v1/remote")
     }
@@ -473,6 +536,56 @@ mod tests {
             let _ = sock.read(&mut buf);
         });
         (addr, rx)
+    }
+
+    #[test]
+    fn daemon_update_routes_tolerate_old_daemons_and_managed_installs() {
+        let (addr, _) = serve_once("404 Not Found", r#"{"error":"no route"}"#);
+        let client = Client::new(&run_file(addr), true);
+        assert_eq!(client.update_status().unwrap(), None);
+
+        let (addr, seen) = serve_once(
+            "200 OK",
+            r#"{"current":"0.1.4","latest":"0.1.5","update_available":true,"install_method":"standalone","staged":null}"#,
+        );
+        let client = Client::new(&run_file(addr), true);
+        let st = client.update_status().unwrap().unwrap();
+        assert_eq!(st.available(), Some("0.1.5"));
+        assert!(
+            seen.recv()
+                .unwrap()
+                .starts_with("GET /v1/update HTTP/1.1\r\n")
+        );
+
+        let (addr, seen) = serve_once(
+            "409 Conflict",
+            r#"{"error":"managed_install","command":"scoop update hrn"}"#,
+        );
+        let client = Client::new(&run_file(addr), false);
+        match client.update_stage() {
+            Err(StageError::Managed(cmd)) => assert_eq!(cmd.as_deref(), Some("scoop update hrn")),
+            other => panic!("{other:?}"),
+        }
+        assert!(
+            seen.recv()
+                .unwrap()
+                .starts_with("POST /v1/update/stage HTTP/1.1\r\n")
+        );
+
+        let (addr, _) = serve_once(
+            "200 OK",
+            r#"{"current":"0.1.4","latest":"0.1.5","staged":{"version":"0.1.5","path":"C:\\h\\hrn.exe.new"}}"#,
+        );
+        let client = Client::new(&run_file(addr), false);
+        let st = client.update_stage().unwrap();
+        assert_eq!(st.staged.unwrap().path, r"C:\h\hrn.exe.new");
+
+        // Staging is a mutation; a read-only desk never sends it.
+        let client = Client::new(&run_file("127.0.0.1:1".into()), true);
+        assert!(matches!(
+            client.update_stage(),
+            Err(StageError::Client(ClientError::ReadOnly(_)))
+        ));
     }
 
     #[test]

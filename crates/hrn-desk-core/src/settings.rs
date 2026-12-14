@@ -476,6 +476,8 @@ pub struct DeskPrefs {
     pub tool_cards: ToolCards,
     /// Start `hrn daemon` at launch when none is running.
     pub autostart: bool,
+    /// Look for a new hrn-desk release in the background, at most once a day.
+    pub update_check: bool,
 }
 
 impl Default for DeskPrefs {
@@ -488,6 +490,7 @@ impl Default for DeskPrefs {
             full_reasoning: true,
             tool_cards: ToolCards::Expanded,
             autostart: true,
+            update_check: true,
         }
     }
 }
@@ -541,6 +544,13 @@ impl DeskPrefs {
         {
             prefs.autostart = v;
         }
+        if let Some(v) = doc
+            .get("update")
+            .and_then(|t| t.get("auto_check"))
+            .and_then(Item::as_bool)
+        {
+            prefs.update_check = v;
+        }
         if let Some(models) = doc.get("models").and_then(Item::as_table_like) {
             for (key, item) in models.iter() {
                 let driver = serde_json::from_value::<AgentDriverKind>(Value::String(key.into()));
@@ -566,6 +576,7 @@ impl DeskPrefs {
             set(transcript, "full_reasoning", self.full_reasoning);
             set(transcript, "tool_calls", self.tool_cards.as_str());
             set(table(doc, "daemon"), "autostart", self.autostart);
+            set(table(doc, "update"), "auto_check", self.update_check);
             let models = table(doc, "models");
             for driver in AgentDriverKind::ALL {
                 let key = driver_key(driver);
@@ -850,6 +861,21 @@ mod tests {
         let back = DeskPrefs::load(&path).unwrap();
         assert!(!back.autostart);
         assert_eq!(back.tint, 0.7);
+    }
+
+    #[test]
+    fn update_check_defaults_on_and_persists() {
+        let dir = Scratch::new("update-check");
+        let path = dir.0.join("prefs.toml");
+        assert!(DeskPrefs::load(&path).unwrap().update_check);
+        let prefs = DeskPrefs {
+            update_check: false,
+            ..DeskPrefs::default()
+        };
+        prefs.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("[update]\nauto_check = false"), "{text}");
+        assert!(!DeskPrefs::load(&path).unwrap().update_check);
     }
 
     #[test]
