@@ -18,6 +18,7 @@ gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.5" }
 alacritty_terminal = "0.26"
 base64 = "0.22"
 futures = "0.3"
+image = { version = "0.25.8", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 chrono = { version = "0.4", default-features = false, features = ["clock"] }
 flate2 = "1"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }

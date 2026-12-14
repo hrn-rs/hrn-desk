@@ -484,7 +484,7 @@ impl Desk {
         let text = turn.user_text.trim();
 
         if text.is_empty()
-            && let Some(images) = self.bubble_images(&turn.images)
+            && let Some(images) = self.bubble_images(&turn.images, cx)
         {
             return div()
                 .flex()
@@ -629,7 +629,7 @@ impl Desk {
                                     .text(SegKey::prompt(ti), prompt_shown(text, long && !open)),
                             ),
                     )
-                    .children(self.bubble_images(&turn.images))
+                    .children(self.bubble_images(&turn.images, cx))
                     .when(long, |d| {
                         d.child(
                             hit(format!("prompt-more-{ti}"))
