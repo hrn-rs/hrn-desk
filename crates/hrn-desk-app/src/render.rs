@@ -1269,6 +1269,7 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.smoke.frames += 1;
+        self.sel.borrow_mut().hits.clear();
         self.apply_theme(window);
         let tab = self.selected_tab().cloned();
         let mode = tab.as_ref().map(|t| self.view_mode(t));
@@ -1340,18 +1341,22 @@ impl Render for Desk {
             }
             // The list runs under the glass composer; its bottom padding keeps the pinned end
             // of the feed clear of it.
-            (Some(_), _) => div()
-                .flex_1()
-                .min_h(px(0.))
-                .child(
-                    list(self.list.clone(), cx.processor(Self::render_row))
-                        .size_full()
-                        .pb(px(feed_bottom_inset(
-                            tray.is_some(),
-                            self.composer.read(cx).extra_height(),
-                        ))),
-                )
-                .into_any_element(),
+            (Some(_), _) => {
+                let inset =
+                    feed_bottom_inset(tray.is_some(), self.composer.read(cx).extra_height());
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
+                    .child(
+                        list(self.list.clone(), cx.processor(Self::render_row))
+                            .size_full()
+                            .pb(px(inset)),
+                    )
+                    .child(self.selection_layer(inset, cx))
+                    .into_any_element()
+            }
         };
 
         // With a tab on screen the empty stage is hidden, so the Start button rides above it.

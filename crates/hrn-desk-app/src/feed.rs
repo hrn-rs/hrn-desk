@@ -20,6 +20,7 @@ use hrn_desk_core::{Turn, TurnState};
 use crate::desk::Desk;
 use crate::diff::{self, LineKind};
 use crate::markdown;
+use crate::select::{SegKey, Segment, copy_button};
 use crate::theme::{
     ICONS, MONO, STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, code_bg, fail, ink, mono, ok, tone,
 };
@@ -599,11 +600,10 @@ impl Desk {
                                 d.max_h(px(23. * COLLAPSED_PROMPT_LINES as f32))
                                     .overflow_hidden()
                             })
-                            .child(if long && !open {
-                                collapsed_prompt(text)
-                            } else {
-                                text.to_owned()
-                            }),
+                            .child(
+                                self.sel_scope()
+                                    .text(SegKey::prompt(ti), prompt_shown(text, long && !open)),
+                            ),
                     )
                     .when(long, |d| {
                         d.child(
@@ -809,7 +809,21 @@ impl Desk {
             } => self.thinking(key, text, *live, *duration_ms, cx),
             Item::Message { text, .. } => div()
                 .py(px(2.))
-                .child(markdown::render(&format!("md-{ti}-{si}-{ii}"), text))
+                .flex()
+                .flex_col()
+                .gap(px(4.))
+                .child(markdown::render(
+                    &format!("md-{ti}-{si}-{ii}"),
+                    text,
+                    &self.sel_scope(),
+                    SegKey::item(ti, si, ii),
+                ))
+                .when(!text.trim().is_empty(), |d| {
+                    d.child(div().flex().ml(px(-8.)).child(copy_button(
+                        format!("copy-md-{ti}-{si}-{ii}"),
+                        text.trim().to_owned(),
+                    )))
+                })
                 .into_any_element(),
             Item::Tool(tool) => self.tool_row(key, tool, false, cx).into_any_element(),
             Item::Diff {
@@ -1094,7 +1108,10 @@ impl Desk {
                         .text_size(px(13.))
                         .line_height(px(21.))
                         .text_color(ink(W4))
-                        .child(text.trim().to_owned()),
+                        .child(
+                            self.sel_scope()
+                                .text(SegKey::item(key.0, key.1, key.2), text.trim().to_owned()),
+                        ),
                 )
             })
             .into_any_element()
@@ -1210,6 +1227,17 @@ impl Desk {
             "\u{203A}"
         };
         let show_command = long_command;
+        // The whole output, not the preview: the card may hold more than it shows.
+        let copy = open
+            .then(|| {
+                let out = text.trim_end();
+                if out.trim().is_empty() {
+                    command.clone()
+                } else {
+                    out.to_owned()
+                }
+            })
+            .filter(|t| !t.trim().is_empty());
         hit(format!("tool-{}-{}-{}", key.0, key.1, key.2))
             .flex()
             .flex_col()
@@ -1328,20 +1356,36 @@ impl Desk {
                                     }),
                             )
                         })
-                        .when_some(more, |d, label| {
+                        .when(more.is_some() || copy.is_some(), |d| {
                             d.child(
-                                hit(format!("tool-more-{}-{}-{}", key.0, key.1, key.2))
-                                    .text_size(px(11.5))
-                                    .text_color(ink(W4))
-                                    .cursor_pointer()
-                                    .hover(|d| d.text_color(ink(W1)))
-                                    .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                                        if !desk.full_output.remove(&key) {
-                                            desk.full_output.insert(key);
-                                        }
-                                        cx.notify();
-                                    }))
-                                    .child(label),
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .when_some(more, |d, label| {
+                                        d.child(
+                                            hit(format!("tool-more-{}-{}-{}", key.0, key.1, key.2))
+                                                .text_size(px(11.5))
+                                                .text_color(ink(W4))
+                                                .cursor_pointer()
+                                                .hover(|d| d.text_color(ink(W1)))
+                                                .on_click(cx.listener(
+                                                    move |desk, _: &ClickEvent, _, cx| {
+                                                        if !desk.full_output.remove(&key) {
+                                                            desk.full_output.insert(key);
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(label),
+                                        )
+                                    })
+                                    .child(div().flex_1())
+                                    .when_some(copy, |d, text| {
+                                        d.child(copy_button(
+                                            format!("copy-tool-{}-{}-{}", key.0, key.1, key.2),
+                                            text,
+                                        ))
+                                    }),
                             )
                         }),
                 )
@@ -1691,6 +1735,54 @@ fn diff_line_runs(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> (String, V
         text.push_str(&span);
     }
     (text, runs)
+}
+
+fn prompt_shown(text: &str, collapsed: bool) -> String {
+    if collapsed {
+        collapsed_prompt(text)
+    } else {
+        text.to_owned()
+    }
+}
+
+impl Desk {
+    /// The selectable texts of turn `ti` as the feed shows them, in reading order.
+    pub(crate) fn turn_segments(&self, ti: usize) -> Vec<Segment> {
+        let Some(turn) = self.turns.get(ti) else {
+            return Vec::new();
+        };
+        let mut out = Vec::new();
+        let text = turn.user_text.trim();
+        if !text.is_empty() && system_prompt(text).is_none() {
+            let long = text.len() > COLLAPSED_PROMPT_CHARS
+                || text.lines().count() > COLLAPSED_PROMPT_LINES;
+            let open = self.is_open((ti, PROMPT, 0), false);
+            out.push(Segment::new(
+                SegKey::prompt(ti),
+                prompt_shown(text, long && !open),
+                "\n\n",
+            ));
+        }
+        for (si, step) in turn.steps.iter().enumerate() {
+            for (ii, item) in step.items.iter().enumerate() {
+                let key = SegKey::item(ti, si, ii);
+                match item {
+                    Item::Message { text, .. } => out.extend(markdown::segments(key, text)),
+                    Item::Thinking { text, .. }
+                        if !text.trim().is_empty()
+                            && self.is_open(
+                                (ti, si, ii),
+                                self.fold.unwrap_or(self.prefs.full_reasoning),
+                            ) =>
+                    {
+                        out.push(Segment::new(key, text.trim(), "\n\n"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        out
+    }
 }
 
 /// The head of a long prompt: at most `COLLAPSED_PROMPT_LINES` lines and
