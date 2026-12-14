@@ -1,0 +1,12 @@
+[
+  {
+    "created_ms": 1797229913360,
+    "id": "dev_6bc93214102ee713",
+    "kind": "e2ee",
+    "last_seen_ms": 0,
+    "name": "iPhone - Safari",
+    "platform": "ios-pwa",
+    "role": "control",
+    "state": "pending"
+  }
+]

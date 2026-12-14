@@ -84,15 +84,29 @@ impl RemoteRoute {
     }
 }
 
-/// Which routes the daemon offers phones.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+/// Which routes the daemon offers phones. The daemon treats a missing toggle as on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RemoteRoutes {
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub lan: bool,
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub tailscale: bool,
-    #[serde(default)]
+    #[serde(default = "yes")]
     pub relay: bool,
+}
+
+const fn yes() -> bool {
+    true
+}
+
+impl Default for RemoteRoutes {
+    fn default() -> Self {
+        Self {
+            lan: true,
+            tailscale: true,
+            relay: true,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -292,6 +306,19 @@ pub enum PairingState {
 }
 
 impl PairingState {
+    pub const fn wire(self) -> &'static str {
+        match self {
+            Self::Waiting => "waiting",
+            Self::Confirm => "confirm",
+            Self::Granted => "granted",
+            Self::Denied => "denied",
+            Self::Expired => "expired",
+            Self::Contested => "contested",
+            Self::Interrupted => "interrupted",
+            Self::Unknown => "unknown",
+        }
+    }
+
     /// No later poll can change the outcome: the QR is burned or gone.
     pub const fn is_final(self) -> bool {
         matches!(
@@ -396,6 +423,9 @@ pub struct DeviceInfo {
     pub state: Option<DeviceState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_route: Option<RemoteRoute>,
+    /// What the phone said it is when it paired, e.g. `ios-pwa` or `android`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub platform: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

@@ -335,13 +335,20 @@ impl Client {
         self.send_json("pairing code", "POST", "/v1/remote/pairings", &req)
     }
 
-    /// Waits up to `wait_ms` for the pairing to change, then reports where it stands.
+    /// Waits up to `wait_ms` for the pairing to leave `seen`, then reports where it stands.
+    /// Without `seen` the daemon compares against the state it last told any poller, so a
+    /// second watcher (`hrn remote pair`) could make this call sleep through a change.
     pub fn pairing_status(
         &self,
         pairing_id: &str,
         wait_ms: u64,
+        seen: Option<PairingState>,
     ) -> Result<PairingStatusDto, ClientError> {
-        let path = format!("{}?wait_ms={wait_ms}", pairing_path(pairing_id)?);
+        let mut path = format!("{}?wait_ms={wait_ms}", pairing_path(pairing_id)?);
+        if let Some(seen) = seen {
+            path.push_str("&seen=");
+            path.push_str(seen.wire());
+        }
         let ep = self.endpoint()?;
         let timeout = Duration::from_millis(wait_ms).saturating_add(LONG_POLL_SLACK);
         let resp = http::request_with_timeout(&ep.addr, &ep.token, "GET", &path, None, timeout)?;
@@ -476,12 +483,24 @@ mod tests {
         );
         // A read-only desk still watches pairings; only deciding is a mutation.
         let client = Client::new(&run_file(addr), true);
-        let st = client.pairing_status("pr_1", 25_000).unwrap();
+        let st = client.pairing_status("pr_1", 25_000, None).unwrap();
         assert_eq!(st.state, PairingState::Confirm);
         assert_eq!(st.request.unwrap().code_display(), "482 913");
         let req = seen.recv().unwrap();
         assert!(
             req.starts_with("GET /v1/remote/pairings/pr_1?wait_ms=25000 HTTP/1.1\r\n"),
+            "{req}"
+        );
+
+        let (addr, seen) = serve_once("200 OK", r#"{"state":"granted","device_id":"dev_1"}"#);
+        let client = Client::new(&run_file(addr), true);
+        let st = client
+            .pairing_status("pr_1", 25_000, Some(PairingState::Confirm))
+            .unwrap();
+        assert_eq!(st.state, PairingState::Granted);
+        let req = seen.recv().unwrap();
+        assert!(
+            req.starts_with("GET /v1/remote/pairings/pr_1?wait_ms=25000&seen=confirm HTTP/1.1\r\n"),
             "{req}"
         );
     }
@@ -516,7 +535,7 @@ mod tests {
         let client = Client::new(&run_file("127.0.0.1:9".into()), false);
         for bad in ["", "../devices", "pr_1?x=1", "pr 1"] {
             assert!(matches!(
-                client.pairing_status(bad, 0),
+                client.pairing_status(bad, 0, None),
                 Err(ClientError::Decode(_))
             ));
         }

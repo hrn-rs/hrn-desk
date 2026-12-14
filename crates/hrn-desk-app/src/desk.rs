@@ -507,6 +507,7 @@ impl Desk {
                 self.store.apply_tab_events(&tab.id, &script);
             }
         }
+        self.load_mock_remote(cx);
         self.smoke.snapshots += 1;
         self.sync_asks(cx);
         self.select_default(cx);
