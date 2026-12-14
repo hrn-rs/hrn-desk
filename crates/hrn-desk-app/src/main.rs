@@ -25,7 +25,7 @@ use gpui::{
 use crate::desk::{Desk, Options, Smoke};
 use hrn_desk_core::settings::ThemeChoice;
 
-const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--theme dark|light|system] [--select TAB] [--view feed|terminal] \
+const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--theme dark|light|system] [--select TAB|settings[:SECTION]] [--view feed|terminal] \
 [--addr HOST:PORT] [--run-file PATH] [--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] \
 [--hidden] [--version]";
 
@@ -183,6 +183,10 @@ fn main() {
                 None => Bounds::centered(None, size(px(1480.), px(920.)), cx),
             };
             let opts = args.opts.clone();
+            let open_settings = opts
+                .select
+                .as_deref()
+                .and_then(settings::Section::from_select);
             let window = cx
                 .open_window(
                     WindowOptions {
@@ -205,6 +209,9 @@ fn main() {
             window
                 .update(cx, |desk, window, cx| {
                     window.focus(&desk.focus_handle(cx));
+                    if let Some(section) = open_settings {
+                        desk.open_settings(section, window, cx);
+                    }
                     cx.notify();
                 })
                 .ok();
@@ -242,6 +249,18 @@ mod tests {
         assert_eq!(buf, format!("{VERSION}\n").into_bytes());
         assert_eq!(parse(&["--version"]).err().as_deref(), Some(VERSION));
         assert_eq!(parse(&["--help"]).err().as_deref(), Some(USAGE));
+    }
+
+    #[test]
+    fn select_can_open_a_settings_section() {
+        use settings::Section;
+        assert_eq!(
+            Section::from_select("settings:remote"),
+            Some(Section::Remote)
+        );
+        assert_eq!(Section::from_select("Settings"), Some(Section::General));
+        assert_eq!(Section::from_select("settings:nope"), None);
+        assert_eq!(Section::from_select("director"), None);
     }
 
     #[test]

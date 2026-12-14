@@ -1,0 +1,11 @@
+{
+  "bind": "loopback",
+  "enabled": true,
+  "legacy_bearer": false,
+  "port": 53904,
+  "routes": {
+    "lan": true,
+    "relay": false,
+    "tailscale": true
+  }
+}

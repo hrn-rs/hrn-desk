@@ -49,6 +49,19 @@ impl Section {
             Self::Remote => "Remote",
         }
     }
+
+    /// `--select settings` or `--select settings:<section>` opens Settings at launch.
+    pub(crate) fn from_select(select: &str) -> Option<Self> {
+        let select = select.trim().to_lowercase();
+        let rest = select.strip_prefix("settings")?;
+        let name = rest.strip_prefix(':').unwrap_or(rest);
+        if name.is_empty() {
+            return Some(Self::General);
+        }
+        Self::ALL
+            .into_iter()
+            .find(|s| s.label().eq_ignore_ascii_case(name))
+    }
 }
 
 /// The `hrn` on `PATH` and what it says about itself.
