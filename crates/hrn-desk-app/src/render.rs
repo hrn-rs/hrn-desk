@@ -27,8 +27,8 @@ use crate::widgets::tip;
 const COMPOSER_HEIGHT: f32 = 112.;
 const TRAY_HEIGHT: f32 = 112.;
 
-/// Space under the last feed row: the composer as tall as it has grown, its 18 px offset
-/// and some air.
+/// Space under the last feed row: the composer as tall as it has grown (text lines and the
+/// attachment tray), its 18 px offset and some air.
 fn feed_bottom_inset(tray: bool, composer_extra: f32) -> f32 {
     COMPOSER_HEIGHT + composer_extra + 30. + if tray { TRAY_HEIGHT + 12. } else { 0. }
 }
@@ -905,6 +905,12 @@ impl Desk {
             })
     }
 
+    /// Height the composer has grown past [`COMPOSER_HEIGHT`].
+    fn composer_extra(&self, stage_width: f32, cx: &mut Context<Self>) -> f32 {
+        let width = (stage_width - 56.).min(STAGE_MAX_WIDTH);
+        self.composer.read(cx).extra_height() + self.attach_tray_height(width)
+    }
+
     fn composer_layer(&self, stage_width: f32, cx: &mut Context<Self>) -> impl IntoElement {
         let tab = self.selected_tab();
         let parent = self
@@ -1051,6 +1057,7 @@ impl Desk {
     fn tray_layer(
         &mut self,
         request: &ApprovalRequest,
+        stage_width: f32,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let seen = *self
@@ -1107,7 +1114,7 @@ impl Desk {
             .right_0()
             .bottom(px(20.
                 + COMPOSER_HEIGHT
-                + self.composer.read(cx).extra_height()
+                + self.composer_extra(stage_width, cx)
                 + 12.))
             .flex()
             .justify_center()
@@ -1350,8 +1357,7 @@ impl Render for Desk {
             // The list runs under the glass composer; its bottom padding keeps the pinned end
             // of the feed clear of it.
             (Some(_), _) => {
-                let inset =
-                    feed_bottom_inset(tray.is_some(), self.composer.read(cx).extra_height());
+                let inset = feed_bottom_inset(tray.is_some(), self.composer_extra(stage_width, cx));
                 div()
                     .flex_1()
                     .min_h(px(0.))
@@ -1432,7 +1438,7 @@ impl Render for Desk {
                             })
                             .child(stage_body)
                             .when_some(tray.filter(|_| !in_settings), |d, (_, request)| {
-                                d.child(self.tray_layer(&request, cx))
+                                d.child(self.tray_layer(&request, stage_width, cx))
                             })
                             .when(!in_settings, |d| {
                                 d.child(self.composer_layer(stage_width, cx))

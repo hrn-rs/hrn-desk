@@ -16,6 +16,11 @@ use crate::theme::{ICONS, W2, W4, fail, ink, mono, tone};
 
 pub(crate) const DROP_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const THUMB: f32 = 44.;
+const CHIP_W: f32 = 236.;
+const CHIP_H: f32 = THUMB + 8.;
+const CHIP_GAP: f32 = 8.;
+const TRAY_PAD_X: f32 = 14.;
+const ERROR_LINE: f32 = 17.;
 const BUBBLE_THUMB: f32 = 96.;
 
 #[derive(Clone)]
@@ -231,14 +236,15 @@ impl Desk {
         if self.attach.items.is_empty() && self.attach.error.is_none() {
             return None;
         }
-        let mut row = div().flex().flex_wrap().gap(px(8.));
+        let mut row = div().flex().flex_wrap().gap(px(CHIP_GAP));
         for (i, a) in self.attach.items.iter().enumerate() {
             row = row.child(
                 div()
                     .flex()
                     .items_center()
                     .gap(px(8.))
-                    .h(px(THUMB + 8.))
+                    .w(px(CHIP_W))
+                    .h(px(CHIP_H))
                     .pl(px(4.))
                     .pr(px(6.))
                     .rounded(px(10.))
@@ -260,9 +266,10 @@ impl Desk {
                     )
                     .child(
                         div()
+                            .flex_1()
+                            .min_w(px(0.))
                             .flex()
                             .flex_col()
-                            .max_w(px(140.))
                             .child(
                                 div()
                                     .truncate()
@@ -297,7 +304,7 @@ impl Desk {
         }
         Some(
             div()
-                .px(px(14.))
+                .px(px(TRAY_PAD_X))
                 .flex()
                 .flex_col()
                 .gap(px(6.))
@@ -312,6 +319,11 @@ impl Desk {
                     )
                 }),
         )
+    }
+
+    /// How much taller the composer is with the tray in it, for a composer `width` wide.
+    pub(crate) fn attach_tray_height(&self, width: f32) -> f32 {
+        tray_height(self.attach.items.len(), self.attach.error.is_some(), width)
     }
 
     /// Thumbnails of the images a prompt carried.
@@ -334,6 +346,21 @@ impl Desk {
         }
         Some(row)
     }
+}
+
+/// Chip rows plus the error line, the gaps between them and the composer's 8 px gap.
+pub(crate) fn tray_height(items: usize, error: bool, width: f32) -> f32 {
+    if items == 0 && !error {
+        return 0.;
+    }
+    let per_row =
+        (((width - 2. * TRAY_PAD_X + CHIP_GAP) / (CHIP_W + CHIP_GAP)).floor() as usize).max(1);
+    let rows = items.div_ceil(per_row);
+    let mut h = rows as f32 * CHIP_H + rows.saturating_sub(1) as f32 * CHIP_GAP;
+    if error {
+        h += ERROR_LINE + if rows > 0 { 6. } else { 0. };
+    }
+    h + 8.
 }
 
 pub(crate) fn on_drop_listener(
@@ -399,6 +426,18 @@ mod tests {
             "{base}{sep}mux-attachments{sep}a.exe"
         )));
         assert!(!previewable("mux-attachments/a.png"));
+    }
+
+    #[test]
+    fn tray_height_counts_wrapped_rows_and_the_error_line() {
+        assert_eq!(tray_height(0, false, 900.), 0.);
+        let one = tray_height(1, false, 900.);
+        assert_eq!(one, CHIP_H + 8.);
+        assert_eq!(tray_height(3, false, 900.), one, "three chips fit one row");
+        assert_eq!(tray_height(4, false, 900.), 2. * CHIP_H + CHIP_GAP + 8.);
+        assert_eq!(tray_height(2, false, 200.), 2. * CHIP_H + CHIP_GAP + 8.);
+        assert_eq!(tray_height(1, true, 900.), one + ERROR_LINE + 6.);
+        assert_eq!(tray_height(0, true, 900.), ERROR_LINE + 8.);
     }
 
     #[test]
