@@ -751,7 +751,11 @@ impl Desk {
     }
 
     fn source_matches(&self, source: &TurnsSource, tab: &TabDto) -> bool {
-        let timeline = self.store.timelines.get(&tab.id).filter(|t| !t.turns.is_empty());
+        let timeline = self
+            .store
+            .timelines
+            .get(&tab.id)
+            .filter(|t| !t.turns.is_empty());
         let transcript = self.transcripts.get(&tab.id).filter(|t| !t.is_empty());
         match (source, timeline, transcript) {
             (TurnsSource::Timeline(g, s, v, n), Some(t), _) => {
@@ -769,7 +773,9 @@ impl Desk {
                 TurnsSource::Timeline(t.generation, t.last_seq, t.version, t.turns.len())
             }
             _ => match self.transcripts.get(&tab.id) {
-                Some(turns) if !turns.is_empty() => TurnsSource::Transcript(Arc::as_ptr(turns) as usize),
+                Some(turns) if !turns.is_empty() => {
+                    TurnsSource::Transcript(Arc::as_ptr(turns) as usize)
+                }
                 _ => TurnsSource::Legacy(tab.chat_history.clone()),
             },
         }
@@ -2033,14 +2039,34 @@ mod tests {
             let before = d.turns.clone();
             assert!(!before.is_empty());
 
-            let seq = d.store.timelines.get("tab_core_sd").map_or(0, |t| t.last_seq) + 1;
+            let seq = d
+                .store
+                .timelines
+                .get("tab_core_sd")
+                .map_or(0, |t| t.last_seq)
+                + 1;
             let events = vec![turn_start("tab_core_sd", seq)];
-            d.on_core(CoreMsg::TabEvents { tab_id: "tab_core_sd".into(), events }, cx);
-            assert!(Arc::ptr_eq(&before, &d.turns), "the selected feed was rebuilt");
+            d.on_core(
+                CoreMsg::TabEvents {
+                    tab_id: "tab_core_sd".into(),
+                    events,
+                },
+                cx,
+            );
+            assert!(
+                Arc::ptr_eq(&before, &d.turns),
+                "the selected feed was rebuilt"
+            );
 
             let seq = d.store.timelines["tab_core_dag"].last_seq + 1;
             let events = vec![turn_start("tab_core_dag", seq)];
-            d.on_core(CoreMsg::TabEvents { tab_id: "tab_core_dag".into(), events }, cx);
+            d.on_core(
+                CoreMsg::TabEvents {
+                    tab_id: "tab_core_dag".into(),
+                    events,
+                },
+                cx,
+            );
             assert_eq!(d.turns.len(), before.len() + 1);
         });
     }
