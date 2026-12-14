@@ -573,6 +573,9 @@ impl Desk {
             return;
         }
         let asked = was != PairingState::Confirm && self.remote.flow.state == PairingState::Confirm;
+        if asked && self.settings.is_some() {
+            self.scroll_settings_to(crate::settings::Section::Remote);
+        }
         if asked
             && self.settings.is_none()
             && let Some(req) = &self.remote.flow.request
@@ -926,7 +929,22 @@ impl Desk {
             .children(self.remote.error.clone().map(error_line));
         let pair = enabled.then(|| self.pairing_group(&status, read_only, cx));
         let devices = self.devices_group(&status, read_only, cx);
-        body.child(access).children(pair).child(devices)
+        // A waiting phone outranks everything else here, the QR included.
+        let card = match (&self.remote.flow.request, self.remote.flow.state) {
+            (Some(req), PairingState::Confirm) if enabled => {
+                let role = self
+                    .remote
+                    .pairing
+                    .as_ref()
+                    .map_or(RemoteRole::Control, |p| p.role);
+                Some(self.confirm_card(req, role, read_only, cx))
+            }
+            _ => None,
+        };
+        body.children(card)
+            .child(access)
+            .children(pair)
+            .child(devices)
     }
 
     pub(crate) fn apply_remote_url(&mut self, cx: &mut Context<Self>) {
@@ -1248,7 +1266,7 @@ impl Desk {
                 "The phone dropped before finishing. It can scan this code again.",
                 true,
             )),
-            PairingState::Confirm => Some(("A phone is waiting for your answer below.", false)),
+            PairingState::Confirm => Some(("A phone is waiting for your answer above.", false)),
             _ if e2ee => Some(("Waiting for a phone to scan it", false)),
             _ => None,
         };
@@ -1265,12 +1283,6 @@ impl Desk {
                 left / 60,
                 left % 60
             ),
-        };
-        let card = match (&flow.request, flow.state) {
-            (Some(req), PairingState::Confirm) => {
-                Some(self.confirm_card(req, pairing.role, read_only, cx))
-            }
-            _ => None,
         };
         group
             .child(
@@ -1360,7 +1372,6 @@ impl Desk {
                             .child(phone_app(cx)),
                     ),
             )
-            .children(card)
     }
 
     fn confirm_card(
