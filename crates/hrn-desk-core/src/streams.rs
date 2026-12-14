@@ -55,6 +55,8 @@ pub enum CoreMsg {
     TabEvents {
         tab_id: String,
         events: Vec<TabEventEnvelope>,
+        /// [`StreamHandle::id`] of the stream that read them.
+        stream: usize,
     },
     TabStreamClosed {
         tab_id: String,
@@ -118,6 +120,11 @@ impl StreamHandle {
         if self.is_cancelled() {
             let _ = socket.shutdown(std::net::Shutdown::Both);
         }
+    }
+
+    /// Same for every clone of one handle, different between handles.
+    pub fn id(&self) -> usize {
+        Arc::as_ptr(&self.stop) as usize
     }
 }
 
@@ -355,6 +362,7 @@ pub fn spawn_tab_stream(
                                 emit(CoreMsg::TabEvents {
                                     tab_id: tab_id.clone(),
                                     events,
+                                    stream: thread_handle.id(),
                                 });
                             }
                             !refill
@@ -572,8 +580,13 @@ mod tests {
         let handle = spawn_tab_stream(Client::new(&run, true), "t".into(), 0, 0, emit);
 
         let next_seqs = || match rx.recv_timeout(Duration::from_secs(5)) {
-            Ok(CoreMsg::TabEvents { tab_id, events }) => {
+            Ok(CoreMsg::TabEvents {
+                tab_id,
+                events,
+                stream,
+            }) => {
                 assert_eq!(tab_id, "t");
+                assert_eq!(stream, handle.id());
                 events.iter().map(|e| e.seq).collect::<Vec<_>>()
             }
             other => panic!("expected tab events, got {other:?}"),
