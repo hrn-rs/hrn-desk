@@ -135,6 +135,16 @@ impl Desk {
         self.config_raw.is_object()
     }
 
+    /// Scrolls open Settings to the top of `section` without switching anything else.
+    pub(crate) fn scroll_settings_to(&mut self, section: Section) {
+        if let Some(state) = self.settings.as_mut() {
+            state.section = section;
+            state.scroll.scroll_to_top_of_item(
+                Section::ALL.iter().position(|s| *s == section).unwrap_or(0),
+            );
+        }
+    }
+
     pub fn open_settings(&mut self, section: Section, window: &mut Window, cx: &mut Context<Self>) {
         self.palette = None;
         self.menu = None;
@@ -251,6 +261,16 @@ impl Desk {
         {
             let ix = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
             state.scroll.scroll_to_top_of_item(ix);
+            // The new scroll view has no bounds until it paints, so the first scroll lands a
+            // header's height too far; aim again once it has them.
+            cx.on_next_frame(window, move |_, window, cx| {
+                cx.on_next_frame(window, move |desk, _, cx| {
+                    if desk.settings.as_ref().is_some_and(|s| s.section == section) {
+                        desk.scroll_settings_to(section);
+                        cx.notify();
+                    }
+                });
+            });
         }
         window.focus(&self.focus);
         cx.notify();
