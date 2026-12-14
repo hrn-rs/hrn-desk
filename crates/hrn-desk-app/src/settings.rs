@@ -138,13 +138,13 @@ impl Desk {
         self.config_raw.is_object()
     }
 
-    /// Scrolls open Settings to the top of `section` without switching anything else.
+    /// Shows `section` in open Settings, from its top.
     pub(crate) fn scroll_settings_to(&mut self, section: Section) {
         if let Some(state) = self.settings.as_mut() {
+            if state.section != section {
+                state.scroll.set_offset(gpui::point(px(0.), px(0.)));
+            }
             state.section = section;
-            state.scroll.scroll_to_top_of_item(
-                Section::ALL.iter().position(|s| *s == section).unwrap_or(0),
-            );
         }
     }
 
@@ -152,11 +152,8 @@ impl Desk {
         self.palette = None;
         self.menu = None;
         self.modal = None;
-        if let Some(state) = self.settings.as_mut() {
-            state.section = section;
-            state.scroll.scroll_to_top_of_item(
-                Section::ALL.iter().position(|s| *s == section).unwrap_or(0),
-            );
+        if self.settings.is_some() {
+            self.scroll_settings_to(section);
             cx.notify();
             return;
         }
@@ -260,22 +257,6 @@ impl Desk {
             scroll: ScrollHandle::new(),
             _subs: subs,
         });
-        if section != Section::General
-            && let Some(state) = self.settings.as_ref()
-        {
-            let ix = Section::ALL.iter().position(|s| *s == section).unwrap_or(0);
-            state.scroll.scroll_to_top_of_item(ix);
-            // The new scroll view has no bounds until it paints, so the first scroll lands a
-            // header's height too far; aim again once it has them.
-            cx.on_next_frame(window, move |_, window, cx| {
-                cx.on_next_frame(window, move |desk, _, cx| {
-                    if desk.settings.as_ref().is_some_and(|s| s.section == section) {
-                        desk.scroll_settings_to(section);
-                        cx.notify();
-                    }
-                });
-            });
-        }
         window.focus(&self.focus);
         cx.notify();
     }
@@ -479,29 +460,7 @@ impl Desk {
             return div().into_any_element();
         };
         let scroll = &state.scroll;
-        // The last section whose heading has reached the upper third of the view.
-        // Child bounds are laid out unscrolled, so the view line moves down by the offset.
-        let view_top = f32::from(scroll.bounds().top())
-            + f32::from(scroll.bounds().size.height) / 3.
-            - f32::from(scroll.offset().y);
-        let current = Section::ALL
-            .into_iter()
-            .enumerate()
-            .filter(|(i, _)| {
-                scroll
-                    .bounds_for_item(*i)
-                    .is_some_and(|b| f32::from(b.top()) <= view_top)
-            })
-            .map(|(_, s)| s)
-            .next_back()
-            .unwrap_or(Section::General);
-        // A short last section never reaches the upper third; at the bottom it is the one in view.
-        let max = f32::from(scroll.max_offset().height);
-        let current = if max > 0. && -f32::from(scroll.offset().y) >= max - 1. {
-            Section::Updates
-        } else {
-            current
-        };
+        let current = state.section;
         let nav = Section::ALL
             .into_iter()
             .map(|section| {
@@ -529,13 +488,14 @@ impl Desk {
                     .child(section.label())
             })
             .collect::<Vec<_>>();
-        let sections = vec![
-            section_block(Section::General, self.general_section(state, window, cx)),
-            section_block(Section::Appearance, self.appearance_section(cx)),
-            section_block(Section::Connection, self.connection_section(cx)),
-            section_block(Section::Remote, self.remote_section(state, window, cx)),
-            section_block(Section::Updates, self.updates_section(cx)),
-        ];
+        let body = match current {
+            Section::General => self.general_section(state, window, cx),
+            Section::Appearance => self.appearance_section(cx),
+            Section::Connection => self.connection_section(cx),
+            Section::Remote => self.remote_section(state, window, cx),
+            Section::Updates => self.updates_section(cx),
+        };
+        let page = section_block(current, body);
         let footer = self.settings_footer(state, cx);
         div()
             .flex_1()
@@ -598,7 +558,7 @@ impl Desk {
                                     .overflow_y_scroll()
                                     .track_scroll(scroll)
                                     .pr(px(24.))
-                                    .children(sections),
+                                    .child(page),
                             )
                             .child(footer),
                     ),
