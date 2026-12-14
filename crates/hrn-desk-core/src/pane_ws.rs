@@ -15,6 +15,7 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::protocol::Message;
 
 use crate::client::Client;
+use crate::http::loopback_addr;
 use crate::protocol::PtyWsControl;
 use crate::streams::{StreamHandle, wait_for_retry};
 
@@ -129,7 +130,7 @@ fn run_pane(
             .parse()
             .map_err(|_| "bad token header".to_string())?,
     );
-    let stream = TcpStream::connect(addr).map_err(|e| e.to_string())?;
+    let stream = TcpStream::connect(loopback_addr(addr)?).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).ok();
     let (mut socket, _) = tungstenite::client(request, stream).map_err(|e| e.to_string())?;
     socket

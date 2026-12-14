@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
 
 use crate::discovery::{self, DiscoveryEnv};
+use crate::http::loopback_addr;
 use crate::protocol::RunFile;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -70,6 +71,9 @@ pub fn decide(
     }
     match read() {
         Ok(run) => {
+            if let Err(err) = loopback_addr(&run.addr) {
+                return Decision::Unavailable(err);
+            }
             let next = Endpoint::from(&run);
             if current == Some(&next) {
                 Decision::Keep
@@ -193,6 +197,30 @@ mod tests {
             decide(Some(&cur), true, || panic!("a pinned endpoint never reads")),
             Decision::Keep
         );
+    }
+
+    #[test]
+    fn a_non_loopback_run_file_is_refused() {
+        let cur = Endpoint::from(&run("127.0.0.1:11399", "a", 7));
+        for addr in ["192.168.1.5:11399", "0.0.0.0:11399", "evil.example:11399"] {
+            match decide(Some(&cur), false, || Ok(run(addr, "a", 7))) {
+                Decision::Unavailable(err) => assert!(err.contains(addr), "{err}"),
+                other => panic!("{addr}: {other:?}"),
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("hrn-desk-endpoint-lo-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("run.json");
+        std::fs::write(
+            &path,
+            serde_json::json!({"pid": 1, "addr": "203.0.113.9:11399", "token": "t"}).to_string(),
+        )
+        .unwrap();
+        let (ep, err) = DaemonEndpoint::discover(EndpointSource::RunFile(path));
+        assert!(err.unwrap().contains("not a loopback address"));
+        assert!(ep.current().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

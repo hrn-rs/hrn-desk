@@ -2,7 +2,7 @@
 //! `Content-Length` and chunked bodies, and an incremental SSE reader for event streams.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpStream;
+use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
 #[derive(Debug)]
@@ -96,7 +96,22 @@ pub struct Head {
     pub content_type: Option<String>,
 }
 
+/// The daemon only listens on loopback, and every request carries its bearer token, so an
+/// address from a run file or `--addr` that points anywhere else is refused before connecting.
+pub fn loopback_addr(addr: &str) -> Result<SocketAddr, String> {
+    let parsed: SocketAddr = addr
+        .parse()
+        .map_err(|_| format!("daemon address {addr:?} is not an IP:port"))?;
+    if !parsed.ip().to_canonical().is_loopback() {
+        return Err(format!(
+            "daemon address {addr} is not a loopback address; refusing to send the daemon token there"
+        ));
+    }
+    Ok(parsed)
+}
+
 fn connect(addr: &str, timeout: Option<Duration>) -> Result<TcpStream, HttpError> {
+    let addr = loopback_addr(addr).map_err(HttpError::Protocol)?;
     let stream = TcpStream::connect(addr)?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(timeout)?;
@@ -482,6 +497,43 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn only_loopback_addresses_are_accepted() {
+        for ok in [
+            "127.0.0.1:11399",
+            "127.8.9.10:1",
+            "[::1]:11399",
+            "[::ffff:127.0.0.1]:1",
+        ] {
+            assert!(loopback_addr(ok).is_ok(), "{ok}");
+        }
+        for bad in [
+            "10.0.0.5:11399",
+            "0.0.0.0:11399",
+            "[::]:11399",
+            "[2001:db8::1]:11399",
+            "[::ffff:10.0.0.5]:1",
+            "localhost:11399",
+            "evil.example:80",
+            "127.0.0.1",
+            "",
+        ] {
+            assert!(loopback_addr(bad).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn a_remote_address_never_gets_the_token() {
+        let err = request("192.0.2.1:11399", "secret", "GET", "/v1/health", None).unwrap_err();
+        assert!(
+            matches!(&err, HttpError::Protocol(msg) if msg.contains("not a loopback address")),
+            "{err}"
+        );
+        let err = stream_sse_batches("192.0.2.1:11399", "secret", "/v1/events", None, |_| true)
+            .unwrap_err();
+        assert!(matches!(err, HttpError::Protocol(_)), "{err}");
     }
 
     fn serve_once(response: &'static [u8]) -> String {
