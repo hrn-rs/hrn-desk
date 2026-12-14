@@ -106,6 +106,14 @@ pub fn bind_keys(cx: &mut App) {
     ]);
 }
 
+/// What the selected tab's turns were built from, to tell when they can have changed.
+#[derive(Clone, Debug, PartialEq)]
+enum TurnsSource {
+    Timeline(u64, u64, u64, usize),
+    Transcript(usize),
+    Legacy(Vec<hrn_desk_core::protocol::ChatTurnEntry>),
+}
+
 #[derive(Clone, Debug)]
 pub struct Options {
     pub mock: bool,
@@ -207,6 +215,7 @@ pub struct Desk {
     pub(crate) rows: Vec<RowKey>,
     pub(crate) turns: Arc<Vec<Turn>>,
     list_tab: Option<String>,
+    list_source: Option<TurnsSource>,
     transcripts: HashMap<String, Arc<Vec<Turn>>>,
     transcript_watches: HashMap<String, StreamHandle>,
     transcript_order: Vec<String>,
@@ -445,6 +454,7 @@ impl Desk {
             rows: Vec::new(),
             turns: Arc::default(),
             list_tab: None,
+            list_source: None,
             transcripts: HashMap::new(),
             transcript_watches: HashMap::new(),
             transcript_order: Vec::new(),
@@ -740,6 +750,31 @@ impl Desk {
         }
     }
 
+    fn source_matches(&self, source: &TurnsSource, tab: &TabDto) -> bool {
+        let timeline = self.store.timelines.get(&tab.id).filter(|t| !t.turns.is_empty());
+        let transcript = self.transcripts.get(&tab.id).filter(|t| !t.is_empty());
+        match (source, timeline, transcript) {
+            (TurnsSource::Timeline(g, s, v, n), Some(t), _) => {
+                (t.generation, t.last_seq, t.version, t.turns.len()) == (*g, *s, *v, *n)
+            }
+            (TurnsSource::Transcript(p), None, Some(t)) => Arc::as_ptr(t) as usize == *p,
+            (TurnsSource::Legacy(h), None, None) => *h == tab.chat_history,
+            _ => false,
+        }
+    }
+
+    fn turns_source(&self, tab: &TabDto) -> TurnsSource {
+        match self.store.timelines.get(&tab.id) {
+            Some(t) if !t.turns.is_empty() => {
+                TurnsSource::Timeline(t.generation, t.last_seq, t.version, t.turns.len())
+            }
+            _ => match self.transcripts.get(&tab.id) {
+                Some(turns) if !turns.is_empty() => TurnsSource::Transcript(Arc::as_ptr(turns) as usize),
+                _ => TurnsSource::Legacy(tab.chat_history.clone()),
+            },
+        }
+    }
+
     /// Starts following the tab's session log when it lives on this machine.
     fn ensure_transcript(&mut self, tab: &TabDto) {
         let Some(path) = tab.transcript_path.clone() else {
@@ -864,12 +899,21 @@ impl Desk {
 
     /// Re-splices the stage list after the selected tab's turns changed.
     pub fn sync_list(&mut self) {
+        // Runs after every core message: events for other tabs must not copy this one's history.
+        if let (Some(tab), Some(source)) = (self.selected_tab(), self.list_source.as_ref())
+            && self.list_tab.as_deref() == Some(tab.id.as_str())
+            && self.source_matches(source, tab)
+        {
+            return;
+        }
         let Some(tab) = self.selected_tab().cloned() else {
             self.list.reset(0);
             self.rows.clear();
             self.turns = Arc::default();
+            self.list_source = None;
             return;
         };
+        self.list_source = Some(self.turns_source(&tab));
         let turns = self.tab_turns(&tab);
         if Arc::ptr_eq(&turns, &self.turns) && self.list_tab.as_deref() == Some(tab.id.as_str()) {
             return;
@@ -1965,6 +2009,40 @@ mod tests {
                 .get(tab)
                 .map_or(0, |t| t.pending_approvals.len())
         })
+    }
+
+    #[gpui::test]
+    fn events_for_another_tab_leave_the_selected_feed_alone(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            let turn_start = |tab: &str, seq: u64| TabEventEnvelope {
+                tab_id: tab.to_owned(),
+                seq,
+                generation: 1,
+                timestamp_ms: 0,
+                turn_id: Some("t-new".into()),
+                step_id: None,
+                sub_id: None,
+                event: TabEvent::TurnStart {
+                    turn_id: "t-new".into(),
+                    user_text: "next".into(),
+                    client_msg_id: None,
+                },
+            };
+            d.select_tab("tab_core_dag", cx);
+            let before = d.turns.clone();
+            assert!(!before.is_empty());
+
+            let seq = d.store.timelines.get("tab_core_sd").map_or(0, |t| t.last_seq) + 1;
+            let events = vec![turn_start("tab_core_sd", seq)];
+            d.on_core(CoreMsg::TabEvents { tab_id: "tab_core_sd".into(), events }, cx);
+            assert!(Arc::ptr_eq(&before, &d.turns), "the selected feed was rebuilt");
+
+            let seq = d.store.timelines["tab_core_dag"].last_seq + 1;
+            let events = vec![turn_start("tab_core_dag", seq)];
+            d.on_core(CoreMsg::TabEvents { tab_id: "tab_core_dag".into(), events }, cx);
+            assert_eq!(d.turns.len(), before.len() + 1);
+        });
     }
 
     #[gpui::test]
