@@ -67,7 +67,9 @@ actions!(
 pub const ROOT_CONTEXT: &str = "HrnDesk";
 const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal && !Modal";
 const NOT_TERMINAL: &str = "HrnDesk && !Terminal";
-const MAX_TERMINALS: usize = 6;
+/// Attached terminals kept off screen; each holds up to a full scrollback (about 38 MB at
+/// 160 columns) and keeps parsing its pane's output.
+const MAX_TERMINALS: usize = 3;
 const MAX_TRANSCRIPTS: usize = 6;
 const QUEUE_LABEL: &str = "queued prompt ";
 

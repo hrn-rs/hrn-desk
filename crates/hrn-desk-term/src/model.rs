@@ -14,6 +14,9 @@ use alacritty_terminal::vte::ansi::{CursorShape, Processor};
 
 use crate::palette::{self, Lum};
 
+/// A full grid holds this many lines above the screen, about 38 MB at 160 columns.
+pub const SCROLLBACK_LINES: usize = 10_000;
+
 #[derive(Clone, Copy, Debug)]
 struct Dims {
     cols: usize,
@@ -86,7 +89,7 @@ impl TermModel {
         };
         let replies = Replies::default();
         let config = Config {
-            scrolling_history: 10_000,
+            scrolling_history: SCROLLBACK_LINES,
             ..Config::default()
         };
         Self {
