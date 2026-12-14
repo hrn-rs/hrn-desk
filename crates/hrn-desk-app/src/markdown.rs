@@ -5,11 +5,12 @@ use std::ops::Range;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, App, ClipboardItem, Div, ElementId, Font, FontStyle, FontWeight, InteractiveText,
-    SharedString, StyledText, TextRun, UnderlineStyle, div, font, px,
+    AnyElement, App, Div, ElementId, Font, FontStyle, FontWeight, InteractiveText, SharedString,
+    StyledText, TextRun, UnderlineStyle, div, font, px,
 };
 
-use crate::theme::{ICONS, MONO, SANS, W1, W2, W3, W4, W5, code_bg, ink, mono, tone};
+use crate::select::{Scope, SegKey, Segment, copy_button, highlight_runs, selection_bg};
+use crate::theme::{MONO, SANS, W1, W2, W3, W4, W5, code_bg, ink, mono, tone};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanStyle {
@@ -363,10 +364,16 @@ fn sans(weight: FontWeight, italic: bool) -> Font {
     }
 }
 
+/// The text a span list lays out as, which selection offsets index into.
+pub fn spans_text(spans: &[Span]) -> String {
+    spans.iter().map(|s| s.text.as_str()).collect()
+}
+
 fn styled(
     spans: &[Span],
     level: f32,
     weight: FontWeight,
+    selected: Option<Range<usize>>,
 ) -> (StyledText, Vec<Range<usize>>, Vec<String>) {
     let mut text = String::new();
     let mut runs = Vec::new();
@@ -414,31 +421,98 @@ fn styled(
             targets.push(link.clone());
         }
     }
+    let runs = match selected {
+        Some(range) => highlight_runs(runs, range, selection_bg()),
+        None => runs,
+    };
     (StyledText::new(text).with_runs(runs), ranges, targets)
 }
 
-/// Inline spans as one text element; clickable when any span links somewhere.
-pub fn render_spans(id: ElementId, spans: &[Span], level: f32, weight: FontWeight) -> AnyElement {
-    let (text, ranges, targets) = styled(spans, level, weight);
-    if ranges.is_empty() {
-        return text.into_any_element();
-    }
-    InteractiveText::new(id, text)
-        .on_click(ranges, move |ix, _, cx| {
-            if let Some(target) = targets.get(ix) {
-                open_target(target, cx);
-            }
-        })
-        .into_any_element()
+/// Inline spans as one selectable text element; clickable when any span links somewhere.
+pub fn render_spans(
+    id: ElementId,
+    spans: &[Span],
+    level: f32,
+    weight: FontWeight,
+    scope: &Scope,
+    key: SegKey,
+) -> AnyElement {
+    let selected = scope.range(key, &spans_text(spans));
+    let (text, ranges, targets) = styled(spans, level, weight, selected);
+    let layout = text.layout().clone();
+    let el = if ranges.is_empty() {
+        text.into_any_element()
+    } else {
+        InteractiveText::new(id, text)
+            .on_click(ranges, move |ix, _, cx| {
+                if let Some(target) = targets.get(ix) {
+                    open_target(target, cx);
+                }
+            })
+            .into_any_element()
+    };
+    scope.wrap(key, layout, false, el).into_any_element()
 }
 
-/// Rendered message body. `id` must be unique among the visible rows.
-pub fn render(id: &str, text: &str) -> AnyElement {
+/// What each block of a message gives the copy, keyed like `render` keys its text.
+pub fn segments(key: SegKey, text: &str) -> Vec<Segment> {
+    let mut out = Vec::new();
+    let mut prev_item = false;
+    for (bi, block) in parse(text).into_iter().enumerate() {
+        let k = key.at(bi, 0);
+        let is_item = matches!(block, Block::Item { .. });
+        match block {
+            Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) => {
+                out.push(Segment::new(k, spans_text(&spans), "\n\n"));
+            }
+            Block::Item {
+                depth,
+                marker,
+                spans,
+            } => out.push(Segment {
+                prefix: format!(
+                    "{}{} ",
+                    "  ".repeat(depth),
+                    marker.as_deref().unwrap_or("-")
+                ),
+                ..Segment::new(k, spans_text(&spans), if prev_item { "\n" } else { "\n\n" })
+            }),
+            Block::Code { text, .. } => {
+                let shown = code_shown(&text);
+                out.push(Segment {
+                    whole: (shown != text).then_some(text),
+                    ..Segment::new(k, shown, "\n\n")
+                });
+            }
+            Block::Table(rows) => {
+                let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
+                for (ri, row) in rows.iter().enumerate() {
+                    for ci in 0..columns {
+                        let cell = row.get(ci).map(|c| spans_text(c)).unwrap_or_default();
+                        let sep = match (ri, ci) {
+                            (0, 0) => "\n\n",
+                            (_, 0) => "\n",
+                            _ => "\t",
+                        };
+                        out.push(Segment::new(key.at(bi, ri * columns + ci), cell, sep));
+                    }
+                }
+            }
+            Block::Rule => {}
+        }
+        prev_item = is_item;
+    }
+    out
+}
+
+/// Rendered message body. `id` must be unique among the visible rows; `key` is the item's.
+pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
     let blocks = parse(text);
     let mut col = div().flex().flex_col().gap(px(10.)).min_w(px(0.));
     let mut list_run: Option<Div> = None;
     for (bi, block) in blocks.into_iter().enumerate() {
         let bid = |suffix: &str| ElementId::Name(SharedString::from(format!("{id}-{bi}{suffix}")));
+        let k = key.at(bi, 0);
         if !matches!(block, Block::Item { .. })
             && let Some(list) = list_run.take()
         {
@@ -456,7 +530,14 @@ pub fn render(id: &str, text: &str) -> AnyElement {
                         .pt(px(if bi == 0 { 0. } else { 6. }))
                         .text_size(px(size))
                         .line_height(px((size * 1.4f32).round()))
-                        .child(render_spans(bid(""), &spans, W1, FontWeight::SEMIBOLD)),
+                        .child(render_spans(
+                            bid(""),
+                            &spans,
+                            W1,
+                            FontWeight::SEMIBOLD,
+                            scope,
+                            k,
+                        )),
                 );
             }
             Block::Para(spans) => {
@@ -464,7 +545,14 @@ pub fn render(id: &str, text: &str) -> AnyElement {
                     div()
                         .text_size(px(BODY_SIZE))
                         .line_height(px(BODY_LINE))
-                        .child(render_spans(bid(""), &spans, W2, FontWeight::NORMAL)),
+                        .child(render_spans(
+                            bid(""),
+                            &spans,
+                            W2,
+                            FontWeight::NORMAL,
+                            scope,
+                            k,
+                        )),
                 );
             }
             Block::Item {
@@ -506,7 +594,14 @@ pub fn render(id: &str, text: &str) -> AnyElement {
                                     .min_w(px(0.))
                                     .text_size(px(BODY_SIZE))
                                     .line_height(px(BODY_LINE))
-                                    .child(render_spans(bid(""), &spans, W2, FontWeight::NORMAL)),
+                                    .child(render_spans(
+                                        bid(""),
+                                        &spans,
+                                        W2,
+                                        FontWeight::NORMAL,
+                                        scope,
+                                        k,
+                                    )),
                             ),
                     ),
                 );
@@ -519,11 +614,26 @@ pub fn render(id: &str, text: &str) -> AnyElement {
                         .border_color(tone(0.16))
                         .text_size(px(BODY_SIZE))
                         .line_height(px(BODY_LINE))
-                        .child(render_spans(bid(""), &spans, W3, FontWeight::NORMAL)),
+                        .child(render_spans(
+                            bid(""),
+                            &spans,
+                            W3,
+                            FontWeight::NORMAL,
+                            scope,
+                            k,
+                        )),
                 );
             }
-            Block::Code { lang, text } => col = col.child(code_block(bid("-code"), &lang, &text)),
-            Block::Table(rows) => col = col.child(table(&bid(""), rows)),
+            Block::Code { lang, text } => {
+                col = col.child(code_block(
+                    &format!("{id}-{bi}-code"),
+                    &lang,
+                    &text,
+                    scope,
+                    k,
+                ));
+            }
+            Block::Table(rows) => col = col.child(table(&bid(""), rows, scope, k)),
             Block::Rule => col = col.child(div().h(px(1.)).bg(tone(0.08)).my(px(4.))),
         }
     }
@@ -533,7 +643,7 @@ pub fn render(id: &str, text: &str) -> AnyElement {
     col.into_any_element()
 }
 
-fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>) -> Div {
+fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>, scope: &Scope, key: SegKey) -> Div {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut grid = div()
         .flex()
@@ -566,6 +676,8 @@ fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>) -> Div {
                         } else {
                             FontWeight::NORMAL
                         },
+                        scope,
+                        key.at(key.block, ri * columns + ci),
                     )),
             );
         }
@@ -576,10 +688,28 @@ fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>) -> Div {
 
 const CODE_LINES_SHOWN: usize = 60;
 
-pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
-    let lines: Vec<&str> = text.lines().collect();
-    let hidden = lines.len().saturating_sub(CODE_LINES_SHOWN);
-    let copy = text.to_owned();
+/// The lines a code block shows; selection offsets index into this text.
+fn code_shown(text: &str) -> String {
+    text.lines()
+        .take(CODE_LINES_SHOWN)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub fn code_block(id: &str, lang: &str, text: &str, scope: &Scope, key: SegKey) -> Div {
+    let hidden = text.lines().count().saturating_sub(CODE_LINES_SHOWN);
+    let shown = code_shown(text);
+    let mut body = StyledText::new(shown.clone());
+    if let Some(range) = scope.range(key, &shown) {
+        body = body.with_highlights([(
+            range,
+            gpui::HighlightStyle {
+                background_color: Some(selection_bg()),
+                ..Default::default()
+            },
+        )]);
+    }
+    let layout = body.layout().clone();
     div()
         .flex()
         .flex_col()
@@ -603,29 +733,7 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
                 } else {
                     lang.to_lowercase()
                 }))
-                .child(
-                    div()
-                        .id(id)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.))
-                        .px(px(8.))
-                        .h(px(22.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .text_color(ink(W4))
-                        .hover(|d| d.bg(tone(0.07)).text_color(ink(W1)))
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()));
-                        })
-                        .child(
-                            div()
-                                .font_family(ICONS)
-                                .text_size(px(11.))
-                                .child("\u{E8C8}"),
-                        )
-                        .child(div().text_size(px(11.)).child("Copy")),
-                ),
+                .child(copy_button(id.to_owned(), text.to_owned())),
         )
         .child(
             div()
@@ -634,11 +742,10 @@ pub fn code_block(id: ElementId, lang: &str, text: &str) -> Div {
                 .flex()
                 .flex_col()
                 .overflow_hidden()
-                .children(
-                    lines
-                        .iter()
-                        .take(CODE_LINES_SHOWN)
-                        .map(|l| mono(12.5, W2).truncate().child((*l).to_owned())),
+                .child(
+                    mono(12.5, W2)
+                        .whitespace_nowrap()
+                        .child(scope.wrap(key, layout, true, body)),
                 )
                 .when(hidden > 0, |d| {
                     d.child(
@@ -694,6 +801,49 @@ mod tests {
         let links: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
         assert_eq!(links, vec!["C:/Users/x/a.rs", "C:\\tmp\\b.txt"]);
         assert_eq!(strip_line_suffix("C:\\x\\y.rs:12:4"), "C:\\x\\y.rs");
+    }
+
+    #[test]
+    fn segments_follow_the_rendered_text() {
+        let key = SegKey::item(1, 2, 3);
+        let code: String = (0..70).map(|i| format!("line {i}\n")).collect();
+        let md = format!(
+            "# Title **bold**\n\nSee [docs](https://x.dev) now\n\n- one\n  - two\n\n```sh\n{code}```\n| a | b |\n|---|---|\n| 1 |\n---\n> q"
+        );
+        let segs = segments(key, &md);
+        let view: Vec<(SegKey, &str, &str, &str)> = segs
+            .iter()
+            .map(|s| (s.key, s.text.as_str(), s.sep, s.prefix.as_str()))
+            .collect();
+        assert_eq!(view[0], (key.at(0, 0), "Title bold", "\n\n", ""));
+        assert_eq!(view[1], (key.at(1, 0), "See docs now", "\n\n", ""));
+        assert_eq!(view[2], (key.at(2, 0), "one", "\n\n", "- "));
+        assert_eq!(view[3], (key.at(3, 0), "two", "\n", "  - "));
+        assert_eq!(segs[4].key, key.at(4, 0));
+        assert_eq!(segs[4].text.lines().count(), CODE_LINES_SHOWN);
+        assert_eq!(segs[4].whole.as_deref(), Some(code.trim_end()));
+        assert_eq!(view[5], (key.at(5, 0), "a", "\n\n", ""));
+        assert_eq!(view[6], (key.at(5, 1), "b", "\t", ""));
+        assert_eq!(view[7], (key.at(5, 2), "1", "\n", ""));
+        assert_eq!(view[8], (key.at(5, 3), "", "\t", ""));
+        // the rule has no text; the quote keeps its block index
+        assert_eq!(view[9], (key.at(7, 0), "q", "\n\n", ""));
+        assert_eq!(segs.len(), 10);
+
+        let all = crate::select::Selection::new(
+            crate::select::Caret {
+                seg: key,
+                offset: 0,
+            },
+            crate::select::Caret {
+                seg: key.at(9, 0),
+                offset: 0,
+            },
+        );
+        let copied = crate::select::extract(&segs, &all);
+        assert!(copied.starts_with("Title bold\n\nSee docs now\n\n- one\n  - two\n\nline 0\n"));
+        assert!(copied.contains("line 69\n\na\tb\n1\t\n\nq"));
+        assert!(segments(key, "```\nx\n```")[0].whole.is_none());
     }
 
     #[test]

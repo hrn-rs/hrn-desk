@@ -11,6 +11,7 @@ mod markdown;
 mod palette;
 mod remote;
 mod render;
+mod select;
 mod settings;
 mod theme;
 mod widgets;

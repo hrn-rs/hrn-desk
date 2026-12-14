@@ -51,6 +51,7 @@ actions!(
         RenameTab,
         OpenSettings,
         FoldAll,
+        CopySelection,
         Ws1,
         Ws2,
         Ws3,
@@ -86,6 +87,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("down", NextTab, Some(NAV)),
         KeyBinding::new("up", PrevTab, Some(NAV)),
         KeyBinding::new("escape", Dismiss, Some(NAV)),
+        KeyBinding::new("ctrl-c", CopySelection, Some(NAV)),
         KeyBinding::new("b", ToggleBlur, Some(NAV)),
         KeyBinding::new("y", Approve, Some(NAV)),
         KeyBinding::new("a", ApproveAlways, Some(NAV)),
@@ -200,6 +202,7 @@ pub struct Desk {
     tab_streams: HashMap<String, StreamHandle>,
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
+    pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) rows: Vec<RowKey>,
     pub(crate) turns: Arc<Vec<Turn>>,
@@ -436,6 +439,7 @@ impl Desk {
             tab_streams: HashMap::new(),
             mux_stream,
             list: ListState::new(0, ListAlignment::Bottom, px(600.)).smooth_wheel(),
+            sel: crate::select::Shared::default(),
             fleet_scroll: ScrollHandle::new(),
             rows: Vec::new(),
             turns: Arc::default(),
@@ -868,6 +872,7 @@ impl Desk {
         self.turns = turns;
         let keys = row_keys(&self.turns);
         if self.list_tab.as_deref() != Some(tab.id.as_str()) {
+            self.clear_selection();
             self.list.reset(keys.len());
             self.list_tab = Some(tab.id.clone());
         } else if let Some((range, count)) = splice_for(&self.rows, &keys) {
@@ -1842,6 +1847,10 @@ impl Desk {
         )
         .on_action(cx.listener(|desk, _: &Dismiss, window, cx| {
             let layered = desk.modal.is_some() || desk.menu.is_some() || desk.palette.is_some();
+            if !layered && desk.clear_selection() {
+                cx.notify();
+                return;
+            }
             desk.modal = None;
             desk.menu = None;
             desk.palette = None;
@@ -1887,6 +1896,7 @@ impl Desk {
             desk.run_control(Control::NewWorkspace, window, cx);
         }))
         .on_action(cx.listener(|desk, _: &FoldAll, _, cx| desk.fold_all(cx)))
+        .on_action(cx.listener(|desk, _: &CopySelection, _, cx| desk.copy_selection(cx)))
         .on_action(cx.listener(|desk, _: &OpenSettings, window, cx| {
             if desk.settings.is_some() {
                 desk.close_settings(window, cx);
@@ -2000,6 +2010,44 @@ mod tests {
         });
         cx.simulate_keystrokes("n");
         assert_eq!(pending(&desk, "tab_core_dag", cx), 0);
+    }
+
+    #[gpui::test]
+    fn ctrl_c_copies_the_transcript_selection_and_escape_clears_it(cx: &mut TestAppContext) {
+        use crate::select::{Caret, Selection};
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.select_tab("tab_ops_tf", cx);
+            window.focus(&d.focus);
+            let ti = d.turns.len() - 1;
+            let segs = d.turn_segments(ti);
+            let prompt = &segs[0];
+            let para = segs.iter().find(|s| s.key.step > 0).unwrap();
+            assert!(para.text.starts_with("Plan for staging"));
+            let list = &segs[2];
+            *d.sel.borrow_mut() = crate::select::State {
+                selection: Some(Selection::new(
+                    Caret {
+                        seg: list.key,
+                        offset: 8,
+                    },
+                    Caret {
+                        seg: prompt.key,
+                        offset: 3,
+                    },
+                )),
+                ..Default::default()
+            };
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap();
+        assert!(
+            copied.starts_with("apply iam only\n\nPlan for staging is ready."),
+            "{copied}"
+        );
+        assert!(copied.ends_with("before apply:\n\n- network:"), "{copied}");
+        cx.simulate_keystrokes("escape");
+        assert!(desk.read_with(cx, |d, _| d.sel.borrow().selection.is_none()));
     }
 
     fn open_asks(desk: &Entity<Desk>, tab: &str, cx: &mut VisualTestContext) -> usize {
