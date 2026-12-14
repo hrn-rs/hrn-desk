@@ -148,6 +148,25 @@ pub struct SmokeStats {
     pub first_snapshot_ms: Option<u128>,
     pub transcript_updates: u64,
     pub ticks: u64,
+    /// CPU time per frame from `render` to the end of paint, smoke runs only.
+    pub frame_ms: std::rc::Rc<std::cell::RefCell<Vec<f32>>>,
+    pub first_frame_ms: Option<u128>,
+    pub first_content_ms: Option<u128>,
+    /// `HRN_DESK_SMOKE_SCROLL`: pixels the feed scrolls every frame, flipping at either end.
+    scroll_px: f32,
+    last_scroll_top: Option<(usize, f32)>,
+}
+
+/// Unix ms the harness launched the process at (`HRN_DESK_SMOKE_T0`), for cold start.
+fn smoke_t0() -> Option<u128> {
+    std::env::var("HRN_DESK_SMOKE_T0").ok()?.trim().parse().ok()
+}
+
+fn percentile(sorted: &[f32], p: f32) -> f32 {
+    if sorted.is_empty() {
+        return 0.;
+    }
+    sorted[((sorted.len() - 1) as f32 * p).round() as usize]
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -507,6 +526,9 @@ impl Desk {
             desk.init_updates(cx);
         }
         if let Some(smoke) = desk.opts.smoke.clone() {
+            desk.smoke.scroll_px = env_var("HRN_DESK_SMOKE_SCROLL")
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(0.);
             desk.schedule_smoke(smoke, cx);
         }
         desk
@@ -1823,6 +1845,64 @@ impl Desk {
         .detach();
     }
 
+    fn since_launch_ms(&self) -> u128 {
+        match smoke_t0() {
+            Some(t0) => u128::from(now_ms()).saturating_sub(t0),
+            None => self.started.elapsed().as_millis(),
+        }
+    }
+
+    /// Per-frame smoke bookkeeping; returns the sink the end-of-paint marker writes to.
+    pub(crate) fn smoke_frame(
+        &mut self,
+        window: &mut Window,
+    ) -> std::rc::Rc<std::cell::RefCell<Vec<f32>>> {
+        let at = self.since_launch_ms();
+        self.smoke.first_frame_ms.get_or_insert(at);
+        let content = !self.rows.is_empty()
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|id| self.terminals.contains_key(id));
+        if content {
+            self.smoke.first_content_ms.get_or_insert(at);
+        }
+        if self.smoke.scroll_px != 0. && !self.rows.is_empty() {
+            let top = self.list.logical_scroll_top();
+            let top = (top.item_ix, f32::from(top.offset_in_item));
+            if self.smoke.last_scroll_top == Some(top) {
+                self.smoke.scroll_px = -self.smoke.scroll_px;
+            }
+            self.smoke.last_scroll_top = Some(top);
+            self.list.scroll_by(px(-self.smoke.scroll_px));
+            window.request_animation_frame();
+        }
+        self.smoke.frame_ms.clone()
+    }
+
+    fn frame_stats(&self) -> serde_json::Value {
+        // The first frames lay out the whole window and load fonts; they count as start-up.
+        let mut ms: Vec<f32> = self
+            .smoke
+            .frame_ms
+            .borrow()
+            .iter()
+            .skip(10)
+            .copied()
+            .collect();
+        ms.sort_by(f32::total_cmp);
+        let over = |limit: f32| ms.iter().filter(|m| **m > limit).count();
+        serde_json::json!({
+            "count": ms.len(),
+            "p50": percentile(&ms, 0.5),
+            "p95": percentile(&ms, 0.95),
+            "p99": percentile(&ms, 0.99),
+            "max": ms.last().copied().unwrap_or(0.),
+            "over_8ms": over(8.),
+            "over_16ms": over(16.),
+        })
+    }
+
     fn smoke_report(&self, cx: &App) -> serde_json::Value {
         let (connection, addr, protocol) = match &self.store.connection {
             Connection::Live {
@@ -1878,6 +1958,9 @@ impl Desk {
             "transcript_watches": self.transcript_watches.len(),
             "transcript_updates": self.smoke.transcript_updates,
             "ticks": self.smoke.ticks,
+            "frame_ms": self.frame_stats(),
+            "first_frame_ms": self.smoke.first_frame_ms,
+            "first_content_ms": self.smoke.first_content_ms,
             "uptime_ms": self.started.elapsed().as_millis(),
         })
     }

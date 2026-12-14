@@ -4,7 +4,7 @@
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    Render, SharedString, Stateful, Window, WindowControlArea, div, list, px, svg,
+    Render, SharedString, Stateful, Window, WindowControlArea, canvas, div, list, px, svg,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
@@ -1270,6 +1270,11 @@ impl Desk {
 impl Render for Desk {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.smoke.frames += 1;
+        let frame_sink = self
+            .opts
+            .smoke
+            .is_some()
+            .then(|| (std::time::Instant::now(), self.smoke_frame(window)));
         self.sel.borrow_mut().hits.clear();
         self.apply_theme(window);
         let tab = self.selected_tab().cloned();
@@ -1446,6 +1451,20 @@ impl Render for Desk {
                                 .py(px(8.))
                                 .child(mono(11.5, W2).child(text)),
                         ),
+                )
+            })
+            // Painted last, so it marks the end of this frame's CPU work.
+            .when_some(frame_sink, |d, (start, sink)| {
+                d.child(
+                    canvas(
+                        |_, _, _| {},
+                        move |_, (), _, _| {
+                            sink.borrow_mut()
+                                .push(start.elapsed().as_secs_f32() * 1000.);
+                        },
+                    )
+                    .absolute()
+                    .size_0(),
                 )
             })
     }
