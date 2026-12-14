@@ -11,9 +11,9 @@ use crate::endpoint::{DaemonEndpoint, Decision, Endpoint, EndpointSource};
 use crate::http::{self, HttpError};
 use crate::ops::MuxOp;
 use crate::protocol::{
-    ApprovalDecision, HealthDto, MuxConfigDto, RunFile, SendPromptRequest, SwitchTransportRequest,
-    TabApproveRequest, TabAskAnswerRequest, TabCommand, TabDto, TabTransport, WorkspaceDto,
-    is_valid_artifact_id,
+    ApprovalDecision, AttachmentDto, HealthDto, MuxConfigDto, RunFile, SendPromptRequest,
+    SwitchTransportRequest, TabApproveRequest, TabAskAnswerRequest, TabCommand, TabDto,
+    TabTransport, WorkspaceDto, is_valid_artifact_id,
 };
 use crate::remote::{
     CreatePairingRequest, DecidePairingRequest, DecidePairingResponse, DeviceInfo, PairingDto,
@@ -243,6 +243,25 @@ impl Client {
         client_msg_id: String,
         steer: bool,
     ) -> Result<(), ClientError> {
+        self.send_prompt_with(
+            tab_id,
+            prompt,
+            notify_tab_id,
+            client_msg_id,
+            steer,
+            Vec::new(),
+        )
+    }
+
+    pub fn send_prompt_with(
+        &self,
+        tab_id: &str,
+        prompt: &str,
+        notify_tab_id: Option<String>,
+        client_msg_id: String,
+        steer: bool,
+        attachments: Vec<String>,
+    ) -> Result<(), ClientError> {
         self.post(
             "prompt",
             &format!("/v1/mux/tabs/{tab_id}/prompt"),
@@ -251,8 +270,24 @@ impl Client {
                 notify_tab_id,
                 client_msg_id: Some(client_msg_id),
                 mode: steer.then(|| "steer".to_owned()),
+                attachments,
             },
         )
+    }
+
+    /// `POST /v1/mux/tabs/{id}/attachments` with the image bytes as the body.
+    pub fn upload_attachment(
+        &self,
+        tab_id: &str,
+        bytes: &[u8],
+    ) -> Result<AttachmentDto, ClientError> {
+        if self.read_only {
+            return Err(ClientError::ReadOnly("attachment"));
+        }
+        let path = format!("/v1/mux/tabs/{tab_id}/attachments");
+        let ep = self.endpoint()?;
+        let resp = http::request(&ep.addr, &ep.token, "POST", &path, Some(bytes))?;
+        serde_json::from_slice(&resp.body).map_err(|e| ClientError::Decode(format!("{path}: {e}")))
     }
 
     pub fn approve(

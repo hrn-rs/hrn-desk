@@ -128,6 +128,8 @@ pub struct Turn {
     pub started_ms: Option<u64>,
     pub ended_ms: Option<u64>,
     pub attachments: usize,
+    /// Paths from the daemon's `[image: <path>]` lines.
+    pub images: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -170,11 +172,14 @@ impl Timeline {
             turn_id, user_text, ..
         } = &env.event
         {
+            let (user_text, images) = crate::protocol::split_image_markers(user_text);
             self.turns.push(Turn {
                 id: turn_id.clone(),
-                user_text: user_text.clone(),
+                user_text,
                 version,
                 started_ms: at,
+                attachments: images.len(),
+                images,
                 ..Turn::default()
             });
             return true;

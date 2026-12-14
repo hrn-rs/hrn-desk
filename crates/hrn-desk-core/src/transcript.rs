@@ -93,6 +93,8 @@ impl TranscriptBuilder {
     }
 
     fn new_turn(&mut self, user_text: String, attachments: usize, at: Option<u64>) {
+        let (user_text, images) = crate::protocol::split_image_markers(&user_text);
+        let attachments = attachments.max(images.len());
         if let Some(last) = self.turns.last_mut() {
             close_turn(last, at);
         }
@@ -105,6 +107,7 @@ impl TranscriptBuilder {
             version,
             started_ms: at,
             attachments,
+            images,
             ..Turn::default()
         });
     }

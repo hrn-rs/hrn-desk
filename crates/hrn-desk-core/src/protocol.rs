@@ -54,6 +54,58 @@ pub const CAP_TYPED_ERRORS: &str = "typed_errors";
 /// A prompt to a busy structured tab waits in `TabDto::queued_prompts`, with cancel and steer
 /// routes; PTY tabs still take it as type-ahead.
 pub const CAP_PROMPT_QUEUE: &str = "prompt_queue";
+/// `POST /v1/mux/tabs/{id}/attachments` and `SendPromptRequest::attachments`.
+pub const CAP_ATTACHMENTS: &str = "attachments";
+
+/// Largest image the daemon takes.
+pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
+/// Most images one prompt may carry.
+pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
+
+/// MIME type and extension of a PNG, JPEG, GIF or WebP image, from its leading bytes.
+pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some(("image/png", "png"))
+    } else if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        Some(("image/jpeg", "jpg"))
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some(("image/gif", "gif"))
+    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP".as_slice()) {
+        Some(("image/webp", "webp"))
+    } else {
+        None
+    }
+}
+
+/// Splits the daemon's `[image: <path>]` lines off a prompt: the text without them, and the
+/// paths in order.
+pub fn split_image_markers(text: &str) -> (String, Vec<String>) {
+    let mut paths = Vec::new();
+    let mut kept: Vec<&str> = Vec::new();
+    for line in text.lines() {
+        match line
+            .trim()
+            .strip_prefix("[image: ")
+            .and_then(|rest| rest.strip_suffix(']'))
+        {
+            Some(path) if !path.trim().is_empty() => paths.push(path.trim().to_owned()),
+            _ => kept.push(line),
+        }
+    }
+    if paths.is_empty() {
+        return (text.to_owned(), paths);
+    }
+    (kept.join("\n").trim_end().to_owned(), paths)
+}
+
+/// Answer of `POST /v1/mux/tabs/{id}/attachments`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttachmentDto {
+    pub id: String,
+    pub mime: String,
+    pub bytes: u64,
+    pub path: String,
+}
 
 /// Feature flags of the connected daemon. An old daemon advertises none.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -409,6 +461,8 @@ pub struct QueuedPromptDto {
     /// Steered: first in line, and the running turn was interrupted.
     #[serde(default)]
     pub steer: bool,
+    #[serde(default)]
+    pub attachments: Vec<String>,
 }
 
 impl TabDto {
@@ -1029,6 +1083,9 @@ pub struct SendPromptRequest {
     /// `"steer"` interrupts a busy tab and sends this next (`prompt_queue` daemons only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<String>,
+    /// Ids from [`AttachmentDto`] (`attachments` daemons only).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attachments: Vec<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -1150,6 +1207,65 @@ pub struct MuxConfigDto {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn image_markers_split_off_the_prompt_in_order() {
+        let (text, paths) = super::split_image_markers(
+            "what is this\n[image: C:\\d\\mux-attachments\\t\\att_1.png]\n[image: /d/att_2.jpg]",
+        );
+        assert_eq!(text, "what is this");
+        assert_eq!(
+            paths,
+            ["C:\\d\\mux-attachments\\t\\att_1.png", "/d/att_2.jpg"]
+        );
+        let (text, paths) = super::split_image_markers("[image: /d/a.png]");
+        assert_eq!((text.as_str(), paths.len()), ("", 1));
+        let plain = "see [image: x] inline\n[image: ]";
+        assert_eq!(
+            super::split_image_markers(plain),
+            (plain.to_owned(), vec![])
+        );
+    }
+
+    #[test]
+    fn sniff_knows_four_formats_by_magic_bytes() {
+        assert_eq!(
+            super::sniff_image(b"\x89PNG\r\n\x1a\n").map(|m| m.0),
+            Some("image/png")
+        );
+        assert_eq!(
+            super::sniff_image(b"\xFF\xD8\xFF\xDB").map(|m| m.1),
+            Some("jpg")
+        );
+        assert_eq!(super::sniff_image(b"GIF89a..").map(|m| m.1), Some("gif"));
+        assert_eq!(
+            super::sniff_image(b"RIFF\0\0\0\0WEBPVP8 ").map(|m| m.1),
+            Some("webp")
+        );
+        assert_eq!(super::sniff_image(b"RIFF\0\0\0\0WAVE"), None);
+        assert_eq!(super::sniff_image(b"BM\0\0"), None);
+        assert_eq!(super::sniff_image(b""), None);
+    }
+
+    #[test]
+    fn prompt_attachments_serialize_only_when_present() {
+        let mut req = super::SendPromptRequest {
+            prompt: "x".into(),
+            notify_tab_id: None,
+            client_msg_id: None,
+            mode: None,
+            attachments: Vec::new(),
+        };
+        assert_eq!(
+            serde_json::to_value(&req).unwrap(),
+            serde_json::json!({"prompt": "x"})
+        );
+        req.attachments.push("att_1".into());
+        assert_eq!(
+            serde_json::to_value(&req).unwrap()["attachments"],
+            serde_json::json!(["att_1"])
+        );
+    }
+
     use super::*;
 
     fn lead_ask() -> AskRequest {

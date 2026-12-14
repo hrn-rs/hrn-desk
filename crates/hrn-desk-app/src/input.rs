@@ -6,11 +6,12 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler, Entity,
-    EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId, InteractiveElement,
-    IntoElement, KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels, Point, Render,
-    ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled, StyledText, TextRun,
-    UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px, relative, size,
+    App, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
+    Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
+    InteractiveElement, IntoElement, KeyDownEvent, LayoutId, MouseButton, ParentElement, Pixels,
+    Point, Render, ScrollHandle, SharedString, StatefulInteractiveElement, Style, Styled,
+    StyledText, TextRun, UTF16Selection, UnderlineStyle, Window, canvas, div, fill, point, px,
+    relative, size,
 };
 
 use crate::theme::{W1, W4, ink, tone};
@@ -52,6 +53,8 @@ pub enum InputEvent {
         back: bool,
     },
     Changed,
+    /// Ctrl+V with an image and no text on the clipboard.
+    PasteImage(gpui::Image),
 }
 
 pub struct TextInput {
@@ -290,13 +293,21 @@ impl TextInput {
     }
 
     fn paste(&mut self, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|i| i.text()) {
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
             let text = if self.multiline {
                 text.replace("\r\n", "\n")
             } else {
                 text.replace(['\r', '\n'], " ")
             };
             self.insert(&text, cx);
+        } else if let Some(image) = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::Image(image) => Some(image.clone()),
+            ClipboardEntry::String(_) => None,
+        }) {
+            cx.emit(InputEvent::PasteImage(image));
         }
     }
 
@@ -804,6 +815,34 @@ mod tests {
 
     fn state(input: &Entity<TextInput>, cx: &mut VisualTestContext) -> (String, String) {
         input.read_with(cx, |i, _| (i.text.clone(), i.selected_text().to_owned()))
+    }
+
+    #[gpui::test]
+    fn ctrl_v_with_an_image_asks_the_desk_and_text_still_pastes(cx: &mut TestAppContext) {
+        let (input, cx) = composer(cx);
+        let seen = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
+        let sink = seen.clone();
+        cx.update(|_, app| {
+            app.subscribe(&input, move |_, event: &InputEvent, _| {
+                if let InputEvent::PasteImage(image) = event {
+                    sink.borrow_mut().push(image.bytes.clone());
+                }
+            })
+            .detach();
+        });
+        let png = b"\x89PNG\r\n\x1a\n".to_vec();
+        cx.write_to_clipboard(ClipboardItem::new_image(&gpui::Image::from_bytes(
+            gpui::ImageFormat::Png,
+            png.clone(),
+        )));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(*seen.borrow(), [png]);
+        assert_eq!(state(&input, cx).0, "", "no text goes in for an image");
+
+        cx.write_to_clipboard(ClipboardItem::new_string("plain".into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(state(&input, cx).0, "plain");
+        assert_eq!(seen.borrow().len(), 1);
     }
 
     #[gpui::test]

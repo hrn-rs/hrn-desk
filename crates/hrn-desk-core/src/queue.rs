@@ -401,6 +401,7 @@ mod tests {
                 client_msg_id: Some("desk-1".into()),
                 queued_at_ms: 5,
                 steer: false,
+                attachments: Vec::new(),
             },
             QueuedPromptDto {
                 id: "qp_2".into(),
@@ -408,6 +409,7 @@ mod tests {
                 client_msg_id: None,
                 queued_at_ms: 6,
                 steer: true,
+                attachments: Vec::new(),
             },
         ];
         assert_eq!(

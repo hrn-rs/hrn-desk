@@ -914,7 +914,8 @@ impl Desk {
             .map(|p| p.title.clone());
         let running = tab.is_some_and(|t| t.status == TabStatus::Working);
         let busy = tab.is_some_and(hrn_desk_core::ops::is_busy);
-        let has_text = !self.composer.read(cx).text().trim().is_empty();
+        let has_text =
+            !self.composer.read(cx).text().trim().is_empty() || !self.attach.items.is_empty();
         let model = tab
             .and_then(|t| t.model.clone())
             .or_else(|| self.turns.iter().rev().find_map(|t| t.model.clone()));
@@ -985,6 +986,7 @@ impl Desk {
                     .flex()
                     .flex_col()
                     .gap(px(8.))
+                    .children(self.attach_tray(cx))
                     .child(
                         div()
                             .px(px(18.))
@@ -1401,6 +1403,7 @@ impl Render for Desk {
         let root = self.register_actions(root, cx);
         root.size_full()
             .relative()
+            .on_drop(crate::attach::on_drop_listener(cx))
             .font_family(SANS)
             .bg(base(window.backdrop_blurs(), self.prefs.tint))
             .text_color(ink(W1))

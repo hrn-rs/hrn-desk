@@ -483,6 +483,30 @@ impl Desk {
         let key = (ti, PROMPT, 0);
         let text = turn.user_text.trim();
 
+        if text.is_empty()
+            && let Some(images) = self.bubble_images(&turn.images)
+        {
+            return div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .px(px(2.))
+                        .child(
+                            div()
+                                .text_size(px(12.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(ink(W2))
+                                .child("You"),
+                        )
+                        .child(mono(10.5, W5).child(when)),
+                )
+                .child(images);
+        }
         if text.is_empty() {
             return div()
                 .flex()
@@ -605,6 +629,7 @@ impl Desk {
                                     .text(SegKey::prompt(ti), prompt_shown(text, long && !open)),
                             ),
                     )
+                    .children(self.bubble_images(&turn.images))
                     .when(long, |d| {
                         d.child(
                             hit(format!("prompt-more-{ti}"))
