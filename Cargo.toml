@@ -14,7 +14,7 @@ publish = false
 [workspace.dependencies]
 hrn-desk-core = { path = "crates/hrn-desk-core" }
 hrn-desk-term = { path = "crates/hrn-desk-term" }
-gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.4" }
+gpui = { git = "https://github.com/hrn-rs/gpui-hrn", tag = "v0.2.2-hrn.5" }
 alacritty_terminal = "0.26"
 base64 = "0.22"
 futures = "0.3"
