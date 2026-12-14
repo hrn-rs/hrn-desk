@@ -337,8 +337,8 @@ impl Client {
 
     /// `GET /v1/update`; `None` from a daemon that predates the route.
     pub fn update_status(&self) -> Result<Option<DaemonUpdate>, ClientError> {
-        match self.get("/v1/update") {
-            Ok(status) => Ok(Some(status)),
+        match self.get::<DaemonUpdate>("/v1/update") {
+            Ok(status) => Ok(Some(status.sanitized())),
             Err(ClientError::Http(err)) if matches!(err.status(), Some(404 | 405)) => Ok(None),
             Err(err) => Err(err),
         }
@@ -346,27 +346,33 @@ impl Client {
 
     /// `POST /v1/update/check`: the daemon asks GitHub now.
     pub fn update_check(&self) -> Result<DaemonUpdate, ClientError> {
-        self.send_json(
+        self.send_json::<DaemonUpdate>(
             "update check",
             "POST",
             "/v1/update/check",
             &serde_json::json!({}),
         )
+        .map(DaemonUpdate::sanitized)
     }
 
     /// `POST /v1/update/stage`: the daemon downloads and verifies `hrn.exe.new` next to its
     /// binary. It keeps running; nothing is replaced.
     pub fn update_stage(&self) -> Result<DaemonUpdate, StageError> {
-        match self.send_json(
+        match self.send_json::<DaemonUpdate>(
             "update stage",
             "POST",
             "/v1/update/stage",
             &serde_json::json!({}),
         ) {
-            Ok(status) => Ok(status),
+            Ok(status) => Ok(status.sanitized()),
             Err(ClientError::Http(HttpError::Status(409, body))) => {
                 match serde_json::from_str::<ManagedRefusal>(&body) {
-                    Ok(refusal) => Err(StageError::Managed(refusal.command)),
+                    Ok(refusal) => match refusal.known_command() {
+                        Ok(cmd) => Err(StageError::Managed(cmd)),
+                        Err(_) => Err(StageError::Client(ClientError::Decode(
+                            "the daemon sent an unexpected update command".into(),
+                        ))),
+                    },
                     Err(_) => Err(StageError::Client(ClientError::Http(HttpError::Status(
                         409, body,
                     )))),

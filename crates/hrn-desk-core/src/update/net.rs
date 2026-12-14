@@ -4,12 +4,14 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crate::http::ChunkedReader;
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const MAX_HEADER_LINE: usize = 16 * 1024;
+const MAX_HEADERS: usize = 200;
 
 #[derive(Debug)]
 pub struct Response {
@@ -89,17 +91,79 @@ fn tls_config() -> Result<Arc<rustls::ClientConfig>, String> {
         .clone()
 }
 
-fn open(target: &Target<'_>) -> Result<Box<dyn Stream>, String> {
+/// A socket whose every read and write is cut off at `deadline`, so a peer that drips bytes
+/// cannot stretch one request past it.
+struct DeadlineTcp {
+    tcp: TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineTcp {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(deadline_passed());
+        }
+        Ok(left.min(IO_TIMEOUT))
+    }
+
+    /// The socket timeout that ends the last wait reads as the deadline.
+    fn check<T>(&self, res: std::io::Result<T>) -> std::io::Result<T> {
+        match res {
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) && Instant::now() >= self.deadline =>
+            {
+                Err(deadline_passed())
+            }
+            other => other,
+        }
+    }
+}
+
+fn deadline_passed() -> std::io::Error {
+    std::io::Error::new(std::io::ErrorKind::TimedOut, "request deadline passed")
+}
+
+impl Read for DeadlineTcp {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.tcp.set_read_timeout(Some(left))?;
+        let res = self.tcp.read(buf);
+        self.check(res)
+    }
+}
+
+impl Write for DeadlineTcp {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let left = self.remaining()?;
+        self.tcp.set_write_timeout(Some(left))?;
+        let res = self.tcp.write(buf);
+        self.check(res)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.tcp.flush()
+    }
+}
+
+fn open(target: &Target<'_>, deadline: Instant) -> Result<Box<dyn Stream>, String> {
     let addr = (target.host, target.port)
         .to_socket_addrs()
         .map_err(|e| format!("cannot resolve {}: {e}", target.host))?
         .next()
         .ok_or_else(|| format!("{} has no address", target.host))?;
-    let tcp = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
+    let connect = deadline
+        .saturating_duration_since(Instant::now())
+        .min(CONNECT_TIMEOUT);
+    if connect.is_zero() {
+        return Err(format!("request to {} ran out of time", target.host));
+    }
+    let tcp = TcpStream::connect_timeout(&addr, connect)
         .map_err(|e| format!("cannot connect to {}: {e}", target.host))?;
-    tcp.set_read_timeout(Some(IO_TIMEOUT))
-        .and_then(|()| tcp.set_write_timeout(Some(IO_TIMEOUT)))
-        .map_err(|e| e.to_string())?;
+    let tcp = DeadlineTcp { tcp, deadline };
     if !target.tls {
         return Ok(Box::new(tcp));
     }
@@ -110,16 +174,17 @@ fn open(target: &Target<'_>) -> Result<Box<dyn Stream>, String> {
     Ok(Box::new(rustls::StreamOwned::new(conn, tcp)))
 }
 
-/// Sends one request and reads at most `max_bytes` of the body. Plain `http://` is only
-/// reachable when the caller's URL policy allowed it (loopback tests).
+/// Sends one request and reads at most `max_bytes` of the body, all before `deadline`.
+/// Plain `http://` is only reachable when the caller's URL policy allowed it (loopback tests).
 pub fn send(
     method: &str,
     url: &str,
     headers: &[(&str, String)],
     max_bytes: usize,
+    deadline: Instant,
 ) -> Result<Response, String> {
     let target = split_url(url)?;
-    let mut stream = open(&target)?;
+    let mut stream = open(&target, deadline)?;
     let host = if (target.tls && target.port == 443) || (!target.tls && target.port == 80) {
         target.host.to_owned()
     } else {
@@ -184,11 +249,20 @@ pub fn send(
     Ok(resp)
 }
 
+fn read_line_capped(reader: &mut impl BufRead, line: &mut String) -> Result<usize, String> {
+    line.clear();
+    let n = Read::take(&mut *reader, MAX_HEADER_LINE as u64 + 1)
+        .read_line(line)
+        .map_err(|e| format!("reading the response head: {e}"))?;
+    if n > MAX_HEADER_LINE {
+        return Err("response headers too large".into());
+    }
+    Ok(n)
+}
+
 fn read_head(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, String)>), String> {
     let mut line = String::new();
-    reader
-        .read_line(&mut line)
-        .map_err(|e| format!("reading the response: {e}"))?;
+    read_line_capped(reader, &mut line)?;
     let status = line
         .split_whitespace()
         .nth(1)
@@ -196,14 +270,11 @@ fn read_head(reader: &mut impl BufRead) -> Result<(u16, Vec<(String, String)>), 
         .ok_or_else(|| format!("bad status line {:?}", line.trim_end()))?;
     let mut headers = Vec::new();
     loop {
-        line.clear();
-        let n = reader
-            .read_line(&mut line)
-            .map_err(|e| format!("reading headers: {e}"))?;
+        let n = read_line_capped(reader, &mut line)?;
         if n == 0 {
             return Err("connection closed in the headers".into());
         }
-        if headers.len() > 200 || line.len() > 16 * 1024 {
+        if headers.len() > MAX_HEADERS {
             return Err("response headers too large".into());
         }
         let trimmed = line.trim_end();
