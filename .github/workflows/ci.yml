@@ -82,3 +82,13 @@ jobs:
           test -x "$bare/.local/bin/hrn-desk"
           test ! -e "$bare/.local/share/applications/hrn-desk.desktop"
           test ! -e "$bare/.local/share/icons"
+
+          # Paths a desktop Exec= line cannot carry: the binary installs, no entry is written.
+          odd="$RUNNER_TEMP/odd"
+          mkdir -p "$odd"
+          for dir in "$odd/100%bin" "$odd/cr$(printf '\r')bin" "$odd/nl$(printf '\nbin')"; do
+            HOME="$odd" XDG_DATA_HOME= HRN_DESK_INSTALL_DIR="$dir" HRN_DESK_DOWNLOAD_BASE="$dist" sh install.sh
+            test -x "$dir/hrn-desk"
+            test ! -e "$odd/.local/share/applications/hrn-desk.desktop"
+            test "$(find "$dir" -name '.hrn-desk*' | wc -l)" -eq 0
+          done

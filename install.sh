@@ -63,7 +63,7 @@ main() {
     asset="hrn-desk-$target.tar.gz"
 
     tmp="$(mktemp -d)"
-    trap 'rm -rf "$tmp"' EXIT
+    trap 'rm -rf "$tmp" ${staged:+"$staged"} ${icon_tmp:+"$icon_tmp"} ${entry_tmp:+"$entry_tmp"}' EXIT
     trap 'exit 1' INT TERM
 
     say "downloading $asset ($version)"
@@ -82,9 +82,10 @@ main() {
     tar -xzf "$tmp/$asset" -C "$tmp/x" hrn-desk
     mkdir -p "$install_dir"
     # Copy beside the target and rename, so a running binary is never half-written.
-    cp "$tmp/x/hrn-desk" "$install_dir/.hrn-desk.tmp.$$"
-    chmod 755 "$install_dir/.hrn-desk.tmp.$$"
-    mv -f "$install_dir/.hrn-desk.tmp.$$" "$install_dir/hrn-desk"
+    staged="$(mktemp "$install_dir/.hrn-desk.XXXXXX")" || die "cannot create a temp file in $install_dir"
+    cp "$tmp/x/hrn-desk" "$staged"
+    chmod 755 "$staged"
+    mv -f "$staged" "$install_dir/hrn-desk"
 
     say "installed to $install_dir"
     "$install_dir/hrn-desk" --version
@@ -104,8 +105,12 @@ main() {
 # hrn-desk.desktop and its hicolor icon under ~/.local/share. Never fatal: the binary is in place.
 desktop_entry() {
     exe="$1"
+    nl='
+'
+    cr="$(printf '\r')"
+    # The Desktop Entry spec gives % a field-code meaning and a newline ends the key.
     case "$exe" in
-        *[\"\`\$\\]*)
+        *[\"\`\$\\%]* | *"$nl"* | *"$cr"*)
             say "note: no desktop entry, the install path needs escaping: $exe"
             return 0
             ;;
@@ -120,11 +125,14 @@ desktop_entry() {
             rm -f "$tmp/x/hrn-desk.png"
     fi
     if [ -s "$tmp/x/hrn-desk.png" ]; then
-        cp "$tmp/x/hrn-desk.png" "$icons/.hrn-desk.png.$$"
-        mv -f "$icons/.hrn-desk.png.$$" "$icons/hrn-desk.png"
+        icon_tmp="$(mktemp "$icons/.hrn-desk.png.XXXXXX")" || return 0
+        cp "$tmp/x/hrn-desk.png" "$icon_tmp"
+        chmod 644 "$icon_tmp"
+        mv -f "$icon_tmp" "$icons/hrn-desk.png"
     else
         say "note: icon not found, the launcher shows a generic one"
     fi
+    entry_tmp="$(mktemp "$apps/.hrn-desk.desktop.XXXXXX")" || return 0
     {
         printf '[Desktop Entry]\n'
         printf 'Type=Application\n'
@@ -135,8 +143,9 @@ desktop_entry() {
         printf 'Terminal=false\n'
         printf 'Categories=Development;\n'
         printf 'StartupWMClass=hrn.desk\n'
-    } >"$apps/.hrn-desk.desktop.$$"
-    mv -f "$apps/.hrn-desk.desktop.$$" "$apps/hrn-desk.desktop"
+    } >"$entry_tmp"
+    chmod 644 "$entry_tmp"
+    mv -f "$entry_tmp" "$apps/hrn-desk.desktop"
     if command -v update-desktop-database >/dev/null 2>&1; then
         update-desktop-database -q "$apps" 2>/dev/null || true
     fi

@@ -285,13 +285,14 @@ fn live_client(opts: &Options) -> (Client, Option<String>) {
     };
     let run = source.read();
     let token = env_var("HRN_DESK_TOKEN").or_else(|| run.as_ref().ok().map(|r| r.token.clone()));
+    let err = hrn_desk_core::http::loopback_addr(&addr).err();
     let endpoint = Endpoint {
         addr,
         token: token.unwrap_or_default(),
         pid: run.as_ref().map_or(0, |r| r.pid),
         protocol_version: run.as_ref().map_or(1, |r| r.protocol_version),
     };
-    (Client::pinned(endpoint, opts.read_only), None)
+    (Client::pinned(endpoint, opts.read_only), err)
 }
 
 pub fn now_ms() -> u64 {
