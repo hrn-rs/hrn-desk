@@ -719,7 +719,7 @@ impl Desk {
                             modal.error = None;
                         }
                     }
-                    InputEvent::Up | InputEvent::Down => {}
+                    InputEvent::Up | InputEvent::Down | InputEvent::PasteImage(_) => {}
                 }
                 cx.notify();
             },

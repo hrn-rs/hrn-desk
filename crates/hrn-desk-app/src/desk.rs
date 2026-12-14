@@ -255,6 +255,8 @@ pub struct Desk {
     queue_tick: bool,
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) composer: Entity<TextInput>,
+    /// Images waiting to go with the next prompt.
+    pub(crate) attach: crate::attach::AttachTray,
     pub(crate) palette: Option<PaletteState>,
     pub(crate) menu: Option<MenuState>,
     pub(crate) modal: Option<ModalState>,
@@ -276,7 +278,7 @@ pub struct Desk {
     /// Drafts of open `ask` forms by ask id.
     pub(crate) asks: HashMap<String, AskDraft>,
     /// `--mock` keeps its config files here, never in the real ones.
-    mock_dir: Option<PathBuf>,
+    pub(crate) mock_dir: Option<PathBuf>,
     pub(crate) blur: bool,
     /// Palette the window frame was last set to.
     pub(crate) frame_mode: Option<Mode>,
@@ -416,6 +418,7 @@ impl Desk {
                     desk.submit_composer(*to_parent, *steer, cx);
                 }
                 InputEvent::Cancel => window.focus(&desk.focus),
+                InputEvent::PasteImage(image) => desk.paste_image(image, cx),
                 _ => {}
             },
         );
@@ -492,6 +495,7 @@ impl Desk {
             queue_tick: false,
             open_workspaces: HashSet::new(),
             composer,
+            attach: crate::attach::AttachTray::default(),
             palette: None,
             menu: None,
             modal: None,
@@ -1204,7 +1208,8 @@ impl Desk {
 
     pub(crate) fn submit_composer(&mut self, to_parent: bool, steer: bool, cx: &mut Context<Self>) {
         let text = self.composer.read(cx).text().trim().to_owned();
-        if text.is_empty() {
+        let with_images = !self.attach.items.is_empty();
+        if text.is_empty() && !with_images {
             return;
         }
         let Some(tab) = self.selected_tab().cloned() else {
@@ -1233,6 +1238,21 @@ impl Desk {
             return;
         }
         let notify = to_parent.then(|| tab.id.clone());
+        if with_images {
+            if !self.attach_supported() {
+                self.show_toast(
+                    "this hrn daemon cannot take images: update hrn to attach them".into(),
+                    cx,
+                );
+                return;
+            }
+            let items = self.attach.take();
+            self.send_with_attachments(&target, text, notify, steer, items);
+            self.composer.update(cx, |input, cx| input.set_text("", cx));
+            self.sync_list();
+            cx.notify();
+            return;
+        }
         if daemon_queues(&target, &self.store.caps) {
             self.send_to_daemon_queue(&target, text, notify, steer);
             self.composer.update(cx, |input, cx| input.set_text("", cx));
@@ -1303,6 +1323,7 @@ impl Desk {
                     client_msg_id: None,
                     queued_at_ms: now_ms(),
                     steer,
+                    attachments: Vec::new(),
                 };
                 if steer {
                     tab.queued_prompts.insert(0, item);
@@ -1473,7 +1494,7 @@ impl Desk {
         }
     }
 
-    fn mock_prompt(&mut self, tab_id: &str, text: &str) {
+    pub(crate) fn mock_prompt(&mut self, tab_id: &str, text: &str) {
         self.mock_seq += 1;
         let turn = format!("mt{}", self.mock_seq);
         let seq = self.store.timelines.get(tab_id).map_or(0, |t| t.last_seq);
@@ -1835,6 +1856,7 @@ impl Desk {
                             desk.run_palette_action(item.action, window, cx);
                         }
                     }
+                    InputEvent::PasteImage(_) => {}
                 }
                 cx.notify();
             },
@@ -2344,6 +2366,63 @@ mod tests {
             assert!(d.queue.is_empty(), "delivered once the turn stopped");
             assert_eq!(d.turns.len(), turns + 1);
             assert_eq!(d.turns.last().unwrap().user_text, "cap first, then replay");
+        });
+    }
+
+    #[gpui::test]
+    fn pasted_images_go_out_with_the_prompt_and_show_in_the_bubble(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            let idle = d
+                .store
+                .tabs
+                .iter()
+                .find(|t| {
+                    !hrn_desk_core::ops::is_busy(t)
+                        && t.queued_prompts.is_empty()
+                        && t.status != hrn_desk_core::protocol::TabStatus::Exited
+                })
+                .map(|t| t.id.clone())
+                .expect("an idle mock tab");
+            d.select_tab(&idle, cx);
+            let png = gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
+            );
+            d.paste_image(&png, cx);
+            d.paste_image(&png, cx);
+            assert_eq!(d.attach.items.len(), 2);
+            assert_eq!(d.attach.items[0].name, "pasted-1.png");
+            d.remove_attachment(1, cx);
+
+            let bad = gpui::Image::from_bytes(gpui::ImageFormat::Bmp, b"BM\0\0".to_vec());
+            d.paste_image(&bad, cx);
+            assert_eq!(d.attach.items.len(), 1);
+            assert!(
+                d.attach
+                    .error
+                    .as_deref()
+                    .unwrap_or("")
+                    .contains("not a PNG")
+            );
+
+            let turns = d.turns.len();
+            d.submit_composer(false, false, cx);
+            assert!(d.attach.items.is_empty(), "the tray empties on send");
+            assert_eq!(d.turns.len(), turns + 1, "an image alone is a prompt");
+            let turn = d.turns.last().unwrap();
+            assert_eq!(turn.user_text, "");
+            assert_eq!(turn.images.len(), 1);
+            assert!(crate::attach::previewable(&turn.images[0]));
+            assert!(std::path::Path::new(&turn.images[0]).is_file());
+
+            d.paste_image(&png, cx);
+            d.composer
+                .update(cx, |c, cx| c.set_text("what is on it?", cx));
+            d.submit_composer(false, false, cx);
+            let turn = d.turns.last().unwrap();
+            assert_eq!(turn.user_text, "what is on it?");
+            assert_eq!((turn.images.len(), turn.attachments), (1, 1));
         });
     }
 

@@ -2,6 +2,7 @@
 
 mod ask;
 mod assets;
+mod attach;
 mod controls;
 mod desk;
 mod diff;
@@ -29,7 +30,7 @@ use hrn_desk_core::settings::ThemeChoice;
 
 const USAGE: &str = "hrn-desk [--mock] [--read-only] [--profile NAME] [--no-blur] [--theme dark|light|system] [--select TAB|settings[:SECTION]] [--view feed|terminal] \
 [--addr HOST:PORT] [--run-file PATH] [--smoke SECONDS] [--smoke-report PATH] [--window X,Y,W,H] [--no-activate] \
-[--hidden] [--version]";
+[--hidden] [--attach PATH (with --mock)] [--version]";
 
 const VERSION: &str = concat!("hrn-desk ", env!("CARGO_PKG_VERSION"));
 
@@ -40,6 +41,8 @@ struct Args {
     no_activate: bool,
     /// Never show the window; for headless checks that read frames through GPUI_FRAME_DUMP.
     hidden: bool,
+    /// Images to put in the composer tray at start (`--mock` only).
+    attach: Vec<PathBuf>,
 }
 
 fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
@@ -58,6 +61,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut window = None;
     let mut no_activate = false;
     let mut hidden = false;
+    let mut attach = Vec::new();
     let mut report = None;
     let mut smoke_seconds = None;
     let mut it = args.into_iter();
@@ -106,10 +110,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
             }
             "--no-activate" => no_activate = true,
             "--hidden" => hidden = true,
+            "--attach" => attach.push(PathBuf::from(value("--attach")?)),
             "-h" | "--help" => return Err(USAGE.into()),
             "-V" | "--version" => return Err(VERSION.into()),
             other => return Err(format!("unknown argument {other}\n{USAGE}")),
         }
+    }
+    if !attach.is_empty() && !opts.mock {
+        return Err("--attach needs --mock".into());
     }
     if let Some(seconds) = smoke_seconds {
         // A smoke run never writes to the daemon.
@@ -121,6 +129,7 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         window,
         no_activate: no_activate || hidden,
         hidden,
+        attach,
     })
 }
 
@@ -185,6 +194,7 @@ fn main() {
                 None => Bounds::centered(None, size(px(1480.), px(920.)), cx),
             };
             let opts = args.opts.clone();
+            let attach = args.attach.clone();
             let open_settings = opts
                 .select
                 .as_deref()
@@ -211,6 +221,10 @@ fn main() {
             window
                 .update(cx, |desk, window, cx| {
                     window.focus(&desk.focus_handle(cx));
+                    if !attach.is_empty() {
+                        desk.drop_paths(&attach, cx);
+                        window.focus(&desk.composer.focus_handle(cx));
+                    }
                     if let Some(section) = open_settings {
                         desk.open_settings(section, window, cx);
                     }
@@ -267,6 +281,16 @@ mod tests {
         );
         assert_eq!(Section::from_select("settings:nope"), None);
         assert_eq!(Section::from_select("director"), None);
+    }
+
+    #[test]
+    fn attach_is_for_the_mock_only() {
+        let args = parse(&["--mock", "--attach", "a.png", "--attach", "b.png"]).unwrap();
+        assert_eq!(
+            args.attach,
+            [PathBuf::from("a.png"), PathBuf::from("b.png")]
+        );
+        assert!(parse(&["--attach", "a.png"]).is_err());
     }
 
     #[test]
