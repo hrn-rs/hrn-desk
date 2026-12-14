@@ -1,7 +1,7 @@
 //! Normalized client store: `Workspace -> Tab -> Turn -> Step -> Item`, plus the Inbox
 //! projection and the fleet tree. Pure data, no IO, so every rule here is unit tested.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
 use crate::client::ArtifactBody;
@@ -988,6 +988,31 @@ impl Store {
             .collect()
     }
 
+    /// Streamable tabs worth a live stream now: the `pinned` ones (selected, recently viewed),
+    /// tabs the daemon reports busy or waiting on the user, and tabs in `streaming` that have
+    /// not caught up with the daemon's last seq yet. An idle tab picks up what it missed from
+    /// its last seq once it is wanted again.
+    pub fn wanted_streams(
+        &self,
+        pinned: &[String],
+        streaming: &HashSet<String>,
+    ) -> HashSet<String> {
+        self.tabs
+            .iter()
+            .filter(|t| self.caps.streams_tab(t))
+            .filter(|t| {
+                if pinned.contains(&t.id) || tab_needs_stream(t) {
+                    return true;
+                }
+                streaming.contains(&t.id)
+                    && self.timelines.get(&t.id).map_or(t.last_seq > 0, |tl| {
+                        tl.last_seq < t.last_seq || tl.running()
+                    })
+            })
+            .map(|t| t.id.clone())
+            .collect()
+    }
+
     /// The daemon has produced turns for this tab.
     pub fn has_events(&self, tab_id: &str) -> bool {
         self.timelines
@@ -1126,6 +1151,15 @@ impl Store {
     }
 }
 
+fn tab_needs_stream(tab: &TabDto) -> bool {
+    matches!(
+        tab.status,
+        TabStatus::Starting | TabStatus::Working | TabStatus::WaitingInput
+    ) || tab.attention != TabAttention::None
+        || tab.pending_approvals > 0
+        || !tab.queued_prompts.is_empty()
+}
+
 /// Stable row keys for the stage list: one row per step. `ListState::splice` gets the
 /// smallest tail range that changed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1199,6 +1233,93 @@ mod tests {
         assert_eq!(ids(store.inbox()[2].1.clone()), ["tab_web_sd"]);
         store.mark_seen("tab_web_sd");
         assert!(store.inbox()[2].1.is_empty());
+    }
+
+    fn idle_fleet(n: usize) -> Store {
+        let template = mock::tabs()
+            .into_iter()
+            .find(TabDto::is_structured)
+            .expect("a structured mock tab");
+        let tabs = (0..n)
+            .map(|i| TabDto {
+                id: format!("t{i}"),
+                index: i,
+                status: TabStatus::Idle,
+                attention: TabAttention::None,
+                pending_approvals: 0,
+                queued_prompts: Vec::new(),
+                last_seq: 10,
+                ..template.clone()
+            })
+            .collect();
+        let mut store = Store::default();
+        store.set_snapshot(Vec::new(), tabs);
+        store
+    }
+
+    #[test]
+    fn an_idle_fleet_streams_only_the_pinned_tabs() {
+        let mut store = idle_fleet(40);
+        let none = HashSet::new();
+        let pinned = vec!["t3".to_owned(), "t7".to_owned()];
+        let mut wanted: Vec<_> = store.wanted_streams(&pinned, &none).into_iter().collect();
+        wanted.sort();
+        assert_eq!(wanted, ["t3", "t7"]);
+
+        let mut tab = store.tab("t20").unwrap().clone();
+        tab.status = TabStatus::Working;
+        store.apply_mux(&MuxEvent::TabUpdated { tab: Box::new(tab) });
+        let mut tab = store.tab("t21").unwrap().clone();
+        tab.attention = TabAttention::Approval;
+        store.apply_mux(&MuxEvent::TabUpdated { tab: Box::new(tab) });
+        let wanted = store.wanted_streams(&pinned, &none);
+        assert_eq!(wanted.len(), 4);
+        assert!(wanted.contains("t20") && wanted.contains("t21"));
+    }
+
+    #[test]
+    fn an_idle_stream_lives_until_it_caught_up() {
+        let mut store = idle_fleet(3);
+        let streaming: HashSet<String> = ["t1".to_owned()].into();
+        // No events yet: the replay is still on its way.
+        assert!(store.wanted_streams(&[], &streaming).contains("t1"));
+        let event = |seq: u64, event: TabEvent| TabEventEnvelope {
+            tab_id: "t1".into(),
+            seq,
+            generation: 1,
+            timestamp_ms: 0,
+            turn_id: Some("u1".into()),
+            step_id: None,
+            sub_id: None,
+            event,
+        };
+        store.apply_tab_events(
+            "t1",
+            &[event(
+                9,
+                TabEvent::TurnStart {
+                    turn_id: "u1".into(),
+                    user_text: "hi".into(),
+                    client_msg_id: None,
+                },
+            )],
+        );
+        assert!(store.wanted_streams(&[], &streaming).contains("t1"));
+        store.apply_tab_events(
+            "t1",
+            &[event(
+                10,
+                TabEvent::TurnDone {
+                    turn_id: "u1".into(),
+                    model: None,
+                    text: String::new(),
+                    usage: None,
+                    context_window: None,
+                    context_used: None,
+                },
+            )],
+        );
+        assert!(store.wanted_streams(&[], &streaming).is_empty());
     }
 
     #[test]
