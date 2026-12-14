@@ -6,13 +6,15 @@
 //! When the client switches to a restarted daemon the pane is attached again: the view gets
 //! [`PaneEvent::Reattaching`] and then a fresh snapshot.
 
-use std::io::ErrorKind;
-use std::net::TcpStream;
-use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::io::{self, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use tungstenite::WebSocket;
 use tungstenite::client::IntoClientRequest;
-use tungstenite::protocol::Message;
+use tungstenite::protocol::{Message, Role};
 
 use crate::client::Client;
 use crate::http::loopback_addr;
@@ -73,9 +75,15 @@ pub fn attach_pane(
     on_event: impl Fn(PaneEvent) + Send + 'static,
 ) -> PaneAttachment {
     let (tx, rx) = channel();
+    let live: Live = Arc::default();
     let writer = if client.is_read_only() {
         PaneWriter::disabled()
     } else {
+        let live = live.clone();
+        std::thread::Builder::new()
+            .name(format!("hrn-desk-pane-{pane_id}-input"))
+            .spawn(move || send_commands(&rx, &live))
+            .ok();
         PaneWriter { tx: Some(tx) }
     };
     let handle = StreamHandle::default();
@@ -92,7 +100,7 @@ pub fn attach_pane(
                         &ep.addr,
                         &ep.token,
                         &pane_id,
-                        &rx,
+                        &live,
                         &thread_handle,
                         &on_event,
                     )
@@ -106,7 +114,6 @@ pub fn attach_pane(
                 if thread_handle.is_cancelled() {
                     break;
                 }
-                while rx.try_recv().is_ok() {}
                 on_event(PaneEvent::Reattaching);
             }
         })
@@ -114,11 +121,14 @@ pub fn attach_pane(
     PaneAttachment { writer, handle }
 }
 
+/// Write half of the attached socket; empty while detached, so input typed then is dropped.
+type Live = Arc<Mutex<Option<WebSocket<Shared>>>>;
+
 fn run_pane(
     addr: &str,
     token: &str,
     pane_id: &str,
-    rx: &Receiver<PaneCmd>,
+    live: &Live,
     handle: &StreamHandle,
     on_event: &impl Fn(PaneEvent),
 ) -> Result<(), String> {
@@ -132,42 +142,175 @@ fn run_pane(
     );
     let stream = TcpStream::connect(loopback_addr(addr)?).map_err(|e| e.to_string())?;
     stream.set_nodelay(true).ok();
-    let (mut socket, _) = tungstenite::client(request, stream).map_err(|e| e.to_string())?;
-    socket
-        .get_mut()
-        .set_read_timeout(Some(Duration::from_millis(8)))
-        .map_err(|e| e.to_string())?;
+    let clone = || stream.try_clone().map_err(|e| e.to_string());
+    let write = Arc::new(Mutex::new(clone()?));
+    let io = Shared {
+        read: clone()?,
+        write: write.clone(),
+    };
+    let (mut reader, _) = tungstenite::client(request, io).map_err(|e| e.to_string())?;
+    let writer = WebSocket::from_raw_socket(
+        Shared {
+            read: clone()?,
+            write,
+        },
+        Role::Client,
+        None,
+    );
+    if let Ok(mut slot) = live.lock() {
+        *slot = Some(writer);
+    }
+    handle.watch_socket(&stream);
+    let read = read_output(&mut reader, on_event);
+    if let Ok(mut slot) = live.lock() {
+        *slot = None;
+    }
+    if handle.is_cancelled() {
+        return Ok(());
+    }
+    read
+}
 
+/// Blocks on the socket until the pane closes; `cancel` ends it by shutting the socket down.
+fn read_output(
+    reader: &mut WebSocket<Shared>,
+    on_event: &impl Fn(PaneEvent),
+) -> Result<(), String> {
     loop {
-        if handle.is_cancelled() {
-            let _ = socket.close(None);
-            return Ok(());
-        }
-        loop {
-            match rx.try_recv() {
-                Ok(PaneCmd::Input(bytes)) => socket
-                    .send(Message::Binary(bytes.into()))
-                    .map_err(|e| e.to_string())?,
-                Ok(PaneCmd::Resize(cols, rows)) => {
-                    let json = serde_json::to_string(&PtyWsControl::Resize { cols, rows })
-                        .map_err(|e| e.to_string())?;
-                    socket
-                        .send(Message::Text(json.into()))
-                        .map_err(|e| e.to_string())?;
-                }
-                Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
-            }
-        }
-        match socket.read() {
+        match reader.read() {
             Ok(Message::Binary(bytes)) => on_event(PaneEvent::Output(bytes.to_vec())),
             Ok(Message::Close(_)) => return Ok(()),
             Ok(_) => {}
-            Err(tungstenite::Error::Io(err))
-                if matches!(err.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {}
             Err(tungstenite::Error::ConnectionClosed | tungstenite::Error::AlreadyClosed) => {
                 return Ok(());
             }
             Err(err) => return Err(err.to_string()),
         }
+    }
+}
+
+/// Runs until every [`PaneWriter`] is dropped.
+fn send_commands(rx: &Receiver<PaneCmd>, live: &Live) {
+    for cmd in rx {
+        let Ok(mut slot) = live.lock() else {
+            return;
+        };
+        let Some(socket) = slot.as_mut() else {
+            continue;
+        };
+        let message = match cmd {
+            PaneCmd::Input(bytes) => Message::Binary(bytes.into()),
+            PaneCmd::Resize(cols, rows) => {
+                match serde_json::to_string(&PtyWsControl::Resize { cols, rows }) {
+                    Ok(json) => Message::Text(json.into()),
+                    Err(_) => continue,
+                }
+            }
+        };
+        if socket.send(message).is_err() {
+            // The reader sees the shutdown and reports the pane closed.
+            if let Ok(stream) = socket.get_ref().write.lock() {
+                let _ = stream.shutdown(Shutdown::Both);
+            }
+            *slot = None;
+        }
+    }
+}
+
+/// One connection read by the reader and written by both halves under one lock, so a pong
+/// the reader answers never lands inside a frame the writer is sending.
+struct Shared {
+    read: TcpStream,
+    write: Arc<Mutex<TcpStream>>,
+}
+
+impl Read for Shared {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.read.read(buf)
+    }
+}
+
+impl Write for Shared {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let mut socket = self
+            .write
+            .lock()
+            .map_err(|_| io::Error::other("pane socket lock poisoned"))?;
+        socket.write_all(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        let mut socket = self
+            .write
+            .lock()
+            .map_err(|_| io::Error::other("pane socket lock poisoned"))?;
+        socket.flush()
+    }
+}
+#[cfg(test)]
+mod tests {
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+    use std::time::Instant;
+
+    use super::*;
+
+    /// The reader blocks with no timeout, so input has to go out on its own and a cancel has
+    /// to wake it.
+    #[test]
+    fn input_reaches_a_quiet_pane_and_cancel_ends_the_blocked_read() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (got_tx, got_rx) = mpsc::channel::<Message>();
+        let server = std::thread::spawn(move || {
+            let (sock, _) = listener.accept().unwrap();
+            let mut ws = tungstenite::accept(sock).unwrap();
+            ws.send(Message::Binary(b"snapshot".to_vec().into()))
+                .unwrap();
+            loop {
+                match ws.read() {
+                    Ok(msg @ (Message::Binary(_) | Message::Text(_))) => {
+                        let _ = got_tx.send(msg);
+                    }
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        });
+        let run: crate::protocol::RunFile =
+            serde_json::from_value(serde_json::json!({"pid": 1, "addr": addr, "token": "x"}))
+                .unwrap();
+        let (event_tx, events) = mpsc::channel::<PaneEvent>();
+        let event_tx = Mutex::new(event_tx);
+        let pane = attach_pane(&Client::new(&run, false), "p", move |event| {
+            let _ = event_tx.lock().unwrap().send(event);
+        });
+        let wait = Duration::from_secs(5);
+        match events.recv_timeout(wait) {
+            Ok(PaneEvent::Output(bytes)) => assert_eq!(bytes, b"snapshot"),
+            other => panic!("expected the snapshot, got {other:?}"),
+        }
+
+        assert!(pane.writer.input(b"ls\r".to_vec()));
+        assert_eq!(
+            got_rx.recv_timeout(wait).unwrap(),
+            Message::Binary(b"ls\r".to_vec().into())
+        );
+        assert!(pane.writer.resize(100, 30));
+        match got_rx.recv_timeout(wait).unwrap() {
+            Message::Text(json) => assert!(json.contains("100"), "{json}"),
+            other => panic!("expected a resize, got {other:?}"),
+        }
+
+        let cancelled = Instant::now();
+        pane.handle.cancel();
+        match events.recv_timeout(wait) {
+            Ok(PaneEvent::Closed(None)) => {}
+            other => panic!("expected a clean close, got {other:?}"),
+        }
+        assert!(cancelled.elapsed() < Duration::from_secs(1));
+        drop(pane);
+        server.join().unwrap();
     }
 }
