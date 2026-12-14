@@ -10,7 +10,7 @@ use hrn_desk_core::client::StageError;
 use hrn_desk_core::remote::ago;
 use hrn_desk_core::update::{
     Cache, DaemonUpdate, InstallMethod, StagedUpdate, Updater, background_check_due,
-    current_version, env_opt_out, install, now_secs,
+    current_version, env_opt_out, install, now_secs, validate_update_url,
 };
 
 use crate::desk::{Backend, Desk};
@@ -372,6 +372,9 @@ impl Desk {
                                 .as_ref()
                                 .and_then(|d| d.method().command("hrn"))
                         });
+                        if desk.updates.daemon_managed.is_none() {
+                            desk.updates.daemon_error = Some(StageError::Managed(None).to_string());
+                        }
                     }
                     Some(Err(err)) => desk.updates.daemon_error = Some(err.to_string()),
                     None => desk.updates.daemon_error = Some("request stopped".into()),
@@ -706,8 +709,9 @@ fn panel(title: String) -> Div {
 
 fn release_button(id: &'static str, url: SharedString, cx: &mut Context<Desk>) -> impl IntoElement {
     button(id, "Release notes", false, true).on_click(cx.listener(
-        move |_, _: &ClickEvent, _, cx| {
-            cx.open_url(&url);
+        move |desk, _: &ClickEvent, _, cx| match validate_update_url(&url) {
+            Ok(()) => cx.open_url(&url),
+            Err(err) => desk.show_toast(err, cx),
         },
     ))
 }

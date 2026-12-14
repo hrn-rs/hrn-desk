@@ -8,17 +8,25 @@ pub mod archive;
 pub mod install;
 pub mod net;
 
+use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 pub const DESK_REPO: &str = "hrn-rs/hrn-desk";
+pub const DAEMON_REPO: &str = "hrn-rs/hrn";
 pub const MAX_META_BYTES: usize = 1024 * 1024;
 pub const MAX_ASSET_BYTES: usize = 128 * 1024 * 1024;
 pub const MAX_REDIRECTS: usize = 5;
 /// Background checks run at most this often; Check now ignores it.
 pub const CHECK_INTERVAL_SECS: u64 = 24 * 60 * 60;
+/// Whole-request budgets, redirect hops included.
+pub const META_DEADLINE: Duration = Duration::from_secs(60);
+pub const ASSET_DEADLINE: Duration = Duration::from_secs(10 * 60);
+const MAX_CACHE_BYTES: u64 = 64 * 1024;
 pub const ALLOWED_HOSTS: &[&str] = &[
     "api.github.com",
     "github.com",
@@ -85,6 +93,16 @@ pub fn valid_version(raw: &str) -> bool {
         && v.starts_with(|c: char| c.is_ascii_digit())
         && v.bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'+'))
+}
+
+/// The release page of `repo` at `tag`, only when it is exactly
+/// `https://github.com/<repo>/releases/tag/<tag>` with a [`valid_version`] tag.
+pub fn release_tag_url(url: &str, repo: &str) -> Option<String> {
+    let tag = url
+        .strip_prefix("https://github.com/")?
+        .strip_prefix(repo)?
+        .strip_prefix("/releases/tag/")?;
+    (tag.starts_with('v') && valid_version(tag)).then(|| url.to_owned())
 }
 
 /// `true` when `remote` is newer than `current` (a leading `v` is ignored).
@@ -269,14 +287,26 @@ impl Cache {
         Some(prefs.parent()?.join("update-check.json"))
     }
 
-    /// A missing or unreadable file is an empty cache.
+    /// A missing, oversized, non-regular or unreadable file is an empty cache.
     pub fn load(path: &Path) -> Self {
-        std::fs::read(path)
-            .ok()
-            .filter(|b| b.len() <= 64 * 1024)
+        Self::read_capped(path)
             .and_then(|b| serde_json::from_slice::<Self>(&b).ok())
             .map(Self::sanitized)
             .unwrap_or_default()
+    }
+
+    fn read_capped(path: &Path) -> Option<Vec<u8>> {
+        let meta = std::fs::symlink_metadata(path).ok()?;
+        if !meta.file_type().is_file() || meta.len() > MAX_CACHE_BYTES {
+            return None;
+        }
+        let mut body = Vec::new();
+        std::fs::File::open(path)
+            .ok()?
+            .take(MAX_CACHE_BYTES + 1)
+            .read_to_end(&mut body)
+            .ok()?;
+        (body.len() as u64 <= MAX_CACHE_BYTES).then_some(body)
     }
 
     fn sanitized(mut self) -> Self {
@@ -303,9 +333,14 @@ impl Cache {
             std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
         }
         let body = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-        std::fs::write(&tmp, body)
-            .and_then(|()| std::fs::rename(&tmp, path))
+        let (mut file, tmp) =
+            create_unique_temp(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        file.write_all(&body)
+            .and_then(|()| file.sync_all())
+            .and_then(|()| {
+                drop(file);
+                std::fs::rename(&tmp, path)
+            })
             .map_err(|e| {
                 let _ = std::fs::remove_file(&tmp);
                 format!("{}: {e}", path.display())
@@ -323,6 +358,36 @@ impl Cache {
         self.checked_at
             .is_none_or(|at| at > now || now - at >= CHECK_INTERVAL_SECS)
     }
+}
+
+/// `create_new` refuses an existing name, a planted symlink included, so a fresh name is
+/// tried until one is free.
+fn create_unique_temp(path: &Path) -> std::io::Result<(std::fs::File, PathBuf)> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map_or_else(|| "cache".into(), |n| n.to_string_lossy().into_owned());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let mut last = None;
+    for _ in 0..16 {
+        let seq = SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = path.with_file_name(format!(
+            ".{name}.{}.{nanos:x}.{seq}.tmp",
+            std::process::id()
+        ));
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp)
+        {
+            Ok(file) => return Ok((file, tmp)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(e),
+        }
+    }
+    Err(last.unwrap_or_else(|| std::io::Error::other("no free temp name")))
 }
 
 /// Whether a background check should hit the network now; `opt_out` is [`env_opt_out`].
@@ -403,9 +468,15 @@ impl Updater {
         let mut url = url.to_owned();
         let mut headers = self.headers();
         headers.extend(extra);
+        let budget = if max_bytes > MAX_META_BYTES {
+            ASSET_DEADLINE
+        } else {
+            META_DEADLINE
+        };
+        let deadline = Instant::now() + budget;
         for hop in 0..=MAX_REDIRECTS {
             self.check_hop(&url)?;
-            let resp = net::send("GET", &url, &headers, max_bytes)?;
+            let resp = net::send("GET", &url, &headers, max_bytes, deadline)?;
             if matches!(resp.status, 301 | 302 | 303 | 307 | 308) {
                 if hop == MAX_REDIRECTS {
                     break;
@@ -487,7 +558,13 @@ impl Updater {
     fn latest_from_redirect(&self) -> Result<String, String> {
         let url = format!("{}/{}/releases/latest", self.web_base, self.repo);
         self.check_hop(&url)?;
-        let resp = net::send("HEAD", &url, &self.headers(), 0)?;
+        let resp = net::send(
+            "HEAD",
+            &url,
+            &self.headers(),
+            0,
+            Instant::now() + META_DEADLINE,
+        )?;
         if !(300..400).contains(&resp.status) {
             return Err(format!(
                 "GitHub rate limit, and releases/latest answered HTTP {}",
@@ -590,6 +667,27 @@ pub struct StagedUpdate {
 }
 
 impl DaemonUpdate {
+    /// Drops what the daemon sent that is not a plain version or the hrn release page.
+    /// The page falls back to the one for `latest`.
+    pub fn sanitized(mut self) -> Self {
+        self.latest = self.latest.filter(|v| valid_version(v));
+        self.current = self.current.filter(|v| valid_version(v));
+        self.staged = self.staged.filter(|s| valid_version(&s.version));
+        self.release_url = self
+            .release_url
+            .as_deref()
+            .and_then(|u| release_tag_url(u, DAEMON_REPO))
+            .or_else(|| {
+                self.latest.as_deref().map(|v| {
+                    format!(
+                        "https://github.com/{DAEMON_REPO}/releases/tag/v{}",
+                        v.trim_start_matches('v')
+                    )
+                })
+            });
+        self
+    }
+
     pub fn available(&self) -> Option<&str> {
         let latest = self.latest.as_deref()?;
         let newer = match self.current.as_deref() {
@@ -610,6 +708,29 @@ pub struct ManagedRefusal {
     pub error: String,
     #[serde(default)]
     pub command: Option<String>,
+}
+
+/// Why a 409 `command` was refused.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnknownCommand;
+
+impl ManagedRefusal {
+    /// The command to show and copy: one of the three known `hrn` commands, else none.
+    pub fn known_command(&self) -> Result<Option<String>, UnknownCommand> {
+        let Some(cmd) = self.command.as_deref() else {
+            return Ok(None);
+        };
+        [
+            InstallMethod::Scoop,
+            InstallMethod::Homebrew,
+            InstallMethod::Winget,
+        ]
+        .into_iter()
+        .filter_map(|m| m.command("hrn"))
+        .find(|known| known == cmd)
+        .map(Some)
+        .ok_or(UnknownCommand)
+    }
 }
 
 #[cfg(test)]

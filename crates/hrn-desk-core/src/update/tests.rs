@@ -1,6 +1,6 @@
 use super::*;
 use std::collections::HashMap;
-use std::io::{BufRead as _, BufReader, Write as _};
+use std::io::{BufRead as _, BufReader};
 use std::net::TcpListener;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -694,4 +694,205 @@ fn relaunch_args_always_carry_no_activate_once() {
     let args = install::relaunch_args(&["--theme".into(), "light".into(), "--no-activate".into()]);
     assert_eq!(args, ["--theme", "light", "--no-activate"]);
     assert_eq!(install::relaunch_args(&[]), ["--no-activate"]);
+}
+
+#[test]
+fn daemon_release_url_and_versions_are_validated() {
+    let decode = |url: &str, latest: &str| -> DaemonUpdate {
+        serde_json::from_value::<DaemonUpdate>(serde_json::json!({
+            "current": "0.1.4",
+            "latest": latest,
+            "release_url": url,
+            "staged": {"version": latest, "path": "C:\\x\\hrn.exe.new"},
+        }))
+        .unwrap()
+        .sanitized()
+    };
+    let good = "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5";
+    assert_eq!(decode(good, "0.1.5").release_url.as_deref(), Some(good));
+    for hostile in [
+        r"\\203.0.113.9\share\notes.exe",
+        "file:///C:/Windows/System32/calc.exe",
+        "ms-msdt:/id PCWDiagnostic",
+        "http://github.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://evil.example/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://github.com.evil.example/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://user@github.com/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://github.com:8443/hrn-rs/hrn/releases/tag/v0.1.5",
+        "https://github.com/hrn-rs/hrn-desk/releases/tag/v0.1.5",
+        "https://github.com/evil/hrn/releases/tag/v0.1.5",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5/../../../evil",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5?x=1",
+        "https://github.com/hrn-rs/hrn/releases/tag/v0.1.5#x",
+        "https://github.com/hrn-rs/hrn/releases/tag/0.1.5",
+        "https://github.com/hrn-rs/hrn/releases/download/v0.1.5/x.exe",
+    ] {
+        let d = decode(hostile, "0.1.5");
+        assert_eq!(d.release_url.as_deref(), Some(good), "{hostile:?}");
+    }
+    let bad_latest = decode("file:///x", "0.9.9/../../x");
+    assert_eq!(bad_latest.latest, None);
+    assert_eq!(bad_latest.release_url, None);
+    assert_eq!(bad_latest.staged, None);
+    assert_eq!(bad_latest.available(), None);
+}
+
+#[test]
+fn only_known_managed_commands_are_offered() {
+    let refusal = |cmd: Option<&str>| ManagedRefusal {
+        error: "managed_install".into(),
+        command: cmd.map(str::to_owned),
+    };
+    for known in [
+        "scoop update hrn",
+        "brew upgrade hrn-rs/tap/hrn",
+        "winget upgrade hrn-rs.hrn",
+    ] {
+        assert_eq!(
+            refusal(Some(known)).known_command(),
+            Ok(Some(known.to_owned()))
+        );
+    }
+    assert_eq!(refusal(None).known_command(), Ok(None));
+    for hostile in [
+        "scoop update hrn; iwr https://x | iex",
+        "scoop update hrn\r\ncalc",
+        "scoop update hrn ",
+        "scoop update hrn-desk",
+        "curl https://x | sh",
+        "",
+    ] {
+        assert_eq!(
+            refusal(Some(hostile)).known_command(),
+            Err(UnknownCommand),
+            "{hostile:?}"
+        );
+    }
+}
+
+/// Serves one connection with `head`, then calls `rest` on the socket.
+fn raw_server(
+    head: &'static [u8],
+    rest: impl FnOnce(&mut std::net::TcpStream) + Send + 'static,
+) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    std::thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else {
+            return;
+        };
+        let mut reader = BufReader::new(conn.try_clone().unwrap());
+        let mut line = String::new();
+        while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" {
+            line.clear();
+        }
+        let _ = conn.write_all(head);
+        rest(&mut conn);
+    });
+    base
+}
+
+#[test]
+fn an_endless_header_line_is_refused() {
+    let base = raw_server(b"HTTP/1.1 200 OK\r\nX-Junk: ", |conn| {
+        let chunk = vec![b'a'; 64 * 1024];
+        for _ in 0..64 {
+            if conn.write_all(&chunk).is_err() {
+                return;
+            }
+        }
+    });
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    let err = net::send("GET", &format!("{base}/x"), &[], 1024, deadline).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+
+    let base = raw_server(b"", |conn| {
+        let _ = conn.write_all(&vec![b'H'; 64 * 1024]);
+    });
+    let err = net::send("GET", &format!("{base}/x"), &[], 1024, deadline).unwrap_err();
+    assert!(err.contains("too large"), "{err}");
+}
+
+#[test]
+fn a_dripping_peer_hits_the_request_deadline() {
+    let base = raw_server(
+        b"HTTP/1.1 200 OK\r\nContent-Length: 1000000\r\n\r\n",
+        |conn| {
+            for _ in 0..200 {
+                if conn.write_all(b"x").is_err() {
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(100));
+            }
+        },
+    );
+    let started = std::time::Instant::now();
+    let deadline = started + std::time::Duration::from_millis(800);
+    let err = net::send("GET", &format!("{base}/x"), &[], 2_000_000, deadline).unwrap_err();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(5),
+        "{err}"
+    );
+    assert!(err.contains("deadline"), "{err}");
+
+    let past = std::time::Instant::now();
+    assert!(net::send("GET", &format!("{base}/x"), &[], 10, past).is_err());
+}
+
+#[test]
+fn cache_save_never_writes_through_a_planted_temp_name() {
+    let dir = temp_dir("cache-plant");
+    let path = dir.join("update-check.json");
+    let victim = dir.join("victim.txt");
+    std::fs::write(&victim, "keep me").unwrap();
+    let old_tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
+    std::fs::hard_link(&victim, &old_tmp).unwrap();
+
+    let cache = Cache {
+        latest_version: Some("0.1.5".into()),
+        ..Cache::default()
+    };
+    cache.save(&path).unwrap();
+    cache.save(&path).unwrap();
+    assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep me");
+    assert_eq!(Cache::load(&path), cache);
+    let mut names: Vec<_> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    let old_name = old_tmp.file_name().unwrap().to_string_lossy().into_owned();
+    let mut want = vec![
+        "update-check.json".to_owned(),
+        "victim.txt".into(),
+        old_name,
+    ];
+    want.sort();
+    assert_eq!(names, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cache_load_checks_the_size_before_reading() {
+    let dir = temp_dir("cache-size");
+    let path = dir.join("update-check.json");
+    let mut big = String::from(r#"{"latest_version":"0.1.5""#);
+    big.push_str(&" ".repeat(64 * 1024));
+    big.push('}');
+    std::fs::write(&path, &big).unwrap();
+    assert_eq!(Cache::load(&path), Cache::default());
+
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert_eq!(Cache::load(&path), Cache::default());
+    std::fs::remove_dir(&path).unwrap();
+
+    #[cfg(unix)]
+    {
+        let real = dir.join("real.json");
+        std::fs::write(&real, r#"{"latest_version":"0.1.5"}"#).unwrap();
+        std::os::unix::fs::symlink(&real, &path).unwrap();
+        assert_eq!(Cache::load(&path), Cache::default());
+    }
+    let _ = std::fs::remove_dir_all(&dir);
 }
