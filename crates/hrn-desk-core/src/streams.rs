@@ -109,6 +109,16 @@ impl StreamHandle {
     pub fn is_cancelled(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
     }
+
+    /// `cancel` shuts this socket down, waking a thread blocked reading it.
+    pub(crate) fn watch_socket(&self, socket: &TcpStream) {
+        if let Ok(mut guard) = self.socket.lock() {
+            *guard = socket.try_clone().ok();
+        }
+        if self.is_cancelled() {
+            let _ = socket.shutdown(std::net::Shutdown::Both);
+        }
+    }
 }
 
 fn backoff(attempt: u32) -> Duration {
