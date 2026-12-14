@@ -2,7 +2,7 @@
 #
 #   irm https://raw.githubusercontent.com/hrn-rs/hrn-desk/main/install.ps1 | iex
 #
-# Env: HRN_DESK_VERSION (tag such as v0.1.5, default latest), HRN_DESK_INSTALL_DIR (default
+# Env: HRN_DESK_VERSION (tag such as v0.1.6, default latest), HRN_DESK_INSTALL_DIR (default
 # $env:LOCALAPPDATA\hrn\bin, next to hrn), HRN_DESK_NO_MODIFY_PATH=1 to leave the User PATH alone,
 # HRN_DESK_NO_SHORTCUT=1 (or -NoShortcut when run as a file) to skip the Start Menu shortcut.
 # HRN_DESK_DOWNLOAD_BASE takes the archives from another URL or a local directory instead of
