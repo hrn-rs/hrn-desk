@@ -3,7 +3,7 @@
 //! one shared [`DaemonEndpoint`], and the mux stream asks it to re-read the file whenever the
 //! connection drops. An explicit `--addr` pins it.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use crate::discovery::{self, DiscoveryEnv};
@@ -141,6 +141,18 @@ impl DaemonEndpoint {
 
     pub const fn is_pinned(&self) -> bool {
         matches!(self.source, EndpointSource::Pinned)
+    }
+
+    /// The directory holding the run file this endpoint follows, i.e. the daemon's data
+    /// directory; `None` for a pinned address.
+    pub fn data_dir(&self) -> Option<PathBuf> {
+        match &self.source {
+            EndpointSource::Discover(env) => discovery::discover(env)
+                .ok()
+                .and_then(|found| found.path.parent().map(Path::to_path_buf)),
+            EndpointSource::RunFile(path) => path.parent().map(Path::to_path_buf),
+            EndpointSource::Pinned => None,
+        }
     }
 
     pub fn rediscover(&self) -> Decision {

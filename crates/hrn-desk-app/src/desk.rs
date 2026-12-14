@@ -257,6 +257,9 @@ pub struct Desk {
     pub(crate) composer: Entity<TextInput>,
     /// Images waiting to go with the next prompt.
     pub(crate) attach: crate::attach::AttachTray,
+    /// The local daemon's data directory; bubble previews come only from under it.
+    pub(crate) attach_root: Option<PathBuf>,
+    pub(crate) thumbs: crate::attach::ThumbCache,
     pub(crate) palette: Option<PaletteState>,
     pub(crate) menu: Option<MenuState>,
     pub(crate) modal: Option<ModalState>,
@@ -463,6 +466,10 @@ impl Desk {
 
         let mode = start_mode(&opts);
         let start_env = mode.can_start().is_ok().then(|| discovery_env(&opts));
+        let attach_root = match &backend {
+            Backend::Live(client) => client.data_dir(),
+            Backend::Mock => None,
+        };
         let mut desk = Self {
             blur: opts.blur,
             frame_mode: None,
@@ -495,6 +502,8 @@ impl Desk {
             queue_tick: false,
             open_workspaces: HashSet::new(),
             composer,
+            attach_root,
+            thumbs: crate::attach::ThumbCache::default(),
             attach: crate::attach::AttachTray::default(),
             palette: None,
             menu: None,
@@ -2370,6 +2379,28 @@ mod tests {
     }
 
     #[gpui::test]
+    fn tray_previews_decode_off_the_ui_thread_and_bad_ones_stay_blank(cx: &mut TestAppContext) {
+        use crate::attach::Thumb;
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            let png =
+                gpui::Image::from_bytes(gpui::ImageFormat::Png, crate::attach::PNG_3X2.to_vec());
+            d.paste_image(&png, cx);
+            let cut = gpui::Image::from_bytes(
+                gpui::ImageFormat::Png,
+                crate::attach::PNG_3X2[..40].to_vec(),
+            );
+            d.paste_image(&cut, cx);
+            assert!(matches!(d.attach.items[0].thumb, Thumb::Pending));
+        });
+        cx.run_until_parked();
+        desk.update(cx, |d, _| {
+            assert!(matches!(d.attach.items[0].thumb, Thumb::Ready(_)));
+            assert!(matches!(d.attach.items[1].thumb, Thumb::Failed));
+        });
+    }
+
+    #[gpui::test]
     fn pasted_images_go_out_with_the_prompt_and_show_in_the_bubble(cx: &mut TestAppContext) {
         let (desk, cx) = mock_desk(cx);
         desk.update(cx, |d, cx| {
@@ -2385,10 +2416,8 @@ mod tests {
                 .map(|t| t.id.clone())
                 .expect("an idle mock tab");
             d.select_tab(&idle, cx);
-            let png = gpui::Image::from_bytes(
-                gpui::ImageFormat::Png,
-                b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR".to_vec(),
-            );
+            let png =
+                gpui::Image::from_bytes(gpui::ImageFormat::Png, crate::attach::PNG_3X2.to_vec());
             d.paste_image(&png, cx);
             d.paste_image(&png, cx);
             assert_eq!(d.attach.items.len(), 2);
@@ -2413,7 +2442,8 @@ mod tests {
             let turn = d.turns.last().unwrap();
             assert_eq!(turn.user_text, "");
             assert_eq!(turn.images.len(), 1);
-            assert!(crate::attach::previewable(&turn.images[0]));
+            let root = d.mock_dir.clone().unwrap_or_else(std::env::temp_dir);
+            assert!(crate::attach::preview_path(&turn.images[0], &root, &idle).is_some());
             assert!(std::path::Path::new(&turn.images[0]).is_file());
 
             d.paste_image(&png, cx);

@@ -3,7 +3,9 @@
 
 use gpui::prelude::*;
 use gpui::{ClickEvent, Context, Div, ExternalPaths, ImageFormat, ObjectFit, div, img, px};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::io::{Cursor, Read as _};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use hrn_desk_core::protocol::{
@@ -23,11 +25,28 @@ const TRAY_PAD_X: f32 = 14.;
 const ERROR_LINE: f32 = 17.;
 const BUBBLE_THUMB: f32 = 96.;
 
+/// Decode limits for previews: a side, all pixels of one frame, and GIF frames.
+const MAX_SIDE: u32 = 8192;
+const MAX_PIXELS: u64 = 32 * 1024 * 1024;
+const MAX_GIF_FRAMES: usize = 1000;
+const MAX_DECODE_ALLOC: u64 = 256 * 1024 * 1024;
+/// Previews are re-encoded to at most this many pixels a side.
+const PREVIEW_PX: u32 = 384;
+
+/// A preview handed to gpui: always a small single-frame PNG made off the UI thread.
+#[derive(Clone)]
+pub(crate) enum Thumb {
+    Pending,
+    Ready(Arc<gpui::Image>),
+    Failed,
+}
+
 #[derive(Clone)]
 pub(crate) struct Attachment {
+    pub id: u64,
     pub name: String,
     pub bytes: Arc<Vec<u8>>,
-    pub image: Arc<gpui::Image>,
+    pub thumb: Thumb,
 }
 
 #[derive(Default)]
@@ -35,11 +54,17 @@ pub(crate) struct AttachTray {
     pub items: Vec<Attachment>,
     pub error: Option<String>,
     pasted: u32,
+    next_id: u64,
 }
 
+/// Bubble previews by file path.
+#[derive(Default)]
+pub(crate) struct ThumbCache(std::cell::RefCell<HashMap<PathBuf, Thumb>>);
+
 impl AttachTray {
-    /// Checks and keeps one image; the error is what the tray shows.
-    pub fn add(&mut self, name: String, bytes: Vec<u8>) -> Result<(), String> {
+    /// Checks and keeps one image; the error is what the tray shows. The returned id finds the
+    /// item again once its preview is decoded.
+    pub fn add(&mut self, name: String, bytes: Vec<u8>) -> Result<u64, String> {
         if self.items.len() >= MAX_PROMPT_ATTACHMENTS {
             return Err(format!(
                 "{name}: at most {MAX_PROMPT_ATTACHMENTS} images per message"
@@ -52,18 +77,25 @@ impl AttachTray {
                 size_label(MAX_ATTACHMENT_BYTES as u64)
             ));
         }
-        let Some((mime, _)) = sniff_image(&bytes) else {
+        if sniff_image(&bytes).is_none() {
             return Err(format!("{name} is not a PNG, JPEG, GIF or WebP image"));
-        };
-        let format = ImageFormat::from_mime_type(mime).unwrap_or(ImageFormat::Png);
-        let image = Arc::new(gpui::Image::from_bytes(format, bytes.clone()));
+        }
+        self.next_id += 1;
+        let id = self.next_id;
         self.items.push(Attachment {
+            id,
             name,
             bytes: Arc::new(bytes),
-            image,
+            thumb: Thumb::Pending,
         });
         self.error = None;
-        Ok(())
+        Ok(id)
+    }
+
+    fn set_thumb(&mut self, id: u64, thumb: Thumb) {
+        if let Some(item) = self.items.iter_mut().find(|a| a.id == id) {
+            item.thumb = thumb;
+        }
     }
 
     pub fn next_paste_name(&mut self, ext: &str) -> String {
@@ -100,8 +132,109 @@ pub(crate) fn read_dropped(path: &Path) -> Result<(String, Vec<u8>), String> {
             size_label(MAX_ATTACHMENT_BYTES as u64)
         ));
     }
-    let bytes = std::fs::read(path).map_err(|e| format!("{name}: {e}"))?;
+    let bytes = read_capped(path, MAX_ATTACHMENT_BYTES).map_err(|e| format!("{name}: {e}"))?;
     Ok((name, bytes))
+}
+
+/// The file's bytes, or an error once it holds more than `cap` (it may grow after a size check).
+fn read_capped(path: &Path, cap: usize) -> Result<Vec<u8>, String> {
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)
+        .and_then(|f| f.take(cap as u64 + 1).read_to_end(&mut bytes))
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > cap {
+        return Err(format!("grew past {}", size_label(cap as u64)));
+    }
+    Ok(bytes)
+}
+
+/// Frames in a GIF, counted from its block structure without decoding; `None` when malformed.
+fn gif_frames(b: &[u8]) -> Option<usize> {
+    let skip_sub_blocks = |mut at: usize| -> Option<usize> {
+        loop {
+            let len = usize::from(*b.get(at)?);
+            at += 1 + len;
+            if len == 0 {
+                return Some(at);
+            }
+        }
+    };
+    let flags = *b.get(10)?;
+    let mut at = 13
+        + if flags & 0x80 != 0 {
+            3 << ((flags & 7) + 1)
+        } else {
+            0
+        };
+    let mut frames = 0usize;
+    loop {
+        match *b.get(at)? {
+            0x3B => return Some(frames),
+            0x21 => at = skip_sub_blocks(at + 2)?,
+            0x2C => {
+                frames += 1;
+                if frames > MAX_GIF_FRAMES {
+                    return Some(frames);
+                }
+                let local = *b.get(at + 9)?;
+                at += 10
+                    + if local & 0x80 != 0 {
+                        3 << ((local & 7) + 1)
+                    } else {
+                        0
+                    };
+                at = skip_sub_blocks(at + 1)?;
+            }
+            _ => return None,
+        }
+    }
+}
+
+/// A small PNG preview of `bytes`: the header is checked for size (and a GIF for its frame
+/// count) before anything is decoded, decoding runs under allocation limits, and only the
+/// first frame is kept.
+pub(crate) fn make_thumb(bytes: &[u8]) -> Result<Vec<u8>, String> {
+    use image::{ImageFormat as F, ImageReader, Limits};
+    let format = image::guess_format(bytes).map_err(|e| e.to_string())?;
+    if !matches!(format, F::Png | F::Jpeg | F::Gif | F::WebP) {
+        return Err("not a PNG, JPEG, GIF or WebP image".into());
+    }
+    if format == F::Gif {
+        match gif_frames(bytes) {
+            Some(n) if (1..=MAX_GIF_FRAMES).contains(&n) => {}
+            Some(n) => return Err(format!("{n} GIF frames")),
+            None => return Err("malformed GIF".into()),
+        }
+    }
+    let reader = || {
+        let mut r = ImageReader::with_format(Cursor::new(bytes), format);
+        let mut limits = Limits::default();
+        limits.max_image_width = Some(MAX_SIDE);
+        limits.max_image_height = Some(MAX_SIDE);
+        limits.max_alloc = Some(MAX_DECODE_ALLOC);
+        r.limits(limits);
+        r
+    };
+    let (w, h) = reader().into_dimensions().map_err(|e| e.to_string())?;
+    if w == 0 || h == 0 || u64::from(w) * u64::from(h) > MAX_PIXELS {
+        return Err(format!("{w}x{h} is too large to preview"));
+    }
+    let mut frame = reader().decode().map_err(|e| e.to_string())?;
+    if w > PREVIEW_PX || h > PREVIEW_PX {
+        frame = frame.thumbnail(PREVIEW_PX, PREVIEW_PX);
+    }
+    let mut out = Vec::new();
+    frame
+        .write_to(&mut Cursor::new(&mut out), F::Png)
+        .map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+fn to_thumb(made: Result<Vec<u8>, String>) -> Thumb {
+    match made {
+        Ok(png) => Thumb::Ready(Arc::new(gpui::Image::from_bytes(ImageFormat::Png, png))),
+        Err(_) => Thumb::Failed,
+    }
 }
 
 pub(crate) fn size_label(bytes: u64) -> String {
@@ -112,13 +245,66 @@ pub(crate) fn size_label(bytes: u64) -> String {
     }
 }
 
-/// Only files the daemon stored get a preview; anything else in a prompt stays text.
-pub(crate) fn previewable(path: &str) -> bool {
+/// Lowercased components of a local absolute path; `None` for UNC, device and relative paths
+/// or any `.`/`..`. Never touches the filesystem.
+fn local_components(p: &Path) -> Option<Vec<String>> {
+    if has_dot_segment(p.to_str()?) {
+        return None;
+    }
+    let mut out = Vec::new();
+    let mut comps = p.components();
+    if cfg!(windows) {
+        match comps.next()? {
+            Component::Prefix(prefix) => match prefix.kind() {
+                std::path::Prefix::Disk(d) | std::path::Prefix::VerbatimDisk(d) => {
+                    out.push(format!("{}:", char::from(d).to_ascii_lowercase()));
+                }
+                _ => return None,
+            },
+            _ => return None,
+        }
+    }
+    if comps.next()? != Component::RootDir {
+        return None;
+    }
+    for c in comps {
+        match c {
+            Component::Normal(s) => out.push(s.to_str()?.to_lowercase()),
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+/// `Path::components` drops inner `.` segments, so the text is checked as well.
+fn has_dot_segment(raw: &str) -> bool {
+    raw.split(['\\', '/']).any(|seg| seg == "." || seg == "..")
+}
+
+fn is_attachment_file_name(name: &str) -> bool {
+    let Some((stem, ext)) = name.split_once('.') else {
+        return false;
+    };
+    let hex = stem.strip_prefix("att_").unwrap_or("");
+    hex.len() == 32
+        && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && matches!(ext, "png" | "jpg" | "gif" | "webp")
+}
+
+/// The path to preview, when `path` names an `att_<32 hex>.<ext>` file directly in
+/// `<data_dir>/mux-attachments/<tab_id>` on a local disk. Paths are compared as text only.
+pub(crate) fn preview_path(path: &str, data_dir: &Path, tab_id: &str) -> Option<PathBuf> {
     let p = Path::new(path);
-    p.is_absolute()
-        && p.components().any(|c| c.as_os_str() == "mux-attachments")
-        && p.extension()
-            .is_some_and(|e| DROP_EXTS.contains(&e.to_string_lossy().to_ascii_lowercase().as_str()))
+    if has_dot_segment(path) {
+        return None;
+    }
+    let name = p.file_name()?.to_str()?;
+    if !is_attachment_file_name(name) {
+        return None;
+    }
+    let want = local_components(&data_dir.join("mux-attachments").join(tab_id))?;
+    let have = local_components(p.parent()?)?;
+    (have == want).then(|| p.to_path_buf())
 }
 
 impl Desk {
@@ -149,10 +335,32 @@ impl Desk {
             None => "img",
         };
         let name = self.attach.next_paste_name(ext);
-        if let Err(e) = self.attach.add(name, image.bytes.clone()) {
-            self.attach.error = Some(e);
-        }
+        let added = self.attach.add(name, image.bytes.clone());
+        self.after_add(added, cx);
         cx.notify();
+    }
+
+    fn after_add(&mut self, added: Result<u64, String>, cx: &mut Context<Self>) {
+        match added {
+            Ok(id) => {
+                let Some(bytes) = self.attach.items.iter().find(|a| a.id == id) else {
+                    return;
+                };
+                let bytes = bytes.bytes.clone();
+                let task = cx
+                    .background_executor()
+                    .spawn(async move { make_thumb(&bytes) });
+                cx.spawn(async move |this, cx| {
+                    let thumb = to_thumb(task.await);
+                    let _ = this.update(cx, |desk, cx| {
+                        desk.attach.set_thumb(id, thumb);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            Err(e) => self.attach.error = Some(e),
+        }
     }
 
     pub(crate) fn drop_paths(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
@@ -161,9 +369,7 @@ impl Desk {
         }
         for path in paths {
             let added = read_dropped(path).and_then(|(name, bytes)| self.attach.add(name, bytes));
-            if let Err(e) = added {
-                self.attach.error = Some(e);
-            }
+            self.after_add(added, cx);
         }
         cx.notify();
     }
@@ -204,12 +410,13 @@ impl Desk {
                     .clone()
                     .unwrap_or_else(std::env::temp_dir)
                     .join("mux-attachments")
-                    .join("mock");
+                    .join(&target.id);
                 let mut marked = text;
                 if std::fs::create_dir_all(&dir).is_ok() {
                     for (i, item) in items.iter().enumerate() {
                         let ext = sniff_image(&item.bytes).map_or("png", |(_, ext)| ext);
-                        let path = dir.join(format!("att_{}_{i}.{ext}", now_ms()));
+                        let id = (u128::from(now_ms()) << 16) | i as u128;
+                        let path = dir.join(format!("att_{id:032x}.{ext}"));
                         if std::fs::write(&path, item.bytes.as_slice()).is_ok() {
                             if !marked.is_empty() {
                                 marked.push('\n');
@@ -258,11 +465,9 @@ impl Desk {
                             .rounded(px(7.))
                             .overflow_hidden()
                             .bg(tone(0.08))
-                            .child(
-                                img(a.image.clone())
-                                    .size(px(THUMB))
-                                    .object_fit(ObjectFit::Cover),
-                            ),
+                            .when_some(ready(&a.thumb), |d, image| {
+                                d.child(img(image).size(px(THUMB)).object_fit(ObjectFit::Cover))
+                            }),
                     )
                     .child(
                         div()
@@ -326,25 +531,79 @@ impl Desk {
         tray_height(self.attach.items.len(), self.attach.error.is_some(), width)
     }
 
-    /// Thumbnails of the images a prompt carried.
-    pub(crate) fn bubble_images(&self, paths: &[String]) -> Option<Div> {
-        let shown: Vec<&String> = paths.iter().filter(|p| previewable(p)).collect();
+    /// Where the selected tab's attachment previews may come from: the local daemon's data
+    /// directory, or the mock's scratch directory.
+    fn preview_root(&self) -> Option<PathBuf> {
+        match &self.backend {
+            Backend::Live(_) => self.attach_root.clone(),
+            Backend::Mock => self.mock_dir.clone().or_else(|| Some(std::env::temp_dir())),
+        }
+    }
+
+    /// Thumbnails of the images a prompt carried, for files that pass [`preview_path`].
+    /// Each is read (capped) and decoded off the UI thread once; a box stands in until then.
+    pub(crate) fn bubble_images(&self, paths: &[String], cx: &mut Context<Self>) -> Option<Div> {
+        let root = self.preview_root()?;
+        let tab = self.selected.as_deref()?;
+        let shown: Vec<PathBuf> = paths
+            .iter()
+            .filter_map(|p| preview_path(p, &root, tab))
+            .collect();
         if shown.is_empty() {
             return None;
         }
         let mut row = div().flex().flex_wrap().gap(px(8.));
         for path in shown {
-            row = row.child(
-                img(PathBuf::from(path))
-                    .h(px(BUBBLE_THUMB))
-                    .max_w(px(BUBBLE_THUMB * 2.))
-                    .rounded(px(8.))
-                    .border_1()
-                    .border_color(tone(0.08))
-                    .object_fit(ObjectFit::Contain),
-            );
+            let thumb = self.thumbs.get_or_load(path, cx);
+            let frame = div()
+                .h(px(BUBBLE_THUMB))
+                .min_w(px(BUBBLE_THUMB))
+                .max_w(px(BUBBLE_THUMB * 2.))
+                .rounded(px(8.))
+                .overflow_hidden()
+                .border_1()
+                .border_color(tone(0.08))
+                .bg(tone(0.05));
+            row = row.child(match ready(&thumb) {
+                Some(image) => frame.child(
+                    img(image)
+                        .h(px(BUBBLE_THUMB))
+                        .max_w(px(BUBBLE_THUMB * 2.))
+                        .object_fit(ObjectFit::Contain),
+                ),
+                None => frame.w(px(BUBBLE_THUMB)),
+            });
         }
         Some(row)
+    }
+}
+
+fn ready(thumb: &Thumb) -> Option<Arc<gpui::Image>> {
+    match thumb {
+        Thumb::Ready(image) => Some(image.clone()),
+        Thumb::Pending | Thumb::Failed => None,
+    }
+}
+
+impl ThumbCache {
+    fn get_or_load(&self, path: PathBuf, cx: &mut Context<Desk>) -> Thumb {
+        if let Some(thumb) = self.0.borrow().get(&path) {
+            return thumb.clone();
+        }
+        self.0.borrow_mut().insert(path.clone(), Thumb::Pending);
+        let read = path.clone();
+        let task = cx.background_executor().spawn(async move {
+            read_capped(&read, MAX_ATTACHMENT_BYTES).and_then(|bytes| make_thumb(&bytes))
+        });
+        cx.spawn(async move |this, cx| {
+            let thumb = to_thumb(task.await);
+            let _ = this.update(cx, |desk, cx| {
+                desk.thumbs.0.borrow_mut().insert(path, thumb);
+                cx.notify();
+            });
+        })
+        .detach();
+        Thumb::Pending
     }
 }
 
@@ -369,18 +628,44 @@ pub(crate) fn on_drop_listener(
     cx.listener(|desk, paths: &ExternalPaths, _, cx| desk.drop_paths(paths.paths(), cx))
 }
 
+/// A real 3x2 PNG.
+#[cfg(test)]
+pub(crate) const PNG_3X2: &[u8] = &[
+    0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+    0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x02, 0x08, 0x02, 0x00, 0x00, 0x00, 0x12, 0x16, 0xF1,
+    0x4D, 0x00, 0x00, 0x00, 0x14, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9C, 0x63, 0x3C, 0x21, 0x27, 0xC7,
+    0x00, 0x06, 0x4C, 0x10, 0x8A, 0x81, 0x81, 0x01, 0x00, 0x13, 0x2E, 0x01, 0x08, 0xCE, 0x20, 0xB4,
+    0x58, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44, 0xAE, 0x42, 0x60, 0x82,
+];
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+    const PNG: &[u8] = PNG_3X2;
+
+    /// A GIF whose logical screen is `side` square, with `frames` 1x1 frames.
+    fn gif(side: u16, frames: usize) -> Vec<u8> {
+        let mut g = b"GIF89a".to_vec();
+        g.extend_from_slice(&side.to_le_bytes());
+        g.extend_from_slice(&side.to_le_bytes());
+        g.extend_from_slice(&[0x80, 0, 0, 0, 0, 0, 255, 255, 255]);
+        for _ in 0..frames {
+            g.extend_from_slice(&[0x2C, 0, 0, 0, 0, 1, 0, 1, 0, 0, 2, 2, 0x4C, 0x01, 0]);
+        }
+        g.push(0x3B);
+        g
+    }
 
     #[test]
     fn tray_takes_images_and_refuses_the_rest_with_a_reason() {
         let mut tray = AttachTray::default();
-        tray.add("a.png".into(), PNG.to_vec()).expect("png");
-        tray.add("b.jpg".into(), b"\xFF\xD8\xFF\xE0".to_vec())
+        let a = tray.add("a.png".into(), PNG.to_vec()).expect("png");
+        let b = tray
+            .add("b.jpg".into(), b"\xFF\xD8\xFF\xE0".to_vec())
             .expect("jpeg");
+        assert_ne!(a, b);
+        assert!(matches!(tray.items[0].thumb, Thumb::Pending));
         let err = tray
             .add("notes.png".into(), b"hello".to_vec())
             .expect_err("text");
@@ -416,16 +701,93 @@ mod tests {
     }
 
     #[test]
-    fn only_daemon_attachment_files_get_a_preview() {
-        let base = if cfg!(windows) { "C:\\d" } else { "/d" };
+    fn reads_stop_one_byte_past_the_cap() {
+        let dir = std::env::temp_dir().join(format!("desk-cap-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let f = dir.join("grows.png");
+        std::fs::write(&f, vec![7u8; 100]).expect("write");
+        assert_eq!(read_capped(&f, 100).expect("at cap").len(), 100);
+        let err = read_capped(&f, 99).expect_err("past cap");
+        assert!(err.contains("grew past"), "{err}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn previews_come_only_from_this_tabs_attachment_dir() {
+        let (data, other) = if cfg!(windows) {
+            (r"C:\Users\u\AppData\Local\harness", r"C:\Users\u\Pictures")
+        } else {
+            ("/home/u/.local/share/harness", "/home/u/Pictures")
+        };
+        let data = Path::new(data);
         let sep = std::path::MAIN_SEPARATOR;
-        let good = format!("{base}{sep}mux-attachments{sep}tab_1{sep}att_0.png");
-        assert!(previewable(&good));
-        assert!(!previewable(&format!("{base}{sep}secrets{sep}a.png")));
-        assert!(!previewable(&format!(
-            "{base}{sep}mux-attachments{sep}a.exe"
-        )));
-        assert!(!previewable("mux-attachments/a.png"));
+        let name = "att_0123456789abcdef0123456789abcdef.png";
+        let dir = format!("{}{sep}mux-attachments{sep}tab_1", data.display());
+        let good = format!("{dir}{sep}{name}");
+        assert_eq!(
+            preview_path(&good, data, "tab_1"),
+            Some(PathBuf::from(&good))
+        );
+        assert_eq!(preview_path(&good, data, "tab_2"), None, "another tab");
+        let bad = [
+            format!("{dir}{sep}a.png"),
+            format!("{dir}{sep}att_0123456789ABCDEF0123456789abcdef.png"),
+            format!("{dir}{sep}att_0123456789abcdef0123456789abcdef.exe"),
+            format!("{dir}{sep}..{sep}tab_1{sep}{name}"),
+            format!("{dir}{sep}.{sep}{name}"),
+            format!("{other}{sep}mux-attachments{sep}tab_1{sep}{name}"),
+            format!("mux-attachments{sep}tab_1{sep}{name}"),
+        ];
+        for path in &bad {
+            assert_eq!(preview_path(path, data, "tab_1"), None, "{path}");
+        }
+        if cfg!(windows) {
+            for unc in [
+                format!(r"\\attacker\share\mux-attachments\tab_1\{name}"),
+                format!(r"\\attacker@SSL\DavWWWRoot\mux-attachments\tab_1\{name}"),
+                format!(r"\\?\UNC\attacker\s\mux-attachments\tab_1\{name}"),
+                format!(r"\\.\C:\Users\u\AppData\Local\harness\mux-attachments\tab_1\{name}"),
+            ] {
+                assert_eq!(preview_path(&unc, data, "tab_1"), None, "{unc}");
+                assert_eq!(preview_path(&good, Path::new(&unc), "tab_1"), None);
+            }
+            let verbatim = format!(r"\\?\{good}");
+            assert!(preview_path(&verbatim, data, "tab_1").is_some());
+            let upper = good.to_uppercase().replace(&name.to_uppercase(), name);
+            assert!(
+                preview_path(&upper, data, "tab_1").is_some(),
+                "case-insensitive dir"
+            );
+        }
+    }
+
+    #[test]
+    fn thumbs_are_small_single_frame_pngs() {
+        let png = make_thumb(PNG).expect("png");
+        assert!(png.starts_with(b"\x89PNG"));
+        let small = make_thumb(&gif(16, 3)).expect("gif");
+        let decoded = image::load_from_memory(&small).expect("decode");
+        assert_eq!((decoded.width(), decoded.height()), (16, 16));
+        assert!(
+            make_thumb(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").is_err(),
+            "truncated"
+        );
+        assert!(make_thumb(b"hello").is_err());
+    }
+
+    #[test]
+    fn gif_bombs_are_refused_from_the_header() {
+        let bomb = gif(8192, 40);
+        assert!(bomb.len() < 700);
+        let err = make_thumb(&bomb).expect_err("8192x8192");
+        assert!(err.contains("too large"), "{err}");
+        assert_eq!(gif_frames(&gif(64, 3)), Some(3));
+        let err = make_thumb(&gif(4, MAX_GIF_FRAMES + 1)).expect_err("frames");
+        assert!(err.contains("GIF frames"), "{err}");
+        assert!(make_thumb(&gif(9000, 1)).is_err(), "side over the limit");
+        let mut cut = gif(16, 2);
+        cut.truncate(cut.len() - 4);
+        assert_eq!(gif_frames(&cut), None);
     }
 
     #[test]

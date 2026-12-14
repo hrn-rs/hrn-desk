@@ -110,6 +110,11 @@ impl Client {
         (client, err)
     }
 
+    /// The local daemon's data directory, when the endpoint came from a run file.
+    pub fn data_dir(&self) -> Option<std::path::PathBuf> {
+        self.endpoint.data_dir()
+    }
+
     pub const fn is_read_only(&self) -> bool {
         self.read_only
     }

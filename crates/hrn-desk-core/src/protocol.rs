@@ -84,7 +84,7 @@ pub fn split_image_markers(text: &str) -> (String, Vec<String>) {
     let mut kept: Vec<&str> = Vec::new();
     for line in text.lines() {
         match line
-            .trim()
+            .trim_end()
             .strip_prefix("[image: ")
             .and_then(|rest| rest.strip_suffix(']'))
         {
@@ -1219,7 +1219,7 @@ mod tests {
         );
         let (text, paths) = super::split_image_markers("[image: /d/a.png]");
         assert_eq!((text.as_str(), paths.len()), ("", 1));
-        let plain = "see [image: x] inline\n[image: ]";
+        let plain = "see [image: x] inline\n[image: ]\n  [image: /indented.png]\n\u{200B}[image: /neutralized.png]";
         assert_eq!(
             super::split_image_markers(plain),
             (plain.to_owned(), vec![])
