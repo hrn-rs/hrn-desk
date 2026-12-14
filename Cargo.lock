@@ -2520,7 +2520,7 @@ dependencies = [
 
 [[package]]
 name = "hrn-desk-app"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "chrono",
  "futures",
@@ -2535,7 +2535,7 @@ dependencies = [
 
 [[package]]
 name = "hrn-desk-core"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "base64",
  "flate2",
@@ -2552,7 +2552,7 @@ dependencies = [
 
 [[package]]
 name = "hrn-desk-term"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "alacritty_terminal",
  "futures",
