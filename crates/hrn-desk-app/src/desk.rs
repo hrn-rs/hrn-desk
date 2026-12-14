@@ -69,6 +69,8 @@ const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal && !Modal"
 const NOT_TERMINAL: &str = "HrnDesk && !Terminal";
 const MAX_TERMINALS: usize = 6;
 const MAX_TRANSCRIPTS: usize = 6;
+/// Recently viewed tabs that keep their event stream and timeline while idle.
+const RECENT_STREAMS: usize = 4;
 const QUEUE_LABEL: &str = "queued prompt ";
 
 pub fn bind_keys(cx: &mut App) {
@@ -200,6 +202,8 @@ pub struct Desk {
     pub(crate) terminals: HashMap<String, Entity<TerminalView>>,
     terminal_order: Vec<String>,
     tab_streams: HashMap<String, StreamHandle>,
+    /// Most recently selected last.
+    recent_tabs: Vec<String>,
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
     pub(crate) sel: crate::select::Shared,
@@ -438,6 +442,7 @@ impl Desk {
             terminals: HashMap::new(),
             terminal_order: Vec::new(),
             tab_streams: HashMap::new(),
+            recent_tabs: Vec::new(),
             mux_stream,
             list: ListState::new(0, ListAlignment::Bottom, px(600.)).smooth_wheel(),
             sel: crate::select::Shared::default(),
@@ -579,7 +584,11 @@ impl Desk {
                 self.store.apply_mux(&env.event);
                 self.sync_tab_streams();
             }
-            CoreMsg::TabEvents { tab_id, events } => {
+            // Left in the queue by a stream that was dropped since: applying them could seed a
+            // timeline whose last seq skips the history before them.
+            CoreMsg::TabEvents { tab_id, stream, .. }
+                if self.tab_streams.get(&tab_id).map(StreamHandle::id) != Some(stream) => {}
+            CoreMsg::TabEvents { tab_id, events, .. } => {
                 self.smoke.tab_events += events.len() as u64;
                 for env in &events {
                     if let TabEvent::TurnStart {
@@ -596,6 +605,7 @@ impl Desk {
                 if self.store.has_events(&tab_id) {
                     self.drop_transcript(&tab_id);
                 }
+                self.sync_tab_streams();
                 self.sync_asks(cx);
             }
             CoreMsg::Artifact {
@@ -646,13 +656,15 @@ impl Desk {
         self.sync_list();
     }
 
-    /// One typed event stream per structured tab, and per PTY agent tab when the daemon
-    /// tails their transcripts; resumed after the last event the store holds.
+    /// A typed event stream per structured tab, and per PTY agent tab when the daemon tails
+    /// their transcripts, while the tab is viewed, recently viewed or busy; resumed after the
+    /// last event the store holds.
     fn sync_tab_streams(&mut self) {
         let Backend::Live(client) = &self.backend else {
             return;
         };
-        let wanted: HashSet<String> = self.store.streamed_tabs().into_iter().collect();
+        let streaming: HashSet<String> = self.tab_streams.keys().cloned().collect();
+        let wanted = self.store.wanted_streams(&self.recent_tabs, &streaming);
         let mut dropped = Vec::new();
         self.tab_streams.retain(|id, handle| {
             let keep = wanted.contains(id);
@@ -662,11 +674,13 @@ impl Desk {
             }
             keep
         });
-        // A PTY timeline stops updating once its stream goes (an older daemon came back), so
-        // it must not keep shadowing the local transcript.
         for id in dropped {
-            if self.store.tab(&id).is_some_and(|t| !t.is_structured()) {
+            // A PTY timeline stops updating once its stream goes, so it must not keep
+            // shadowing the local transcript. Other idle tabs replay when viewed again.
+            let pty = self.store.tab(&id).is_some_and(|t| !t.is_structured());
+            if pty || !self.recent_tabs.contains(&id) {
                 self.store.timelines.remove(&id);
+                self.store.artifacts.forget_tab(&id);
             }
         }
         for id in wanted {
@@ -916,6 +930,12 @@ impl Desk {
             return;
         }
         self.selected = Some(id.to_owned());
+        self.recent_tabs.retain(|t| t != id);
+        self.recent_tabs.push(id.to_owned());
+        if self.recent_tabs.len() > RECENT_STREAMS {
+            self.recent_tabs.remove(0);
+        }
+        self.sync_tab_streams();
         self.store.mark_seen(id);
         self.expanded.clear();
         self.full_output.clear();
