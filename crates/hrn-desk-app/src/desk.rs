@@ -73,7 +73,35 @@ const MAX_TERMINALS: usize = 3;
 const MAX_TRANSCRIPTS: usize = 6;
 /// Recently viewed tabs that keep their event stream and timeline while idle.
 const RECENT_STREAMS: usize = 4;
+/// Upper bound on core messages drained in one UI tick so massive replays yield back to
+/// the Win32/GPUI event loop for input and paint between batches.
+const MAX_MSGS_PER_TICK: usize = 1024;
 const QUEUE_LABEL: &str = "queued prompt ";
+
+/// Yields once back to the foreground executor so pending input and paint run between
+/// capped replay ticks.
+async fn yield_now() {
+    let mut yielded = false;
+    futures::future::poll_fn(|cx| {
+        if yielded {
+            std::task::Poll::Ready(())
+        } else {
+            yielded = true;
+            cx.waker().wake_by_ref();
+            std::task::Poll::Pending
+        }
+    })
+    .await;
+}
+
+/// Deferred UI/stream reconciliations coalesced once per drained `pump` batch.
+#[derive(Default)]
+struct CoreSync {
+    streams: bool,
+    asks: bool,
+    queue: bool,
+    list: bool,
+}
 
 pub fn bind_keys(cx: &mut App) {
     hrn_desk_term::view::bind_keys(cx);
@@ -238,10 +266,10 @@ pub struct Desk {
     pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) rows: Vec<RowKey>,
-    pub(crate) turns: Arc<Vec<Turn>>,
+    pub(crate) turns: Arc<Vec<Arc<Turn>>>,
     list_tab: Option<String>,
     list_source: Option<TurnsSource>,
-    transcripts: HashMap<String, Arc<Vec<Turn>>>,
+    transcripts: HashMap<String, Arc<Vec<Arc<Turn>>>>,
     transcript_watches: HashMap<String, StreamHandle>,
     transcript_order: Vec<String>,
     tick_pending: bool,
@@ -390,19 +418,24 @@ impl Desk {
         let pump = cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
-                while let Ok(msg) = rx.try_recv() {
-                    batch.push(msg);
+                while batch.len() < MAX_MSGS_PER_TICK {
+                    match rx.try_recv() {
+                        Ok(msg) => batch.push(msg),
+                        Err(_) => break,
+                    }
                 }
+                let capped = batch.len() == MAX_MSGS_PER_TICK;
                 if this
                     .update(cx, |desk, cx| {
-                        for msg in batch {
-                            desk.on_core(msg, cx);
-                        }
+                        desk.on_core_batch(batch, cx);
                         cx.notify();
                     })
                     .is_err()
                 {
                     break;
+                }
+                if capped {
+                    yield_now().await;
                 }
             }
         });
@@ -580,7 +613,33 @@ impl Desk {
         self.client().is_some_and(Client::is_read_only)
     }
 
+    #[cfg(test)]
     fn on_core(&mut self, msg: CoreMsg, cx: &mut Context<Self>) {
+        self.on_core_batch(vec![msg], cx);
+    }
+
+    /// Applies one drained tick of core messages and reconciles streams, asks, queue, and
+    /// the stage list once at the end of the batch.
+    fn on_core_batch(&mut self, batch: Vec<CoreMsg>, cx: &mut Context<Self>) {
+        let mut sync = CoreSync::default();
+        for msg in batch {
+            self.apply_core_msg(msg, &mut sync, cx);
+        }
+        if sync.streams {
+            self.sync_tab_streams();
+        }
+        if sync.asks {
+            self.sync_asks(cx);
+        }
+        if sync.queue {
+            self.pump_queue(cx);
+        }
+        if sync.list {
+            self.sync_list();
+        }
+    }
+
+    fn apply_core_msg(&mut self, msg: CoreMsg, sync: &mut CoreSync, cx: &mut Context<Self>) {
         match msg {
             CoreMsg::Connected {
                 addr,
@@ -597,8 +656,10 @@ impl Desk {
                     self.refresh_remote();
                 }
                 if changed {
-                    self.sync_tab_streams();
+                    sync.streams = true;
                 }
+                sync.queue = true;
+                sync.list = true;
             }
             CoreMsg::Disconnected(err) => self.store.connection = Connection::Offline(err),
             CoreMsg::Reconnecting(err) => self.store.connection = Connection::Reconnecting(err),
@@ -608,7 +669,10 @@ impl Desk {
                 self.smoke
                     .first_snapshot_ms
                     .get_or_insert(self.started.elapsed().as_millis());
-                self.sync_tab_streams();
+                sync.streams = true;
+                sync.asks = true;
+                sync.queue = true;
+                sync.list = true;
                 if self
                     .selected
                     .as_ref()
@@ -623,13 +687,18 @@ impl Desk {
                     self.set_config(config.clone());
                 }
                 self.store.apply_mux(&env.event);
-                self.sync_tab_streams();
+                sync.streams = true;
+                sync.asks = true;
+                sync.queue = true;
+                sync.list = true;
             }
-            // Left in the queue by a stream that was dropped since: applying them could seed a
-            // timeline whose last seq skips the history before them.
+            // Left in the queue by a stream that was dropped since (or a tab closed earlier
+            // in this batch): applying them could seed a timeline skipping prior history.
             CoreMsg::TabEvents { tab_id, stream, .. }
                 if self.client().is_some()
-                    && self.tab_streams.get(&tab_id).map(StreamHandle::id) != Some(stream) => {}
+                    && (self.store.tab(&tab_id).is_none()
+                        || self.tab_streams.get(&tab_id).map(StreamHandle::id) != Some(stream)) => {
+            }
             CoreMsg::TabEvents { tab_id, events, .. } => {
                 self.smoke.tab_events += events.len() as u64;
                 for env in &events {
@@ -647,8 +716,10 @@ impl Desk {
                 if self.store.has_events(&tab_id) {
                     self.drop_transcript(&tab_id);
                 }
-                self.sync_tab_streams();
-                self.sync_asks(cx);
+                sync.streams = true;
+                sync.asks = true;
+                sync.queue = true;
+                sync.list = true;
             }
             CoreMsg::Artifact {
                 tab_id,
@@ -659,6 +730,9 @@ impl Desk {
             }
             CoreMsg::TabHistoryReset { tab_id } => {
                 self.store.timelines.remove(&tab_id);
+                sync.streams = true;
+                sync.asks = true;
+                sync.list = true;
             }
             CoreMsg::TabStreamClosed { error, .. } => {
                 if error.is_some() {
@@ -668,18 +742,26 @@ impl Desk {
             CoreMsg::Transcript { tab_id, turns } => {
                 self.smoke.transcript_updates += 1;
                 self.transcripts.insert(tab_id, turns);
+                sync.list = true;
             }
             CoreMsg::DaemonStart(progress) => self.on_daemon_start(progress, cx),
             CoreMsg::Config(config) => self.set_config(*config),
             CoreMsg::SettingsSaved { config, error } => self.on_settings_saved(config, error, cx),
             CoreMsg::Remote(msg) => self.on_remote(msg, cx),
-            CoreMsg::MuxOpDone { op, result } => self.on_op_done(&op, result, cx),
+            CoreMsg::MuxOpDone { op, result } => {
+                self.on_op_done(&op, result, cx);
+                sync.streams = true;
+                sync.queue = true;
+                sync.list = true;
+            }
             CoreMsg::ActionDone { label, error } if label.starts_with(QUEUE_LABEL) => {
                 let id = &label[QUEUE_LABEL.len()..];
                 if let Some(err) = &error {
                     self.show_toast(format!("queued prompt not sent: {err}"), cx);
                 }
                 self.queue.on_send_result(id, error, now_ms());
+                sync.queue = true;
+                sync.list = true;
             }
             CoreMsg::ActionDone { label, error } => {
                 if label == "answer" || label == "dismiss" {
@@ -694,8 +776,6 @@ impl Desk {
                 self.show_toast(text, cx);
             }
         }
-        self.pump_queue(cx);
-        self.sync_list();
     }
 
     /// A typed event stream per structured tab, and per PTY agent tab when the daemon tails
@@ -719,8 +799,10 @@ impl Desk {
         for id in dropped {
             // A PTY timeline stops updating once its stream goes, so it must not keep
             // shadowing the local transcript. Other idle tabs replay when viewed again.
-            let pty = self.store.tab(&id).is_some_and(|t| !t.is_structured());
-            if pty || !self.recent_tabs.contains(&id) {
+            let tab = self.store.tab(&id);
+            let gone = tab.is_none();
+            let pty = tab.is_some_and(|t| !t.is_structured());
+            if gone || pty || !self.recent_tabs.contains(&id) {
                 self.store.timelines.remove(&id);
                 self.store.artifacts.forget_tab(&id);
             }
@@ -786,7 +868,7 @@ impl Desk {
     }
 
     /// Structured events win, then the agent's own session log, then the flat chat history.
-    pub fn tab_turns(&self, tab: &TabDto) -> Arc<Vec<Turn>> {
+    pub fn tab_turns(&self, tab: &TabDto) -> Arc<Vec<Arc<Turn>>> {
         match self.store.timelines.get(&tab.id) {
             Some(timeline) if !timeline.turns.is_empty() => Arc::new(timeline.turns.clone()),
             _ => match self.transcripts.get(&tab.id) {
@@ -2631,5 +2713,125 @@ mod tests {
                     .all(|i| !i.detail.contains("claude_stream_json") && !i.detail.contains("pty"))
             );
         });
+    }
+
+    #[gpui::test]
+    fn replay_15k_single_event_messages_into_selected_tab_is_fast_and_shares_arcs(
+        cx: &mut TestAppContext,
+    ) {
+        const TURNS: usize = 300;
+        const EVENTS_PER_TURN: usize = 50;
+        const TOTAL_EVENTS: usize = TURNS * EVENTS_PER_TURN;
+
+        let (desk, cx) = mock_desk(cx);
+        let tab_id = "tab_dir".to_owned();
+        let base_seq = desk.update(cx, |d, cx| {
+            d.select_tab(&tab_id, cx);
+            d.store.timelines.remove(&tab_id);
+            d.sync_list();
+            0u64
+        });
+
+        let mut msgs = Vec::with_capacity(TOTAL_EVENTS);
+        let mut seq = base_seq;
+        for t in 0..TURNS {
+            let turn_id = format!("storm_t{t}");
+            for e in 0..EVENTS_PER_TURN {
+                seq += 1;
+                let event = match e {
+                    0 => TabEvent::TurnStart {
+                        turn_id: turn_id.clone(),
+                        user_text: format!("Replay storm turn {t}: {}", "a".repeat(128)),
+                        client_msg_id: None,
+                    },
+                    1 => TabEvent::ToolStart {
+                        call_id: format!("c_{t}"),
+                        name: "Bash".into(),
+                        arguments: format!(r#"{{"cmd":"echo {t}"}}"#),
+                    },
+                    2 => TabEvent::ToolDone {
+                        call_id: format!("c_{t}"),
+                        name: "Bash".into(),
+                        output: "o".repeat(512),
+                        is_error: false,
+                        duration_ms: Some(5),
+                        exit_code: Some(0),
+                        artifact: None,
+                    },
+                    n if n == EVENTS_PER_TURN - 1 => TabEvent::TurnDone {
+                        turn_id: turn_id.clone(),
+                        model: Some("claude-sonnet-4-5".into()),
+                        text: String::new(),
+                        usage: None,
+                        context_window: Some(200_000),
+                        context_used: Some(42_000),
+                    },
+                    n => TabEvent::TextDelta {
+                        delta: format!("delta-{t}-{n} "),
+                        block_id: None,
+                    },
+                };
+                msgs.push(CoreMsg::TabEvents {
+                    tab_id: tab_id.clone(),
+                    events: vec![TabEventEnvelope {
+                        tab_id: tab_id.clone(),
+                        seq,
+                        generation: 1,
+                        timestamp_ms: 1_700_000_000_000 + seq,
+                        turn_id: Some(turn_id.clone()),
+                        step_id: Some("s1".into()),
+                        sub_id: None,
+                        event,
+                    }],
+                    stream: 0,
+                });
+            }
+        }
+
+        // First half: deliver via on_core_batch in MAX_MSGS_PER_TICK chunks, capturing the
+        // snapshot midway to assert Arc<Turn> pointer sharing across ticks.
+        let split = msgs.len() / 2;
+        let second_half = msgs.split_off(split);
+        let start = Instant::now();
+        let mid_turns = desk.update(cx, |d, cx| {
+            let mut rest = msgs;
+            while !rest.is_empty() {
+                let take = rest.len().min(MAX_MSGS_PER_TICK);
+                let tail = rest.split_off(take);
+                d.on_core_batch(rest, cx);
+                rest = tail;
+            }
+            d.turns.clone()
+        });
+        assert!(mid_turns.len() > 100);
+
+        // Second half: push through the real unbounded channel & capped pump task.
+        let emit = desk.read_with(cx, |d, _| d.emit.clone());
+        for msg in second_half {
+            emit(msg);
+        }
+        cx.run_until_parked();
+        let elapsed = start.elapsed();
+
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.store.timelines[&tab_id].last_seq, TOTAL_EVENTS as u64);
+            assert_eq!(d.turns.len(), TURNS);
+            // Every completed turn strictly before mid_turns' tail must share the exact
+            // same Arc<Turn> allocation after the remaining 7,500 events land.
+            for i in 0..mid_turns.len() - 1 {
+                assert!(
+                    Arc::ptr_eq(&mid_turns[i], &d.turns[i]),
+                    "earlier turn {i} was cloned instead of sharing Arc<Turn>"
+                );
+            }
+        });
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "15,000 single-event CoreMsg replay took {elapsed:?} (limit <1s)"
+        );
+        eprintln!(
+            "[bench] desk 15k single-event replay (batched + pump): turns={TURNS}, elapsed={:.1} ms",
+            elapsed.as_secs_f64() * 1000.0
+        );
     }
 }

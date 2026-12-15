@@ -134,7 +134,7 @@ pub struct Turn {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Timeline {
-    pub turns: Vec<Turn>,
+    pub turns: Vec<Arc<Turn>>,
     pub last_seq: u64,
     pub generation: u64,
     pub pending_approvals: Vec<ApprovalRequest>,
@@ -173,7 +173,7 @@ impl Timeline {
         } = &env.event
         {
             let (user_text, images) = crate::protocol::split_image_markers(user_text);
-            self.turns.push(Turn {
+            self.turns.push(Arc::new(Turn {
                 id: turn_id.clone(),
                 user_text,
                 version,
@@ -181,7 +181,7 @@ impl Timeline {
                 attachments: images.len(),
                 images,
                 ..Turn::default()
-            });
+            }));
             return true;
         }
 
@@ -537,14 +537,14 @@ impl Timeline {
             None => self.turns.len().checked_sub(1),
         };
         match index {
-            Some(i) => &mut self.turns[i],
+            Some(i) => Arc::make_mut(&mut self.turns[i]),
             None => {
-                self.turns.push(Turn {
+                self.turns.push(Arc::new(Turn {
                     id: turn_id.unwrap_or("background").to_owned(),
                     version,
                     ..Turn::default()
-                });
-                self.turns.last_mut().expect("just pushed")
+                }));
+                Arc::make_mut(self.turns.last_mut().expect("just pushed"))
             }
         }
     }
@@ -705,7 +705,7 @@ pub fn group_items(items: &[Item]) -> Vec<ItemGroup<'_>> {
 }
 
 /// Chat history of PTY-era tabs as read-only turns.
-pub fn legacy_turns(history: &[ChatTurnEntry]) -> Vec<Turn> {
+pub fn legacy_turns(history: &[ChatTurnEntry]) -> Vec<Arc<Turn>> {
     let mut turns: Vec<Turn> = Vec::new();
     for (i, entry) in history.iter().enumerate() {
         if entry.role == "user" || turns.is_empty() {
@@ -739,7 +739,7 @@ pub fn legacy_turns(history: &[ChatTurnEntry]) -> Vec<Turn> {
         // Row keys must change when an entry grows in place, so the stage list re-measures.
         turn.steps[0].version += 1 + entry.text.len() as u64;
     }
-    turns
+    turns.into_iter().map(Arc::new).collect()
 }
 
 /// Inbox priority. Lower sorts first.
@@ -1174,7 +1174,7 @@ pub struct RowKey {
     pub version: u64,
 }
 
-pub fn row_keys(turns: &[Turn]) -> Vec<RowKey> {
+pub fn row_keys(turns: &[Arc<Turn>]) -> Vec<RowKey> {
     let mut out = Vec::new();
     for (ti, turn) in turns.iter().enumerate() {
         // Row for the user prompt and turn footer.
@@ -1638,6 +1638,140 @@ mod tests {
         assert_eq!(turns[0].user_text, "plan the staging diff");
         assert!(
             matches!(&turns[0].steps[0].items[0], Item::Message { text, .. } if text.starts_with("3 to add"))
+        );
+    }
+
+    #[test]
+    fn replay_15k_chunked_events_coalesces_and_shares_unchanged_turn_arcs() {
+        use std::io::{BufReader, Read};
+        use std::time::Instant;
+
+        use crate::http::{ChunkedReader, SseParser};
+
+        const TURNS: usize = 300;
+        const EVENTS_PER_TURN: usize = 50;
+        const TOTAL_EVENTS: usize = TURNS * EVENTS_PER_TURN;
+
+        let mut wire = Vec::with_capacity(TOTAL_EVENTS * 320);
+        let mut seq = 0u64;
+        for t in 0..TURNS {
+            let turn_id = format!("turn_{t}");
+            for e in 0..EVENTS_PER_TURN {
+                seq += 1;
+                let event = match e {
+                    0 => TabEvent::TurnStart {
+                        turn_id: turn_id.clone(),
+                        user_text: format!("Prompt #{t}: verify replay storm fix without cloning"),
+                        client_msg_id: None,
+                    },
+                    1 => TabEvent::ThinkingDelta {
+                        delta: format!("Reasoning step for turn {t} "),
+                        block_id: None,
+                    },
+                    2 => TabEvent::ToolStart {
+                        call_id: format!("c_{t}_1"),
+                        name: "Read".into(),
+                        arguments: format!(r#"{{"path":"src/file_{t}.rs"}}"#),
+                    },
+                    3 => TabEvent::ToolDone {
+                        call_id: format!("c_{t}_1"),
+                        name: "Read".into(),
+                        output: "x".repeat(512),
+                        is_error: false,
+                        duration_ms: Some(12),
+                        exit_code: Some(0),
+                        artifact: None,
+                    },
+                    n if n == EVENTS_PER_TURN - 1 => TabEvent::TurnDone {
+                        turn_id: turn_id.clone(),
+                        model: Some("claude-sonnet-4-5".into()),
+                        text: String::new(),
+                        usage: None,
+                        context_window: Some(200_000),
+                        context_used: Some(40_000),
+                    },
+                    n => TabEvent::TextDelta {
+                        delta: format!("chunk-{t}-{n} "),
+                        block_id: None,
+                    },
+                };
+                let env = TabEventEnvelope {
+                    tab_id: "tab_0".into(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_000_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s1".into()),
+                    sub_id: None,
+                    event,
+                };
+                let json = serde_json::to_string(&env).unwrap();
+                let frame = format!("id: {seq}\nevent: tab\ndata: {json}\n\n");
+                let header = format!("{:x}\r\n", frame.len());
+                wire.extend_from_slice(header.as_bytes());
+                wire.extend_from_slice(frame.as_bytes());
+                wire.extend_from_slice(b"\r\n");
+            }
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+
+        let start = Instant::now();
+        let mut reader = ChunkedReader::new(BufReader::with_capacity(64 * 1024, &wire[..]));
+        let mut parser = SseParser::default();
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut sse_batch = Vec::new();
+        let mut store = Store::default();
+        let mut snapshots: Vec<Arc<Vec<Arc<Turn>>>> = Vec::new();
+        let mut reads = 0usize;
+
+        loop {
+            let n = reader.read(&mut buf).unwrap();
+            if n == 0 {
+                break;
+            }
+            reads += 1;
+            parser.feed(&buf[..n], &mut sse_batch);
+            if sse_batch.is_empty() {
+                continue;
+            }
+            let envelopes: Vec<TabEventEnvelope> = sse_batch
+                .drain(..)
+                .filter_map(|ev| serde_json::from_str(&ev.data).ok())
+                .collect();
+            store.apply_tab_events("tab_0", &envelopes);
+            let tl = &store.timelines["tab_0"];
+            let snap = Arc::new(tl.turns.clone());
+            let _keys = row_keys(&snap);
+            if let Some(prev) = snapshots.last() {
+                // Every completed turn strictly before the previous snapshot's active tail
+                // must keep the exact same Arc<Turn> allocation (zero deep cloning).
+                for i in 0..prev.len().saturating_sub(1) {
+                    assert!(
+                        Arc::ptr_eq(&prev[i], &snap[i]),
+                        "turn {i} was unnecessarily deep-cloned across snapshots"
+                    );
+                }
+            }
+            snapshots.push(snap);
+        }
+
+        let elapsed = start.elapsed();
+        let tl = &store.timelines["tab_0"];
+        assert_eq!(tl.last_seq, TOTAL_EVENTS as u64);
+        assert_eq!(tl.turns.len(), TURNS);
+        assert!(
+            reads < 400,
+            "expected 15,000 chunked frames to coalesce into <400 reads, got {reads}"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "15,000-event chunked replay took {elapsed:?} (limit <1s)"
+        );
+        eprintln!(
+            "[bench] core 15k chunked replay: wire={:.2} MB, reads={reads}, snapshots={}, elapsed={:.1} ms",
+            wire.len() as f64 / (1024.0 * 1024.0),
+            snapshots.len(),
+            elapsed.as_secs_f64() * 1000.0
         );
     }
 }

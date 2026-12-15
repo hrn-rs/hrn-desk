@@ -4,6 +4,8 @@
 //! antigravity driver and the transcript fallback only give token counts. Unknown families
 //! return `None`, so the caller shows tokens used without a limit.
 
+use std::sync::Arc;
+
 use crate::store::{Timeline, Turn};
 
 pub const GEMINI_WINDOW: u64 = 1_048_576;
@@ -35,7 +37,7 @@ pub fn model_window(model: &str) -> Option<u64> {
 /// win; prompt tokens of the last turn and the model table are for daemons without them.
 pub fn indicator(
     timeline: Option<&Timeline>,
-    turns: &[Turn],
+    turns: &[Arc<Turn>],
     model_table: Option<u64>,
 ) -> Option<(u64, Option<u64>)> {
     let reported = timeline.and_then(|t| t.context_window);
@@ -150,14 +152,14 @@ mod tests {
             indicator(Some(&tl), &tl.turns, Some(200_000)),
             Some((12_000, Some(200_000)))
         );
-        let turns = [Turn {
+        let turns = [Arc::new(Turn {
             state: TurnState::Done,
             usage: Some(Usage {
                 prompt_tokens: 7_000,
                 ..Usage::default()
             }),
             ..Turn::default()
-        }];
+        })];
         assert_eq!(indicator(None, &turns, None), Some((7_000, None)));
         assert_eq!(indicator(None, &[], Some(200_000)), None);
         // A window from events still beats the table when only usage gives the count.
@@ -177,13 +179,13 @@ mod tests {
     #[test]
     fn table_guess_below_usage_is_promoted_or_dropped() {
         let turns = |n| {
-            [Turn {
+            [Arc::new(Turn {
                 usage: Some(Usage {
                     prompt_tokens: n,
                     ..Usage::default()
                 }),
                 ..Turn::default()
-            }]
+            })]
         };
         assert_eq!(
             indicator(None, &turns(253_000), Some(CLAUDE_WINDOW)),

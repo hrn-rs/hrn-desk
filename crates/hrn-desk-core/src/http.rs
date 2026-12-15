@@ -185,14 +185,47 @@ pub fn read_head(reader: &mut impl BufRead) -> Result<Head, HttpError> {
     })
 }
 
-/// Decodes a chunked body as it arrives.
+/// A [`BufRead`] that can expose bytes already buffered in memory without issuing
+/// a blocking read on the underlying transport.
+pub trait BufferedRead: BufRead {
+    fn buffered(&self) -> &[u8];
+}
+
+impl<R: Read> BufferedRead for BufReader<R> {
+    fn buffered(&self) -> &[u8] {
+        self.buffer()
+    }
+}
+
+impl BufferedRead for &[u8] {
+    fn buffered(&self) -> &[u8] {
+        self
+    }
+}
+
+impl<T: AsRef<[u8]>> BufferedRead for std::io::Cursor<T> {
+    fn buffered(&self) -> &[u8] {
+        let slice = self.get_ref().as_ref();
+        let pos = (self.position() as usize).min(slice.len());
+        &slice[pos..]
+    }
+}
+
+impl<R: BufferedRead + ?Sized> BufferedRead for &mut R {
+    fn buffered(&self) -> &[u8] {
+        (**self).buffered()
+    }
+}
+
+/// Decodes a chunked body as it arrives, coalescing consecutive chunks that are already
+/// buffered in memory without ever blocking once at least one byte has been read.
 pub struct ChunkedReader<R> {
     inner: R,
     remaining: usize,
     done: bool,
 }
 
-impl<R: BufRead> ChunkedReader<R> {
+impl<R: BufferedRead> ChunkedReader<R> {
     pub fn new(inner: R) -> Self {
         Self {
             inner,
@@ -200,40 +233,94 @@ impl<R: BufRead> ChunkedReader<R> {
             done: false,
         }
     }
-}
 
-impl<R: BufRead> Read for ChunkedReader<R> {
-    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
-        if self.done {
-            return Ok(0);
-        }
-        if self.remaining == 0 {
-            let mut line = String::new();
+    fn read_next_chunk_size_blocking(&mut self) -> std::io::Result<Option<usize>> {
+        let mut line = String::new();
+        loop {
+            line.clear();
             if self.inner.read_line(&mut line)? == 0 {
                 self.done = true;
-                return Ok(0);
+                return Ok(None);
             }
             let size_text = line.trim().split(';').next().unwrap_or("");
             if size_text.is_empty() {
                 // CRLF that terminates the previous chunk.
-                return self.read(buf);
+                continue;
             }
             let size = usize::from_str_radix(size_text, 16)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
             if size == 0 {
                 self.done = true;
-                return Ok(0);
+                return Ok(None);
             }
+            return Ok(Some(size));
+        }
+    }
+}
+
+impl<R: BufferedRead> Read for ChunkedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.done || buf.is_empty() {
+            return Ok(0);
+        }
+        if self.remaining == 0 {
+            let Some(size) = self.read_next_chunk_size_blocking()? else {
+                return Ok(0);
+            };
             self.remaining = size;
         }
         let max = buf.len().min(self.remaining);
-        let n = self.inner.read(&mut buf[..max])?;
-        if n == 0 {
+        let first = self.inner.read(&mut buf[..max])?;
+        if first == 0 {
             self.done = true;
             return Ok(0);
         }
-        self.remaining -= n;
-        Ok(n)
+        self.remaining -= first;
+        let mut total_read = first;
+
+        // Drain any additional chunks already sitting in `inner`'s buffer without
+        // issuing another blocking read on the underlying socket.
+        while total_read < buf.len() && !self.done {
+            if self.remaining == 0 {
+                let avail = self.inner.buffered();
+                let Some(nl) = avail.iter().position(|&b| b == b'\n') else {
+                    break;
+                };
+                let Ok(line) = std::str::from_utf8(&avail[..=nl]) else {
+                    // Defer framing error to the next read() so already-read bytes are delivered.
+                    break;
+                };
+                let size_text = line.trim().split(';').next().unwrap_or("");
+                let parsed = if size_text.is_empty() {
+                    None
+                } else {
+                    let Ok(size) = usize::from_str_radix(size_text, 16) else {
+                        break;
+                    };
+                    Some(size)
+                };
+                self.inner.consume(nl + 1);
+                match parsed {
+                    None => continue,
+                    Some(0) => {
+                        self.done = true;
+                        break;
+                    }
+                    Some(size) => self.remaining = size,
+                }
+            }
+            let avail = self.inner.buffered();
+            if avail.is_empty() {
+                break;
+            }
+            let n = avail.len().min(self.remaining).min(buf.len() - total_read);
+            buf[total_read..total_read + n].copy_from_slice(&avail[..n]);
+            self.inner.consume(n);
+            self.remaining -= n;
+            total_read += n;
+        }
+
+        Ok(total_read)
     }
 }
 
@@ -349,16 +436,24 @@ pub struct SseParser {
 }
 
 impl SseParser {
-    pub fn feed(&mut self, bytes: &[u8], out: &mut Vec<SseEvent>) {
-        for &b in bytes {
-            if b == b'\n' {
-                let line = std::mem::take(&mut self.line);
-                let line =
-                    String::from_utf8_lossy(line.strip_suffix(b"\r").unwrap_or(&line)).into_owned();
+    pub fn feed(&mut self, mut bytes: &[u8], out: &mut Vec<SseEvent>) {
+        while let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+            let chunk = &bytes[..nl];
+            bytes = &bytes[nl + 1..];
+            if self.line.is_empty() {
+                let trimmed = chunk.strip_suffix(b"\r").unwrap_or(chunk);
+                let line = String::from_utf8_lossy(trimmed);
                 self.line_done(&line, out);
             } else {
-                self.line.push(b);
+                self.line.extend_from_slice(chunk);
+                let raw = self.line.strip_suffix(b"\r").unwrap_or(&self.line);
+                let line = String::from_utf8_lossy(raw).into_owned();
+                self.line.clear();
+                self.line_done(&line, out);
             }
+        }
+        if !bytes.is_empty() {
+            self.line.extend_from_slice(bytes);
         }
     }
 
@@ -409,6 +504,8 @@ pub fn stream_sse(
     })
 }
 
+const SSE_BUF_BYTES: usize = 64 * 1024;
+
 /// Like [`stream_sse`], but hands over every event decoded from one socket read at once, so
 /// a caller can batch without ever holding an event back until the next read.
 pub fn stream_sse_batches(
@@ -433,7 +530,7 @@ pub fn stream_sse_batches(
         "text/event-stream",
         None,
     )?;
-    let mut reader = BufReader::new(stream);
+    let mut reader = BufReader::with_capacity(SSE_BUF_BYTES, stream);
     let head = read_head(&mut reader)?;
     if !(200..300).contains(&head.status) {
         return Err(HttpError::Status(head.status, path.to_owned()));
@@ -444,7 +541,7 @@ pub fn stream_sse_batches(
         Box::new(reader)
     };
     let mut parser = SseParser::default();
-    let mut buf = [0u8; 16 * 1024];
+    let mut buf = vec![0u8; SSE_BUF_BYTES];
     let mut events = Vec::new();
     loop {
         let n = body.read(&mut buf)?;
@@ -609,5 +706,156 @@ mod tests {
         let head = read_head(&mut &raw[..]).unwrap();
         assert_eq!(head.status, 200);
         assert!(head.chunked);
+    }
+
+    struct ScriptedReader {
+        chunks: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        reads: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(chunks: Vec<std::io::Result<Vec<u8>>>) -> Self {
+            Self {
+                chunks: chunks.into(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            match self.chunks.pop_front() {
+                Some(Ok(data)) => {
+                    let n = data.len().min(buf.len());
+                    buf[..n].copy_from_slice(&data[..n]);
+                    if n < data.len() {
+                        self.chunks.push_front(Ok(data[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(err)) => Err(err),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn chunked_reader_coalesces_buffered_chunks_without_blocking() {
+        // First underlying read delivers 4 HTTP chunks at once; a second read would fail,
+        // proving ChunkedReader drains all already-buffered chunks in one read() and never
+        // blocks waiting for more data once bytes have been produced.
+        let inner = ScriptedReader::new(vec![
+            Ok(b"5\r\nhello\r\n1\r\n \r\n5\r\nworld\r\n1\r\n!\r\n".to_vec()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "must not block after coalescing buffered chunks",
+            )),
+        ]);
+        let mut reader = ChunkedReader::new(BufReader::with_capacity(1024, inner));
+        let mut buf = [0u8; 256];
+        let n = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n], b"hello world!");
+        assert_eq!(reader.inner.get_ref().reads, 1);
+    }
+
+    #[test]
+    fn chunked_reader_does_not_block_on_single_chunk_or_partial_next_header() {
+        // First read has 1 complete chunk plus an incomplete next chunk size ("3", no LF);
+        // ChunkedReader must return the first chunk immediately without issuing a second read.
+        let inner = ScriptedReader::new(vec![
+            Ok(b"5\r\nhello\r\n3".to_vec()),
+            Ok(b"\r\nabc\r\n0\r\n\r\n".to_vec()),
+        ]);
+        let mut reader = ChunkedReader::new(BufReader::with_capacity(1024, inner));
+        let mut buf = [0u8; 256];
+
+        let n1 = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n1], b"hello");
+        assert_eq!(reader.inner.get_ref().reads, 1);
+
+        let n2 = reader.read(&mut buf).unwrap();
+        assert_eq!(&buf[..n2], b"abc");
+        assert_eq!(reader.inner.get_ref().reads, 2);
+        assert_eq!(reader.read(&mut buf).unwrap(), 0);
+    }
+
+    #[test]
+    fn chunked_sse_stream_coalesces_burst_and_flushes_live_event_immediately() {
+        use std::sync::mpsc;
+
+        fn chunk(payload: &[u8]) -> Vec<u8> {
+            let mut out = format!("{:x}\r\n", payload.len()).into_bytes();
+            out.extend_from_slice(payload);
+            out.extend_from_slice(b"\r\n");
+            out
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap().to_string();
+        let (send_live_tx, send_live_rx) = mpsc::channel::<()>();
+        let (stop_tx, stop_rx) = mpsc::channel::<()>();
+
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut req = Vec::new();
+            let mut tmp = [0u8; 1024];
+            while !req.windows(4).any(|w| w == b"\r\n\r\n") {
+                let n = sock.read(&mut tmp).unwrap();
+                req.extend_from_slice(&tmp[..n]);
+            }
+            // Send headers + a 100-chunk replay burst in one write.
+            let mut burst = b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+            for seq in 1..=100u64 {
+                let frame = format!("id: {seq}\nevent: tab\ndata: {seq}\n\n");
+                burst.extend_from_slice(&chunk(frame.as_bytes()));
+            }
+            sock.write_all(&burst).unwrap();
+            sock.flush().unwrap();
+
+            // Wait until the client observed the replay, then send 1 live chunk and keep
+            // the connection open until the test finishes.
+            send_live_rx.recv().unwrap();
+            let live = "id: 101\nevent: tab\ndata: 101\n\n";
+            sock.write_all(&chunk(live.as_bytes())).unwrap();
+            sock.flush().unwrap();
+
+            let _ = stop_rx.recv();
+            let _ = sock.write_all(b"0\r\n\r\n");
+        });
+
+        let (batch_tx, batch_rx) = mpsc::channel::<Vec<SseEvent>>();
+        let client_addr = addr.clone();
+        let reader_thread = std::thread::spawn(move || {
+            stream_sse_batches(&client_addr, "t", "/v1/events", None, |batch| {
+                let done = batch.iter().any(|e| e.data == "101");
+                let _ = batch_tx.send(batch);
+                !done
+            })
+            .unwrap();
+        });
+
+        let mut replay_events = Vec::new();
+        let mut replay_batches = 0usize;
+        while replay_events.len() < 100 {
+            let batch = batch_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            replay_batches += 1;
+            replay_events.extend(batch);
+        }
+        assert_eq!(replay_events.len(), 100);
+        assert!(
+            replay_batches < 20,
+            "expected 100 buffered chunks to coalesce, got {replay_batches} batches"
+        );
+
+        // Now trigger 1 live event while the socket stays open: must arrive immediately.
+        send_live_tx.send(()).unwrap();
+        let live_batch = batch_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert_eq!(live_batch.len(), 1);
+        assert_eq!(live_batch[0].data, "101");
+
+        let _ = stop_tx.send(());
+        reader_thread.join().unwrap();
+        server.join().unwrap();
     }
 }
