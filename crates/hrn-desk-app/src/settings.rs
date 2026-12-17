@@ -889,32 +889,32 @@ impl Desk {
                     cx,
                 )),
             );
+        #[cfg(windows)]
+        let (theme_note, tint_note) = (
+            "System follows the Windows app theme.",
+            "How much of the desktop shows through when Windows blurs behind the window.",
+        );
+        #[cfg(not(windows))]
+        let (theme_note, tint_note) = (
+            "System follows the desktop color scheme.",
+            "How much of the desktop shows through when the compositor blurs behind the window.",
+        );
         let window = group("Window")
+            .child(row("Theme", Some(theme_note)).child(segmented(
+                "set-theme",
+                ThemeChoice::ALL
+                    .iter()
+                    .map(|m| Segment::new(m.label(), *m == self.prefs.theme))
+                    .collect(),
+                |desk, i, window, cx| {
+                    desk.prefs.theme = ThemeChoice::ALL[i];
+                    desk.save_prefs(cx);
+                    window.refresh();
+                },
+                cx,
+            )))
             .child(
-                row(
-                    "Theme",
-                    Some("System follows the Windows app theme."),
-                )
-                .child(segmented(
-                    "set-theme",
-                    ThemeChoice::ALL
-                        .iter()
-                        .map(|m| Segment::new(m.label(), *m == self.prefs.theme))
-                        .collect(),
-                    |desk, i, window, cx| {
-                        desk.prefs.theme = ThemeChoice::ALL[i];
-                        desk.save_prefs(cx);
-                        window.refresh();
-                    },
-                    cx,
-                )),
-            )
-            .child(
-                row(
-                    "Glass tint",
-                    Some("How much of the desktop shows through when Windows blurs behind the window."),
-                )
-                .child(
+                row("Glass tint", Some(tint_note)).child(
                     div()
                         .flex()
                         .items_center()

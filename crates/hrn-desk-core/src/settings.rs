@@ -231,7 +231,7 @@ pub struct SettingsEnv {
     pub hrn_config: Option<PathBuf>,
     pub home: Option<PathBuf>,
     pub profile: Option<String>,
-    /// `%APPDATA%`.
+    /// `%APPDATA%` on Windows, `$XDG_CONFIG_HOME` or `$HOME/.config` on Unix.
     pub app_data: Option<PathBuf>,
     /// `HRN_DESK_PREFS`.
     pub prefs: Option<PathBuf>,
@@ -239,16 +239,33 @@ pub struct SettingsEnv {
 
 impl SettingsEnv {
     pub fn from_process() -> Self {
-        let var = |key: &str| std::env::var_os(key).filter(|v| !v.is_empty());
+        Self::from_lookup(|key| std::env::var_os(key).filter(|v| !v.is_empty()))
+    }
+
+    fn from_lookup(mut var: impl FnMut(&str) -> Option<std::ffi::OsString>) -> Self {
+        let home = var("USERPROFILE")
+            .or_else(|| var("HOME"))
+            .map(PathBuf::from);
+        let app_data = var("APPDATA")
+            .or_else(|| var("XDG_CONFIG_HOME"))
+            .map(PathBuf::from)
+            .or_else(|| {
+                #[cfg(not(windows))]
+                {
+                    home.as_ref().map(|h| h.join(".config"))
+                }
+                #[cfg(windows)]
+                {
+                    None
+                }
+            });
         Self {
             hrn_config: var("HRN_CONFIG").map(PathBuf::from),
-            home: var("USERPROFILE")
-                .or_else(|| var("HOME"))
-                .map(PathBuf::from),
+            home,
             profile: var("HRN_PROFILE")
                 .and_then(|p| p.into_string().ok())
                 .filter(|p| !p.eq_ignore_ascii_case("default")),
-            app_data: var("APPDATA").map(PathBuf::from),
+            app_data,
             prefs: var("HRN_DESK_PREFS").map(PathBuf::from),
         }
     }
@@ -417,12 +434,13 @@ pub enum Mode {
     Light,
 }
 
-/// Appearance setting: a fixed palette or the Windows app theme.
+/// Appearance setting: a fixed palette or the OS color scheme.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ThemeChoice {
-    #[default]
+    #[cfg_attr(not(target_os = "linux"), default)]
     Dark,
     Light,
+    #[cfg_attr(target_os = "linux", default)]
     System,
 }
 
@@ -483,7 +501,7 @@ pub struct DeskPrefs {
 impl Default for DeskPrefs {
     fn default() -> Self {
         Self {
-            theme: ThemeChoice::Dark,
+            theme: ThemeChoice::default(),
             tint: 0.82,
             gradient: 1.,
             models: BTreeMap::new(),
@@ -810,12 +828,22 @@ mod tests {
     }
 
     #[test]
-    fn theme_defaults_dark_persists_and_ignores_unknown_values() {
+    fn theme_defaults_persist_and_ignore_unknown_values() {
         let dir = Scratch::new("theme");
         let path = dir.0.join("prefs.toml");
-        assert_eq!(DeskPrefs::load(&path).unwrap().theme, ThemeChoice::Dark);
+        #[cfg(target_os = "linux")]
+        assert_eq!(ThemeChoice::default(), ThemeChoice::System);
+        #[cfg(not(target_os = "linux"))]
+        assert_eq!(ThemeChoice::default(), ThemeChoice::Dark);
+        assert_eq!(
+            DeskPrefs::load(&path).unwrap().theme,
+            ThemeChoice::default()
+        );
         std::fs::write(&path, "[appearance]\ntheme = \"sepia\"\ntint = 0.7\n").unwrap();
-        assert_eq!(DeskPrefs::load(&path).unwrap().theme, ThemeChoice::Dark);
+        assert_eq!(
+            DeskPrefs::load(&path).unwrap().theme,
+            ThemeChoice::default()
+        );
         for choice in ThemeChoice::ALL {
             let prefs = DeskPrefs {
                 theme: choice,
@@ -835,13 +863,38 @@ mod tests {
     }
 
     #[test]
-    fn system_theme_follows_the_windows_app_theme() {
+    fn system_theme_follows_the_os_color_scheme() {
         assert_eq!(ThemeChoice::System.resolve(true), Mode::Dark);
         assert_eq!(ThemeChoice::System.resolve(false), Mode::Light);
         for system_dark in [true, false] {
             assert_eq!(ThemeChoice::Dark.resolve(system_dark), Mode::Dark);
             assert_eq!(ThemeChoice::Light.resolve(system_dark), Mode::Light);
         }
+    }
+
+    #[test]
+    fn unix_prefs_path_uses_xdg_config_home_or_home_dot_config() {
+        let xdg = SettingsEnv::from_lookup(|key| match key {
+            "HOME" => Some("/home/alice".into()),
+            "XDG_CONFIG_HOME" => Some("/home/alice/.xdg".into()),
+            _ => None,
+        });
+        assert_eq!(
+            xdg.prefs_path(),
+            Some(PathBuf::from("/home/alice/.xdg/hrn-desk/prefs.toml"))
+        );
+
+        let fallback = SettingsEnv::from_lookup(|key| match key {
+            "HOME" => Some("/home/alice".into()),
+            _ => None,
+        });
+        #[cfg(not(windows))]
+        assert_eq!(
+            fallback.prefs_path(),
+            Some(PathBuf::from("/home/alice/.config/hrn-desk/prefs.toml"))
+        );
+        #[cfg(windows)]
+        assert_eq!(fallback.prefs_path(), None);
     }
 
     #[test]

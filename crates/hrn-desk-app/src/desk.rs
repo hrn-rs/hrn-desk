@@ -396,7 +396,7 @@ impl Drop for Desk {
 }
 
 impl Desk {
-    /// Palette for this frame: the saved choice, with System following the Windows app theme.
+    /// Palette for this frame: the saved choice, with System following the OS color scheme.
     pub(crate) fn theme_mode(&self, window: &Window) -> Mode {
         let system_dark = matches!(
             window.appearance(),
@@ -490,7 +490,11 @@ impl Desk {
         if let Some(theme) = opts.theme {
             prefs.theme = theme;
         }
-        let appearance_sub = cx.observe_window_appearance(window, |_, window, _| window.refresh());
+        let appearance_sub = cx.observe_window_appearance(window, |desk, window, cx| {
+            desk.apply_theme(window);
+            cx.notify();
+            window.refresh();
+        });
 
         let mode = start_mode(&opts);
         let start_env = mode.can_start().is_ok().then(|| discovery_env(&opts));
@@ -558,6 +562,7 @@ impl Desk {
             _pump: pump,
             _subs: vec![composer_sub, appearance_sub],
         };
+        desk.apply_theme(window);
         if desk.opts.mock {
             desk.load_mock(cx);
         }
