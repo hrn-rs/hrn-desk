@@ -495,12 +495,12 @@ impl Desk {
             match event {
                 MuxEvent::TabCreated { tab } => {
                     if let Some(ws) = &tab.workspace_id {
-                        self.open_workspaces.insert(ws.clone());
+                        self.open_workspace(ws.clone());
                     }
                     self.select_tab(&tab.id, cx);
                 }
                 MuxEvent::WorkspaceCreated { workspace } => {
-                    self.open_workspaces.insert(workspace.id.clone());
+                    self.open_workspace(workspace.id.clone());
                 }
                 _ => {}
             }

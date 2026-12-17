@@ -2,7 +2,7 @@
 //! dim, context in between; inside a line keywords lift and comments/strings sink.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 
@@ -172,15 +172,25 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
     Some((num(parts.next())?, num(parts.next())?))
 }
 
-const DIFF_CACHE_MAX_ENTRIES: usize = 128;
-const DIFF_CACHE_MAX_BYTES: usize = 128 * 1024;
+const DIFF_CACHE_MAX_ENTRIES: usize = 512;
+const DIFF_CACHE_MAX_BYTES: usize = 1024 * 1024;
+const DIFF_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const PREVIEW_FAST_THRESHOLD_BYTES: usize = 32 * 1024;
 
 type ParsedDiff = Arc<(Vec<DiffLine>, DiffStat)>;
+pub type ParsedPreview = Arc<(Vec<DiffLine>, usize)>;
+
+struct DiffCacheEntry {
+    diff: String,
+    parsed: ParsedDiff,
+    last_used: u64,
+}
 
 #[derive(Default)]
 struct DiffCache {
-    map: HashMap<(u64, usize), (String, ParsedDiff)>,
-    order: VecDeque<(u64, usize)>,
+    map: HashMap<(u64, usize), DiffCacheEntry>,
+    total_bytes: usize,
+    tick: u64,
 }
 
 impl DiffCache {
@@ -191,21 +201,104 @@ impl DiffCache {
         let mut hasher = DefaultHasher::new();
         diff.hash(&mut hasher);
         let key = (hasher.finish(), diff.len());
-        if let Some((cached, parsed)) = self.map.get(&key)
-            && cached == diff
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.map.get_mut(&key)
+            && entry.diff == diff
         {
-            return Arc::clone(parsed);
+            entry.last_used = tick;
+            return Arc::clone(&entry.parsed);
         }
         let parsed = Arc::new(parse(diff));
-        if !self.map.contains_key(&key) {
-            self.order.push_back(key);
+        let bytes = diff.len();
+        if let Some(old) = self.map.insert(
+            key,
+            DiffCacheEntry {
+                diff: diff.to_owned(),
+                parsed: Arc::clone(&parsed),
+                last_used: tick,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.diff.len());
         }
-        self.map.insert(key, (diff.to_owned(), Arc::clone(&parsed)));
-        while self.map.len() > DIFF_CACHE_MAX_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+        self.total_bytes += bytes;
+        while (self.map.len() > DIFF_CACHE_MAX_ENTRIES
+            || self.total_bytes > DIFF_CACHE_MAX_TOTAL_BYTES)
+            && self.map.len() > 1
+        {
+            let Some(victim) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
                 break;
             };
-            self.map.remove(&oldest);
+            if let Some(removed) = self.map.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.diff.len());
+            }
+        }
+        parsed
+    }
+}
+
+struct PreviewEntry {
+    diff_hash: u64,
+    diff_len: usize,
+    max_lines: usize,
+    prefix: String,
+    parsed: ParsedPreview,
+    last_used: u64,
+}
+
+#[derive(Default)]
+struct PreviewCache {
+    map: HashMap<(u64, usize, usize), PreviewEntry>,
+    tick: u64,
+}
+
+impl PreviewCache {
+    fn get_or_parse(&mut self, diff: &str, max_lines: usize) -> ParsedPreview {
+        let mut hasher = DefaultHasher::new();
+        diff.hash(&mut hasher);
+        let h = hasher.finish();
+        let key = (h, diff.len(), max_lines);
+        let prefix_len = diff.len().min(256);
+        let prefix_end = diff.floor_char_boundary(prefix_len);
+        let prefix = &diff[..prefix_end];
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.map.get_mut(&key)
+            && entry.diff_hash == h
+            && entry.diff_len == diff.len()
+            && entry.max_lines == max_lines
+            && entry.prefix == prefix
+        {
+            entry.last_used = tick;
+            return Arc::clone(&entry.parsed);
+        }
+        let parsed = Arc::new(parse_preview(diff, max_lines));
+        self.map.insert(
+            key,
+            PreviewEntry {
+                diff_hash: h,
+                diff_len: diff.len(),
+                max_lines,
+                prefix: prefix.to_owned(),
+                parsed: Arc::clone(&parsed),
+                last_used: tick,
+            },
+        );
+        while self.map.len() > DIFF_CACHE_MAX_ENTRIES {
+            let Some(victim) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
+                break;
+            };
+            self.map.remove(&victim);
         }
         parsed
     }
@@ -213,11 +306,102 @@ impl DiffCache {
 
 thread_local! {
     static DIFF_CACHE: RefCell<DiffCache> = RefCell::new(DiffCache::default());
+    static DIFF_PREVIEW_CACHE: RefCell<PreviewCache> = RefCell::new(PreviewCache::default());
 }
 
 /// Memoized diff parse + syntax highlight for hot 180Hz feed renders.
 pub fn parse_cached(diff: &str) -> ParsedDiff {
     DIFF_CACHE.with(|cache| cache.borrow_mut().get_or_parse(diff))
+}
+
+/// Fast memoized preview parse for collapsed diffs: highlights at most `max_lines` lines
+/// and counts the remaining diff lines without syntax-highlighting thousands of hidden lines.
+pub fn parse_preview_cached(diff: &str, max_lines: usize) -> ParsedPreview {
+    if diff.len() <= PREVIEW_FAST_THRESHOLD_BYTES {
+        let full = parse_cached(diff);
+        let total = full.0.len();
+        let shown = total.min(max_lines);
+        return Arc::new((full.0[..shown].to_vec(), total));
+    }
+    DIFF_PREVIEW_CACHE.with(|cache| cache.borrow_mut().get_or_parse(diff, max_lines))
+}
+
+const DIFF_LINE_MAX_CHARS: usize = 320;
+
+fn highlight_diff_line(body: &str) -> Vec<(Tok, String)> {
+    let expanded;
+    let src = if body.contains('\t') {
+        expanded = body.replace('\t', "    ");
+        expanded.as_str()
+    } else {
+        body
+    };
+    if src.len() <= DIFF_LINE_MAX_CHARS {
+        return highlight(src);
+    }
+    if let Some((cut, _)) = src.char_indices().nth(DIFF_LINE_MAX_CHARS) {
+        let mut spans = highlight(&src[..cut]);
+        spans.push((Tok::Comment, "\u{2026}".to_owned()));
+        spans
+    } else {
+        highlight(src)
+    }
+}
+
+fn parse_preview(diff: &str, max_lines: usize) -> (Vec<DiffLine>, usize) {
+    let mut lines = Vec::with_capacity(max_lines.min(64));
+    let mut total = 0usize;
+    let (mut old_no, mut new_no) = (0u32, 0u32);
+    for raw in diff.lines() {
+        if raw.starts_with("---") || raw.starts_with("+++") || raw.starts_with("diff ") {
+            continue;
+        }
+        total += 1;
+        if lines.len() >= max_lines {
+            continue;
+        }
+        if raw.starts_with("@@") {
+            if let Some((o, n)) = hunk_start(raw) {
+                old_no = o;
+                new_no = n;
+            }
+            lines.push(DiffLine {
+                kind: LineKind::Hunk,
+                old_no: None,
+                new_no: None,
+                spans: vec![(Tok::Comment, raw.to_owned())],
+            });
+            continue;
+        }
+        let (kind, body) = match raw.chars().next() {
+            Some('+') => (LineKind::Added, &raw[1..]),
+            Some('-') => (LineKind::Removed, &raw[1..]),
+            Some(' ') => (LineKind::Context, &raw[1..]),
+            _ => (LineKind::Context, raw),
+        };
+        let (o, n) = match kind {
+            LineKind::Added => {
+                new_no += 1;
+                (None, Some(new_no - 1))
+            }
+            LineKind::Removed => {
+                old_no += 1;
+                (Some(old_no - 1), None)
+            }
+            _ => {
+                old_no += 1;
+                new_no += 1;
+                (Some(old_no - 1), Some(new_no - 1))
+            }
+        };
+        lines.push(DiffLine {
+            kind,
+            old_no: o,
+            new_no: n,
+            spans: highlight_diff_line(body),
+        });
+    }
+    (lines, total)
 }
 
 pub fn parse(diff: &str) -> (Vec<DiffLine>, DiffStat) {
@@ -268,7 +452,7 @@ pub fn parse(diff: &str) -> (Vec<DiffLine>, DiffStat) {
             kind,
             old_no: o,
             new_no: n,
-            spans: highlight(&body.replace('\t', "    ")),
+            spans: highlight_diff_line(body),
         });
     }
     (lines, stat)
@@ -336,5 +520,41 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.1.added, 1);
         assert_eq!(first.1.removed, 1);
+    }
+
+    #[test]
+    fn diff_cache_keeps_200_diffs_hot_and_preview_caps_huge_lines() {
+        let mut samples = Vec::with_capacity(200);
+        for i in 0..200 {
+            let d = format!("@@ -1,1 +1,1 @@\n-let x = {i};\n+let x = {};", i + 1);
+            samples.push((d.clone(), parse_cached(&d)));
+        }
+        assert!(Arc::ptr_eq(&samples[0].1, &parse_cached(&samples[0].0)));
+
+        // >32 KB diff with 1,000 lines and a 20 KB minified line hits the fast preview path
+        // and caps the rendered minified line instead of passing 20k chars to HarfBuzz.
+        let mut huge = String::from("@@ -1,1000 +1,1000 @@\n+");
+        huge.extend(std::iter::repeat_n('x', 20_000));
+        huge.push('\n');
+        for i in 0..1000 {
+            huge.push_str(&format!("+let line_{i} = {i}; // padding for threshold\n"));
+        }
+        assert!(huge.len() > PREVIEW_FAST_THRESHOLD_BYTES);
+        let preview = parse_preview_cached(&huge, 14);
+        assert_eq!(preview.0.len(), 14);
+        assert_eq!(preview.1, 1002);
+        let minified_len: usize = preview.0[1]
+            .spans
+            .iter()
+            .map(|(_, s)| s.chars().count())
+            .sum();
+        assert!(
+            minified_len <= DIFF_LINE_MAX_CHARS + 1,
+            "minified diff line should be capped, got {minified_len}"
+        );
+        assert_eq!(
+            preview.0[1].spans.last().map(|(_, s)| s.as_str()),
+            Some("\u{2026}")
+        );
     }
 }

@@ -260,9 +260,8 @@ impl Timeline {
                 return true;
             }
             TabEvent::ToolDelta { call_id, delta, .. } => {
-                if let Some(tool) = find_tool(turn, call_id) {
+                if let Some(tool) = find_tool_and_bump(turn, call_id, version) {
                     append_tail(&mut tool.output, delta);
-                    bump_step_of_tool(turn, call_id, version);
                 }
                 return true;
             }
@@ -292,9 +291,8 @@ impl Timeline {
                         tool.artifact.clone_from(artifact);
                     }
                 };
-                if let Some(tool) = find_tool(turn, call_id) {
+                if let Some(tool) = find_tool_and_bump(turn, call_id, version) {
                     fill(tool);
-                    bump_step_of_tool(turn, call_id, version);
                     return true;
                 }
                 let mut tool = ToolCall::placeholder(call_id);
@@ -328,9 +326,8 @@ impl Timeline {
                         _ => {}
                     }
                 };
-                if let Some(tool) = find_tool(turn, call_id) {
+                if let Some(tool) = find_tool_and_bump(turn, call_id, version) {
                     apply(tool);
-                    bump_step_of_tool(turn, call_id, version);
                     return true;
                 }
                 let mut tool = ToolCall::placeholder(call_id);
@@ -345,13 +342,12 @@ impl Timeline {
                 name,
                 arguments,
             } if has_tool(turn, call_id) => {
-                if let Some(tool) = find_tool(turn, call_id) {
+                if let Some(tool) = find_tool_and_bump(turn, call_id, version) {
                     tool.name.clone_from(name);
                     if !arguments.is_empty() {
                         tool.arguments.clone_from(arguments);
                     }
                 }
-                bump_step_of_tool(turn, call_id, version);
                 return true;
             }
             TabEvent::ApprovalResolved {
@@ -624,34 +620,29 @@ fn finalize_live(turn: &mut Turn, final_text: &str) {
     }
 }
 
-fn find_tool<'a>(turn: &'a mut Turn, call_id: &str) -> Option<&'a mut ToolCall> {
-    turn.steps
-        .iter_mut()
-        .rev()
-        .flat_map(|s| s.items.iter_mut())
-        .find_map(|item| match item {
+fn find_tool_and_bump<'a>(
+    turn: &'a mut Turn,
+    call_id: &str,
+    version: u64,
+) -> Option<&'a mut ToolCall> {
+    for step in turn.steps.iter_mut().rev() {
+        if let Some(tool) = step.items.iter_mut().rev().find_map(|item| match item {
             Item::Tool(tool) if tool.call_id == call_id => Some(tool),
             _ => None,
-        })
+        }) {
+            step.version = version;
+            return Some(tool);
+        }
+    }
+    None
 }
 
 fn has_tool(turn: &Turn, call_id: &str) -> bool {
     turn.steps
         .iter()
-        .flat_map(|s| &s.items)
+        .rev()
+        .flat_map(|s| s.items.iter().rev())
         .any(|i| matches!(i, Item::Tool(t) if t.call_id == call_id))
-}
-
-fn bump_step_of_tool(turn: &mut Turn, call_id: &str, version: u64) {
-    for step in &mut turn.steps {
-        if step
-            .items
-            .iter()
-            .any(|i| matches!(i, Item::Tool(t) if t.call_id == call_id))
-        {
-            step.version = version;
-        }
-    }
 }
 
 fn append_tail(buf: &mut String, delta: &str) {
@@ -879,6 +870,9 @@ pub struct Store {
     /// `turn_done_at_ms` the user has already seen per tab.
     pub seen_done: HashMap<String, u64>,
     pub revision: u64,
+    /// Bumps only when data visible in the sidebar rail (workspaces, tabs,
+    /// priorities, pending approvals/asks, or seen markers) changes.
+    pub rail_revision: u64,
 }
 
 impl Store {
@@ -918,9 +912,11 @@ impl Store {
         }
         self.sort();
         self.revision += 1;
+        self.rail_revision += 1;
     }
 
     pub fn apply_mux(&mut self, event: &MuxEvent) {
+        let mut rail_changed = true;
         match event {
             MuxEvent::WorkspaceCreated { workspace } | MuxEvent::WorkspaceUpdated { workspace } => {
                 match self.workspaces.iter_mut().find(|w| w.id == workspace.id) {
@@ -949,28 +945,47 @@ impl Store {
                         None => tab.subagents.push(subagent.clone()),
                     }
                 }
+                rail_changed = false;
             }
             MuxEvent::ChatMessage { tab_id, entry } => {
                 if let Some(tab) = self.tabs.iter_mut().find(|t| &t.id == tab_id) {
                     tab.chat_history.push(entry.clone());
                 }
+                rail_changed = false;
             }
             MuxEvent::ConfigUpdated { .. } | MuxEvent::Unknown => return,
         }
         self.sort();
         self.revision += 1;
+        if rail_changed {
+            self.rail_revision += 1;
+        }
     }
 
     pub fn apply_tab_events(&mut self, tab_id: &str, events: &[TabEventEnvelope]) -> bool {
         let timeline = self.timelines.entry(tab_id.to_owned()).or_default();
+        let waiting_before = timeline.pending_approvals.len() + timeline.pending_asks.len();
         let mut changed = false;
         for env in events {
             changed |= timeline.apply(env);
         }
+        let waiting_after = timeline.pending_approvals.len() + timeline.pending_asks.len();
         if changed {
             self.revision += 1;
+            if waiting_before != waiting_after {
+                self.rail_revision += 1;
+            }
         }
         changed
+    }
+
+    pub fn remove_timeline(&mut self, tab_id: &str) {
+        if let Some(tl) = self.timelines.remove(tab_id) {
+            self.revision += 1;
+            if !tl.pending_approvals.is_empty() || !tl.pending_asks.is_empty() {
+                self.rail_revision += 1;
+            }
+        }
     }
 
     /// Replaces the capability set; `true` when it changed.
@@ -1029,6 +1044,7 @@ impl Store {
         if let Some(done) = self.tab(tab_id).and_then(|t| t.turn_done_at_ms) {
             self.seen_done.insert(tab_id.to_owned(), done);
             self.revision += 1;
+            self.rail_revision += 1;
         }
     }
 

@@ -2,7 +2,7 @@
 //! fenced code with a language badge and copy button, and clickable links and file paths.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
 use std::sync::Arc;
@@ -50,15 +50,24 @@ pub enum Block {
     Rule,
 }
 
-const PARSE_CACHE_MAX_ENTRIES: usize = 256;
-const PARSE_CACHE_MAX_TEXT_BYTES: usize = 64 * 1024;
+const PARSE_CACHE_MAX_ENTRIES: usize = 1024;
+const PARSE_CACHE_MAX_TEXT_BYTES: usize = 512 * 1024;
+const PARSE_CACHE_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
+const MESSAGE_CHUNK_WEIGHT: usize = 6;
 
 type ParsedBlocks = Arc<Vec<Block>>;
 
+struct CacheEntry {
+    text: String,
+    blocks: ParsedBlocks,
+    last_used: u64,
+}
+
 #[derive(Default)]
 struct ParseCache {
-    map: HashMap<(u64, usize), (String, ParsedBlocks)>,
-    order: VecDeque<(u64, usize)>,
+    map: HashMap<(u64, usize), CacheEntry>,
+    total_bytes: usize,
+    tick: u64,
 }
 
 impl ParseCache {
@@ -69,24 +78,83 @@ impl ParseCache {
         let mut hasher = DefaultHasher::new();
         text.hash(&mut hasher);
         let key = (hasher.finish(), text.len());
-        if let Some((cached_text, blocks)) = self.map.get(&key)
-            && cached_text == text
+        self.tick = self.tick.wrapping_add(1);
+        let tick = self.tick;
+        if let Some(entry) = self.map.get_mut(&key)
+            && entry.text == text
         {
-            return Arc::clone(blocks);
+            entry.last_used = tick;
+            return Arc::clone(&entry.blocks);
         }
         let blocks = Arc::new(parse(text));
-        if !self.map.contains_key(&key) {
-            self.order.push_back(key);
+        let bytes = text.len();
+        if let Some(old) = self.map.insert(
+            key,
+            CacheEntry {
+                text: text.to_owned(),
+                blocks: Arc::clone(&blocks),
+                last_used: tick,
+            },
+        ) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.text.len());
         }
-        self.map.insert(key, (text.to_owned(), Arc::clone(&blocks)));
-        while self.map.len() > PARSE_CACHE_MAX_ENTRIES {
-            let Some(oldest) = self.order.pop_front() else {
+        self.total_bytes += bytes;
+        while (self.map.len() > PARSE_CACHE_MAX_ENTRIES
+            || self.total_bytes > PARSE_CACHE_MAX_TOTAL_BYTES)
+            && self.map.len() > 1
+        {
+            let Some(victim) = self
+                .map
+                .iter()
+                .min_by_key(|(_, e)| e.last_used)
+                .map(|(k, _)| *k)
+            else {
                 break;
             };
-            self.map.remove(&oldest);
+            if let Some(removed) = self.map.remove(&victim) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.text.len());
+            }
         }
         blocks
     }
+}
+
+/// Splits a parsed markdown message into bounded-height chunks so giant assistant replies
+/// virtualize cleanly in `ListState` without losing `SegKey` block indices.
+pub fn block_chunks(blocks: &[Block]) -> Vec<Range<usize>> {
+    if blocks.is_empty() {
+        return Vec::new();
+    }
+    let weight_of = |b: &Block| -> usize {
+        match b {
+            Block::Code { text, .. } => {
+                let lines = text.lines().take(CODE_LINES_SHOWN).count();
+                (lines / 8).clamp(2, MESSAGE_CHUNK_WEIGHT)
+            }
+            Block::Table(rows) => rows.len().clamp(2, MESSAGE_CHUNK_WEIGHT),
+            _ => 1,
+        }
+    };
+    let total_weight: usize = blocks.iter().map(weight_of).sum();
+    if blocks.len() <= MESSAGE_CHUNK_WEIGHT && total_weight <= MESSAGE_CHUNK_WEIGHT {
+        return std::iter::once(0..blocks.len()).collect();
+    }
+    let mut chunks = Vec::new();
+    let mut start = 0;
+    let mut acc = 0usize;
+    for (i, block) in blocks.iter().enumerate() {
+        let w = weight_of(block);
+        if i > start && acc + w > MESSAGE_CHUNK_WEIGHT {
+            chunks.push(start..i);
+            start = i;
+            acc = 0;
+        }
+        acc += w;
+    }
+    if start < blocks.len() {
+        chunks.push(start..blocks.len());
+    }
+    chunks
 }
 
 thread_local! {
@@ -427,10 +495,12 @@ fn styled(
     spans: &[Span],
     level: f32,
     weight: FontWeight,
-    selected: Option<Range<usize>>,
+    scope: &Scope,
+    key: SegKey,
 ) -> (StyledText, Vec<Range<usize>>, Vec<String>) {
-    let mut text = String::new();
-    let mut runs = Vec::new();
+    let total_len: usize = spans.iter().map(|s| s.text.len()).sum();
+    let mut text = String::with_capacity(total_len);
+    let mut runs = Vec::with_capacity(spans.len());
     let mut ranges = Vec::new();
     let mut targets = Vec::new();
     for span in spans {
@@ -475,9 +545,12 @@ fn styled(
             targets.push(link.clone());
         }
     }
-    let runs = match selected {
-        Some(range) => highlight_runs(runs, range, selection_bg()),
-        None => runs,
+    let runs = if scope.has_selection()
+        && let Some(range) = scope.range(key, &text)
+    {
+        highlight_runs(runs, range, selection_bg())
+    } else {
+        runs
     };
     (StyledText::new(text).with_runs(runs), ranges, targets)
 }
@@ -491,8 +564,7 @@ pub fn render_spans(
     scope: &Scope,
     key: SegKey,
 ) -> AnyElement {
-    let selected = scope.range(key, &spans_text(spans));
-    let (text, ranges, targets) = styled(spans, level, weight, selected);
+    let (text, ranges, targets) = styled(spans, level, weight, scope, key);
     let layout = text.layout().clone();
     let el = if ranges.is_empty() {
         text.into_any_element()
@@ -561,11 +633,26 @@ pub fn segments(key: SegKey, text: &str) -> Vec<Segment> {
 }
 
 /// Rendered message body. `id` must be unique among the visible rows; `key` is the item's.
+#[allow(dead_code)]
 pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
     let blocks = parse_cached(text);
+    render_block_range(id, &blocks, 0..blocks.len(), scope, key)
+}
+
+/// Renders a contiguous slice `range` of `blocks`, preserving each block's absolute index
+/// for `ElementId` and `SegKey` so chunked rows keep identical selection & copy semantics.
+pub fn render_block_range(
+    id: &str,
+    blocks: &[Block],
+    range: Range<usize>,
+    scope: &Scope,
+    key: SegKey,
+) -> AnyElement {
+    let end = range.end.min(blocks.len());
+    let start = range.start.min(end);
     let mut col = div().flex().flex_col().gap(px(10.)).min_w(px(0.));
     let mut list_run: Option<Div> = None;
-    for (bi, block) in blocks.iter().enumerate() {
+    for (bi, block) in blocks.iter().enumerate().take(end).skip(start) {
         let bid = |suffix: &str| ElementId::Name(SharedString::from(format!("{id}-{bi}{suffix}")));
         let k = key.at(bi, 0);
         if !matches!(block, Block::Item { .. })
@@ -746,10 +833,24 @@ fn code_shown(text: &str) -> String {
 }
 
 pub fn code_block(id: &str, lang: &str, text: &str, scope: &Scope, key: SegKey) -> Div {
-    let hidden = text.lines().count().saturating_sub(CODE_LINES_SHOWN);
-    let shown = code_shown(text);
-    let mut body = StyledText::new(shown.clone());
-    if let Some(range) = scope.range(key, &shown) {
+    let mut shown = String::new();
+    let mut total = 0usize;
+    for line in text.lines() {
+        if total < CODE_LINES_SHOWN {
+            if total > 0 {
+                shown.push('\n');
+            }
+            shown.push_str(line);
+        }
+        total += 1;
+    }
+    let hidden = total.saturating_sub(CODE_LINES_SHOWN);
+    let selected = scope
+        .has_selection()
+        .then(|| scope.range(key, &shown))
+        .flatten();
+    let mut body = StyledText::new(shown);
+    if let Some(range) = selected {
         body = body.with_highlights([(
             range,
             gpui::HighlightStyle {
@@ -926,5 +1027,32 @@ mod tests {
         let second = parse_cached(md);
         assert!(Arc::ptr_eq(&first, &second));
         assert_eq!(first.len(), 2);
+    }
+
+    #[test]
+    fn parse_cache_keeps_550_blocks_hot_with_lru_and_chunks_long_messages() {
+        let mut refs = Vec::with_capacity(550);
+        for i in 0..550 {
+            let md = format!("## Section {i}\n\nParagraph {i} with `code_{i}`.");
+            refs.push((md.clone(), parse_cached(&md)));
+        }
+        // Capacity is 1024 entries (> old 256 limit): block 0 stays cached without thrashing.
+        let again = parse_cached(&refs[0].0);
+        assert!(Arc::ptr_eq(&refs[0].1, &again));
+
+        // Long 24-block message splits into contiguous bounded chunks covering 0..blocks.len().
+        let long_md = (0..24)
+            .map(|i| format!("Paragraph {i} describing step {i}."))
+            .collect::<Vec<_>>()
+            .join("\n\n");
+        let parsed = parse_cached(&long_md);
+        assert_eq!(parsed.len(), 24);
+        let chunks = block_chunks(&parsed);
+        assert!(chunks.len() >= 4, "expected chunking, got {:?}", chunks);
+        assert_eq!(chunks.first().unwrap().start, 0);
+        assert_eq!(chunks.last().unwrap().end, parsed.len());
+        for w in chunks.windows(2) {
+            assert_eq!(w[0].end, w[1].start);
+        }
     }
 }

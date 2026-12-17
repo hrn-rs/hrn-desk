@@ -275,6 +275,10 @@ pub type Shared = Rc<RefCell<State>>;
 pub struct Scope(pub Shared);
 
 impl Scope {
+    pub fn has_selection(&self) -> bool {
+        self.0.borrow().live().is_some()
+    }
+
     pub fn range(&self, key: SegKey, text: &str) -> Option<Range<usize>> {
         self.0.borrow().live()?.range_in(key, text)
     }
@@ -610,7 +614,17 @@ fn just_copied(id: &SharedString) -> bool {
 }
 
 /// "Copy" that turns into "Copied" for a moment after a click.
-pub fn copy_button(id: impl Into<SharedString>, text: String) -> Stateful<Div> {
+pub fn copy_button(id: impl Into<SharedString>, text: impl Into<SharedString>) -> Stateful<Div> {
+    let text: SharedString = text.into();
+    copy_button_lazy(id, move |_, _| Some(text.to_string()))
+}
+
+/// "Copy" button that resolves the clipboard payload lazily on click, avoiding cloning large
+/// messages or tool outputs during hot 180Hz feed renders.
+pub fn copy_button_lazy(
+    id: impl Into<SharedString>,
+    resolve: impl Fn(&mut Window, &mut App) -> Option<String> + 'static,
+) -> Stateful<Div> {
     let id: SharedString = id.into();
     let copied = just_copied(&id);
     let key = id.clone();
@@ -626,7 +640,10 @@ pub fn copy_button(id: impl Into<SharedString>, text: String) -> Stateful<Div> {
         .text_color(ink(if copied { W2 } else { W4 }))
         .hover(|d| d.bg(tone(0.07)).text_color(ink(W1)))
         .on_click(move |_, window, cx: &mut App| {
-            cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+            let Some(text) = resolve(window, cx) else {
+                return;
+            };
+            cx.write_to_clipboard(ClipboardItem::new_string(text));
             COPIED.with(|c| *c.borrow_mut() = Some((key.clone(), Instant::now())));
             window.refresh();
             window

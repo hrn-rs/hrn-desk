@@ -22,7 +22,7 @@ use hrn_desk_core::protocol::{
 use hrn_desk_core::protocol::{MuxConfigDto, MuxEvent};
 use hrn_desk_core::queue::{PromptQueue, daemon_queues, steer_op};
 use hrn_desk_core::settings::{DeskPrefs, Mode, SettingsEnv, ThemeChoice, ToolCards};
-use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, RowKey, legacy_turns, row_keys, splice_for};
+use hrn_desk_core::store::{ARTIFACT_FETCH_MAX_BYTES, legacy_turns};
 use hrn_desk_core::streams::{self, StreamHandle};
 use hrn_desk_core::{Client, Connection, CoreMsg, Emit, Store, Turn, mock};
 use hrn_desk_term::{TermEvent, TermSource, TerminalView};
@@ -30,8 +30,8 @@ use hrn_desk_term::{TermEvent, TermSource, TerminalView};
 use crate::ask::AskDraft;
 use crate::controls::{Control, MenuState, ModalState};
 use crate::feed::{
-    JUMP_FLASH_DURATION, JumpDir, JumpFilter, current_stop_position, jump_flash_alpha,
-    message_stops, pick_jump_target,
+    FeedRow, JUMP_FLASH_DURATION, JumpDir, JumpFilter, ToolMetaCache, current_stop_position,
+    feed_message_stops, jump_flash_alpha, pick_jump_target, splice_feed_rows,
 };
 use crate::input::{InputEvent, TextInput};
 use crate::settings::{HrnBinary, Section, SettingsState};
@@ -160,6 +160,16 @@ enum TurnsSource {
     Timeline(u64, u64, u64, usize),
     Transcript(usize),
     Legacy(Vec<hrn_desk_core::protocol::ChatTurnEntry>),
+}
+
+/// Additional selected-tab display inputs that affect virtualized `FeedRow` projection.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+struct ListViewSig {
+    layout_gen: u64,
+    status: Option<TabStatus>,
+    daemon_queued: usize,
+    local_queued: usize,
+    model: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -301,10 +311,17 @@ pub struct Desk {
     pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) fleet_smooth: crate::scroll::SmoothScroll,
-    pub(crate) rows: Vec<RowKey>,
+    pub(crate) rows: Vec<FeedRow>,
+    pub(crate) all_message_stops: Vec<usize>,
+    pub(crate) reply_stops: Vec<usize>,
     pub(crate) turns: Arc<Vec<Arc<Turn>>>,
+    pub(crate) tool_meta: ToolMetaCache,
+    pub(crate) cached_model: Option<String>,
+    pub(crate) cached_context: Option<(u64, Option<u64>)>,
     list_tab: Option<String>,
     list_source: Option<TurnsSource>,
+    list_view_sig: ListViewSig,
+    pub(crate) feed_layout_gen: u64,
     transcripts: HashMap<String, Arc<Vec<Arc<Turn>>>>,
     transcript_watches: HashMap<String, StreamHandle>,
     transcript_order: Vec<String>,
@@ -318,6 +335,10 @@ pub struct Desk {
     pub(crate) queue: PromptQueue,
     queue_tick: bool,
     pub(crate) open_workspaces: HashSet<String>,
+    pub(crate) open_workspaces_gen: u64,
+    pub(crate) rail_panel: Entity<crate::render::RailPanel>,
+    pub(crate) rail_sync_key: crate::render::RailKey,
+    pub(crate) rail_cache_gen: u64,
     pub(crate) composer: Entity<TextInput>,
     /// Images waiting to go with the next prompt.
     pub(crate) attach: crate::attach::AttachTray,
@@ -553,6 +574,9 @@ impl Desk {
             Backend::Live(client) => client.data_dir(),
             Backend::Mock => None,
         };
+        let fleet_scroll = ScrollHandle::new();
+        let desk_weak = cx.entity().downgrade();
+        let rail_panel = cx.new(|_| crate::render::RailPanel::new(desk_weak, fleet_scroll.clone()));
         let mut desk = Self {
             blur: opts.blur,
             opts,
@@ -566,19 +590,26 @@ impl Desk {
             tab_streams: HashMap::new(),
             recent_tabs: Vec::new(),
             mux_stream,
-            list: ListState::new(0, ListAlignment::Bottom, px(600.)),
+            list: ListState::new(0, ListAlignment::Bottom, px(300.)),
             feed_smooth: crate::scroll::SmoothScroll::feed(),
             jump_target: None,
             jump_focus: None,
             jump_flash: None,
             last_feed_inset: 142.,
             sel: crate::select::Shared::default(),
-            fleet_scroll: ScrollHandle::new(),
+            fleet_scroll,
             fleet_smooth: crate::scroll::SmoothScroll::panel(),
             rows: Vec::new(),
+            all_message_stops: Vec::new(),
+            reply_stops: Vec::new(),
             turns: Arc::default(),
+            tool_meta: ToolMetaCache::default(),
+            cached_model: None,
+            cached_context: None,
             list_tab: None,
             list_source: None,
+            list_view_sig: ListViewSig::default(),
+            feed_layout_gen: 0,
             transcripts: HashMap::new(),
             transcript_watches: HashMap::new(),
             transcript_order: Vec::new(),
@@ -589,6 +620,10 @@ impl Desk {
             queue: PromptQueue::default(),
             queue_tick: false,
             open_workspaces: HashSet::new(),
+            open_workspaces_gen: 0,
+            rail_panel,
+            rail_sync_key: crate::render::RailKey::default(),
+            rail_cache_gen: 0,
             composer,
             attach_root,
             thumbs: crate::attach::ThumbCache::default(),
@@ -789,9 +824,13 @@ impl Desk {
                 result,
             } => {
                 self.store.artifacts.finish(&tab_id, &artifact_id, result);
+                if self.selected.as_deref() == Some(tab_id.as_str()) {
+                    self.feed_layout_gen = self.feed_layout_gen.wrapping_add(1);
+                    sync.list = true;
+                }
             }
             CoreMsg::TabHistoryReset { tab_id } => {
-                self.store.timelines.remove(&tab_id);
+                self.store.remove_timeline(&tab_id);
                 sync.streams = true;
                 sync.asks = true;
                 sync.list = true;
@@ -865,7 +904,7 @@ impl Desk {
             let gone = tab.is_none();
             let pty = tab.is_some_and(|t| !t.is_structured());
             if gone || pty || !self.recent_tabs.contains(&id) {
-                self.store.timelines.remove(&id);
+                self.store.remove_timeline(&id);
                 self.store.artifacts.forget_tab(&id);
             }
         }
@@ -977,6 +1016,7 @@ impl Desk {
             return;
         };
         if tab.is_structured()
+            || self.store.caps.streams_tab(tab)
             || self.store.has_events(&tab.id)
             || !std::path::Path::new(&path).is_file()
         {
@@ -1068,15 +1108,45 @@ impl Desk {
         .detach();
     }
 
-    /// Prompt tokens in use and the window size when known.
+    /// Prompt tokens in use and the window size when known (cached on `sync_list`).
     pub(crate) fn context_usage(&self) -> Option<(u64, Option<u64>)> {
+        self.cached_context
+    }
+
+    fn compute_context_usage(&self) -> Option<(u64, Option<u64>)> {
         let tab = self.selected_tab()?;
-        let model = tab
-            .model
-            .as_deref()
-            .or_else(|| self.turns.iter().rev().find_map(|t| t.model.as_deref()));
+        let model = self.cached_model.as_deref();
         let table = model.and_then(hrn_desk_core::context::model_window);
         hrn_desk_core::context::indicator(self.store.timelines.get(&tab.id), &self.turns, table)
+    }
+
+    pub(crate) fn open_workspace(&mut self, id: String) {
+        if self.open_workspaces.insert(id) {
+            self.open_workspaces_gen = self.open_workspaces_gen.wrapping_add(1);
+        }
+    }
+
+    pub(crate) fn toggle_workspace(&mut self, id: &str) {
+        if !self.open_workspaces.remove(id) {
+            self.open_workspaces.insert(id.to_owned());
+        }
+        self.open_workspaces_gen = self.open_workspaces_gen.wrapping_add(1);
+    }
+
+    pub(crate) fn on_feed_layout_changed(&mut self, cx: &mut Context<Self>) {
+        self.feed_layout_gen = self.feed_layout_gen.wrapping_add(1);
+        self.sync_list();
+        cx.notify();
+    }
+
+    fn current_view_sig(&self, tab: &TabDto) -> ListViewSig {
+        ListViewSig {
+            layout_gen: self.feed_layout_gen,
+            status: Some(tab.status),
+            daemon_queued: tab.queued_prompts.len(),
+            local_queued: self.queue.for_tab(&tab.id).count(),
+            model: tab.model.clone(),
+        }
     }
 
     pub fn selected_tab(&self) -> Option<&TabDto> {
@@ -1093,12 +1163,13 @@ impl Desk {
         )
     }
 
-    /// Re-splices the stage list after the selected tab's turns changed.
+    /// Re-splices the stage list after the selected tab's turns or card expansions changed.
     pub fn sync_list(&mut self) {
         // Runs after every core message: events for other tabs must not copy this one's history.
         if let (Some(tab), Some(source)) = (self.selected_tab(), self.list_source.as_ref())
             && self.list_tab.as_deref() == Some(tab.id.as_str())
             && self.source_matches(source, tab)
+            && self.list_view_sig == self.current_view_sig(tab)
         {
             return;
         }
@@ -1109,29 +1180,70 @@ impl Desk {
             self.jump_flash = None;
             self.list.reset(0);
             self.rows.clear();
+            self.all_message_stops.clear();
+            self.reply_stops.clear();
+            self.tool_meta.clear();
             self.turns = Arc::default();
+            self.cached_model = None;
+            self.cached_context = None;
+            self.list_tab = None;
             self.list_source = None;
+            self.list_view_sig = ListViewSig::default();
             return;
         };
+        let same_tab = self.list_tab.as_deref() == Some(tab.id.as_str());
+        let same_source = same_tab
+            && self
+                .list_source
+                .as_ref()
+                .is_some_and(|s| self.source_matches(s, &tab));
         self.list_source = Some(self.turns_source(&tab));
-        let turns = self.tab_turns(&tab);
-        if Arc::ptr_eq(&turns, &self.turns) && self.list_tab.as_deref() == Some(tab.id.as_str()) {
-            return;
+        self.list_view_sig = self.current_view_sig(&tab);
+        if !same_source {
+            self.turns = self.tab_turns(&tab);
         }
-        self.turns = turns;
-        let keys = row_keys(&self.turns);
-        if self.list_tab.as_deref() != Some(tab.id.as_str()) {
+        if !same_tab {
+            self.tool_meta.clear();
+        }
+        let rows = self.build_feed_rows();
+        if !same_tab {
             self.clear_selection();
             self.feed_smooth.cancel();
             self.jump_target = None;
             self.jump_focus = None;
             self.jump_flash = None;
-            self.list.reset(keys.len());
+            self.list.reset(rows.len());
             self.list_tab = Some(tab.id.clone());
-        } else if let Some((range, count)) = splice_for(&self.rows, &keys) {
+        } else if let Some((range, count)) = splice_feed_rows(&self.rows, &rows) {
+            let delta = count as isize - range.len() as isize;
+            let adjust = |ix: usize| -> Option<usize> {
+                if ix < range.start {
+                    Some(ix)
+                } else if ix >= range.end {
+                    ix.checked_add_signed(delta)
+                } else {
+                    None
+                }
+            };
+            self.jump_focus = self.jump_focus.and_then(adjust);
+            self.jump_flash = self
+                .jump_flash
+                .and_then(|(ix, at)| adjust(ix).map(|new_ix| (new_ix, at)));
+            if let Some(target) = self.jump_target {
+                self.jump_target =
+                    adjust(target.row_ix).map(|row_ix| JumpTarget { row_ix, ..target });
+            }
             self.list.splice(range, count);
         }
-        self.rows = keys;
+        self.rows = rows;
+        self.all_message_stops =
+            feed_message_stops(&self.rows, &self.turns, JumpFilter::AllMessages);
+        self.reply_stops = feed_message_stops(&self.rows, &self.turns, JumpFilter::AgentReplies);
+        self.cached_model = tab
+            .model
+            .clone()
+            .or_else(|| self.turns.iter().rev().find_map(|t| t.model.clone()));
+        self.cached_context = self.compute_context_usage();
     }
 
     /// Opacity (0..1) of the brief jump highlight for `row_ix`, or `0.0` when inactive.
@@ -1151,7 +1263,7 @@ impl Desk {
     /// `(current_1based, total, can_prev, can_next)` for the compact message jump pill in the
     /// stage header; returns `None` when fewer than two navigable messages exist.
     pub(crate) fn message_nav_state(&self) -> Option<(usize, usize, bool, bool)> {
-        let stops = message_stops(&self.rows, &self.turns, JumpFilter::AllMessages);
+        let stops = &self.all_message_stops;
         if stops.len() < 2 {
             return None;
         }
@@ -1159,7 +1271,7 @@ impl Desk {
         let top = self.list.logical_scroll_top();
         let pinned_bottom = top.item_ix >= count;
         let focused = self.jump_target.map(|t| t.row_ix).or(self.jump_focus);
-        let (cur, total) = current_stop_position(&stops, top.item_ix, pinned_bottom, focused)?;
+        let (cur, total) = current_stop_position(stops, top.item_ix, pinned_bottom, focused)?;
         let viewport = self.list.viewport_bounds();
         let last_offscreen = stops.last().is_some_and(|&last| {
             self.list
@@ -1167,7 +1279,7 @@ impl Desk {
                 .is_some_and(|b| b.origin.y < viewport.origin.y - px(24.))
         });
         let can_prev = pick_jump_target(
-            &stops,
+            stops,
             top.item_ix,
             f32::from(top.offset_in_item),
             pinned_bottom,
@@ -1177,7 +1289,7 @@ impl Desk {
         )
         .is_some();
         let can_next = pick_jump_target(
-            &stops,
+            stops,
             top.item_ix,
             f32::from(top.offset_in_item),
             pinned_bottom,
@@ -1200,7 +1312,10 @@ impl Desk {
         if self.view_mode(tab) != ViewMode::Feed {
             return;
         }
-        let stops = message_stops(&self.rows, &self.turns, filter);
+        let stops = match filter {
+            JumpFilter::AllMessages => &self.all_message_stops,
+            JumpFilter::AgentReplies => &self.reply_stops,
+        };
         if stops.is_empty() {
             return;
         }
@@ -1216,7 +1331,7 @@ impl Desk {
                 .is_some_and(|b| b.origin.y < viewport.origin.y - px(24.))
         });
         let Some(target_row) = pick_jump_target(
-            &stops,
+            stops,
             top.item_ix,
             f32::from(top.offset_in_item),
             pinned_bottom,
@@ -1409,17 +1524,12 @@ impl Desk {
         cx.notify();
     }
 
-    /// Drops per-item toggles after the defaults changed, and the cached row heights with them.
+    /// Drops per-item toggles after the defaults changed, and re-projects the feed list.
     pub(crate) fn reset_folds(&mut self) {
         self.expanded.clear();
         self.full_output.clear();
-        // Two splices around the top row: one over it would scroll the list to that row's start.
-        let n = self.list.item_count();
-        let top = self.list.logical_scroll_top().item_ix.min(n);
-        if top + 1 < n {
-            self.list.splice(top + 1..n, n - top - 1);
-        }
-        self.list.splice(0..top, top);
+        self.feed_layout_gen = self.feed_layout_gen.wrapping_add(1);
+        self.sync_list();
     }
 
     pub fn select_tab(&mut self, id: &str, cx: &mut Context<Self>) {
@@ -1434,10 +1544,13 @@ impl Desk {
         }
         self.sync_tab_streams();
         self.store.mark_seen(id);
-        self.expanded.clear();
-        self.full_output.clear();
+        if !self.expanded.is_empty() || !self.full_output.is_empty() {
+            self.expanded.clear();
+            self.full_output.clear();
+            self.feed_layout_gen = self.feed_layout_gen.wrapping_add(1);
+        }
         if let Some(ws) = self.store.tab(id).and_then(|t| t.workspace_id.clone()) {
-            self.open_workspaces.insert(ws);
+            self.open_workspace(ws);
         }
         let tab = self.store.tab(id).cloned();
         if let Some(tab) = &tab {
@@ -1593,7 +1706,7 @@ impl Desk {
             .iter()
             .min_by_key(|t| (self.store.priority(t), t.index))
             .map(|t| t.id.clone());
-        self.open_workspaces.insert(ws.id);
+        self.open_workspace(ws.id);
         if let Some(id) = pick {
             self.select_tab(&id, cx);
         }
@@ -3643,8 +3756,8 @@ mod tests {
         desk.update_in(cx, |d, window, cx| {
             window.focus(&d.focus, cx);
             assert_eq!(d.rows.len(), 24);
-            let all = message_stops(&d.rows, &d.turns, JumpFilter::AllMessages);
-            let replies = message_stops(&d.rows, &d.turns, JumpFilter::AgentReplies);
+            let all = feed_message_stops(&d.rows, &d.turns, JumpFilter::AllMessages);
+            let replies = feed_message_stops(&d.rows, &d.turns, JumpFilter::AgentReplies);
             assert_eq!(all.len(), 16);
             assert_eq!(replies.len(), 8);
             assert_eq!(d.message_nav_state(), Some((16, 16, true, false)));
@@ -3719,6 +3832,371 @@ mod tests {
         desk.read_with(cx, |d, _| {
             assert!(!d.is_feed_scrolled_up(), "must re-pin sticky-to-bottom");
             assert_eq!(d.message_nav_state(), Some((16, 16, true, false)));
+        });
+    }
+
+    #[gpui::test]
+    fn large_monolithic_claude_turn_virtualizes_rows_keeps_rail_cached_and_preserves_ux(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{point, size};
+        use hrn_desk_core::protocol::DiffState;
+
+        let (desk, cx) = mock_desk(cx);
+        cx.simulate_resize(size(px(1480.), px(920.)));
+        cx.refresh().unwrap();
+
+        // Build a synthetic session matching the pathology of long Claude Code sessions:
+        // 36 tabs in the fleet + a single turn whose events all carry `step_id: None`,
+        // containing 160 tool calls (multi-line commands, a 450-line output, 26KB single-line
+        // Read outputs), 30 assistant markdown messages (including a 24-block message),
+        // 10 thinking blocks (including a 3.5KB multi-paragraph reasoning block), and a 500-line diff.
+        let mut seq = 1u64;
+        let mut push = |events: &mut Vec<TabEventEnvelope>, event: TabEvent| {
+            events.push(TabEventEnvelope {
+                tab_id: "tab_large".into(),
+                seq,
+                generation: 1,
+                timestamp_ms: 1_700_000_000_000 + seq * 10,
+                turn_id: Some("turn_big".into()),
+                step_id: None,
+                sub_id: None,
+                event,
+            });
+            seq += 1;
+        };
+        let mut events = Vec::new();
+        push(
+            &mut events,
+            TabEvent::TurnStart {
+                turn_id: "turn_big".into(),
+                user_text: "Refactor the UI and verify every case".into(),
+                client_msg_id: None,
+            },
+        );
+        for round in 0..30 {
+            if round % 3 == 0 {
+                let thinking = if round == 0 {
+                    (0..14)
+                        .map(|p| {
+                            format!(
+                                "Reasoning paragraph {p}: checking layout virtualization, scroll \
+                                 stability, selection keys, and cache hit rates across the chat."
+                            )
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n\n")
+                } else {
+                    format!("Checking round {round} plan before running tools.")
+                };
+                push(
+                    &mut events,
+                    TabEvent::ThinkingDelta {
+                        delta: thinking,
+                        block_id: Some(format!("th_{round}")),
+                    },
+                );
+            }
+            for t in 0..5 {
+                let idx = round * 5 + t;
+                let call_id = format!("call_{idx}");
+                let (name, args, output) = if idx == 10 {
+                    let out = (0..450)
+                        .map(|l| format!("test_case_{l:03} ... ok"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (
+                        "Bash",
+                        serde_json::json!({ "command": "cargo test --workspace" }).to_string(),
+                        out,
+                    )
+                } else if idx == 145 || idx == 147 {
+                    (
+                        "Read",
+                        serde_json::json!({ "file_path": "/tmp/minified.js" }).to_string(),
+                        "x".repeat(26_000),
+                    )
+                } else {
+                    let cmd = (0..18)
+                        .map(|l| format!("echo round_{round}_tool_{t}_line_{l}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    (
+                        "Bash",
+                        serde_json::json!({ "command": cmd }).to_string(),
+                        format!("line 1 of {idx}\nline 2 of {idx}\nline 3 of {idx}"),
+                    )
+                };
+                push(
+                    &mut events,
+                    TabEvent::ToolStart {
+                        call_id: call_id.clone(),
+                        name: name.into(),
+                        arguments: args,
+                    },
+                );
+                push(
+                    &mut events,
+                    TabEvent::ToolDone {
+                        call_id,
+                        name: name.into(),
+                        output,
+                        is_error: false,
+                        duration_ms: Some(25),
+                        exit_code: Some(0),
+                        artifact: None,
+                    },
+                );
+            }
+            if round == 25 {
+                let mut diff_body =
+                    String::from("--- a/src/ui.rs\n+++ b/src/ui.rs\n@@ -1,500 +1,500 @@\n");
+                for l in 0..500 {
+                    diff_body.push_str(&format!("+let line_{l} = {l};\n"));
+                }
+                push(
+                    &mut events,
+                    TabEvent::FileDiff {
+                        call_id: "diff_big".into(),
+                        path: "src/ui.rs".into(),
+                        unified_diff: diff_body,
+                        state: DiffState::Applied,
+                        artifact: None,
+                        added: Some(500),
+                        removed: Some(0),
+                    },
+                );
+            }
+            let msg = if round == 29 {
+                (0..24)
+                    .map(|p| format!("Final summary block {p} with `inline_code_{p}`."))
+                    .collect::<Vec<_>>()
+                    .join("\n\n")
+            } else {
+                format!("Completed round {round} cleanly.")
+            };
+            push(
+                &mut events,
+                TabEvent::AssistantMessage {
+                    text: msg,
+                    thinking: None,
+                },
+            );
+        }
+        push(
+            &mut events,
+            TabEvent::TurnDone {
+                turn_id: "turn_big".into(),
+                model: Some("claude-opus-4-6".into()),
+                text: String::new(),
+                usage: None,
+                context_window: Some(200_000),
+                context_used: Some(80_000),
+            },
+        );
+
+        desk.update(cx, |d, cx| {
+            let template = d.store.tabs[0].clone();
+            let mut tabs = d.store.tabs.clone();
+            while tabs.len() < 36 {
+                let i = tabs.len();
+                tabs.push(TabDto {
+                    id: if i == 35 {
+                        "tab_large".into()
+                    } else {
+                        format!("fleet_tab_{i}")
+                    },
+                    title: if i == 35 {
+                        "Large Claude Session".into()
+                    } else {
+                        format!("Worker Tab {i}")
+                    },
+                    index: i,
+                    ..template.clone()
+                });
+            }
+            let ws = d.store.workspaces.clone();
+            d.store.set_snapshot(ws, tabs);
+            d.store.apply_tab_events("tab_large", &events);
+            d.select_tab("tab_large", cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        // One non-refreshing draw settles initial fleet_scroll bounds inside RailKey.
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+
+        // 1. Virtualization: single `step_id: None` turn projects into 200+ bounded rows instead
+        //    of 2 monolithic rows.
+        let rows_initial = desk.read_with(cx, |d, _| {
+            assert_eq!(d.turns.len(), 1);
+            assert_eq!(d.turns[0].steps.len(), 1);
+            d.rows.len()
+        });
+        assert!(
+            rows_initial > 200,
+            "expected fine-grained virtualized rows, got {rows_initial}"
+        );
+
+        // 2. Cached rail isolation & bounded row heights: scrolling the feed for 40 frames must
+        //    not re-render RailPanel, and every visible measured row must stay bounded in height.
+        desk.update(cx, |d, cx| {
+            let max_no_pad = f32::from(d.list.max_offset_for_scrollbar().y).max(0.0);
+            let next_y = (max_no_pad + d.last_feed_inset - 40.0).max(0.0);
+            d.list.set_offset_from_scrollbar(point(px(0.), px(-next_y)));
+            cx.notify();
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let rail_before = desk.read_with(cx, |d, cx| d.rail_panel.read(cx).render_count);
+        let top_before = desk.read_with(cx, |d, _| d.list.logical_scroll_top().item_ix);
+        let mut visible_max_h = 0.0f32;
+        for _ in 0..40 {
+            desk.update(cx, |d, cx| {
+                d.list.scroll_by(px(-120.));
+                cx.notify();
+            });
+            cx.update(|window, cx| {
+                window.draw(cx).clear(cx);
+            });
+            desk.read_with(cx, |d, _| {
+                let lo = d.list.logical_scroll_top().item_ix;
+                for ix in lo..(lo + 16).min(d.rows.len()) {
+                    if let Some(b) = d.list.bounds_for_item(ix) {
+                        visible_max_h = visible_max_h.max(f32::from(b.size.height));
+                    }
+                }
+            });
+        }
+        let (rail_after, top_after) = desk.read_with(cx, |d, cx| {
+            (
+                d.rail_panel.read(cx).render_count,
+                d.list.logical_scroll_top().item_ix,
+            )
+        });
+        assert!(
+            visible_max_h > 0.0 && visible_max_h < 1200.0,
+            "every visible row must stay bounded, got {visible_max_h}px"
+        );
+        assert_eq!(
+            rail_after, rail_before,
+            "feed scrolling must replay cached RailPanel without re-rendering"
+        );
+        assert!(
+            top_after < top_before,
+            "expected scroll to advance upward across rows ({top_before} -> {top_after})"
+        );
+
+        // 3. Streaming text deltas that do not change inbox/approvals must also keep RailPanel cached.
+        desk.update(cx, |d, cx| {
+            d.on_core(
+                CoreMsg::TabEvents {
+                    tab_id: "tab_large".into(),
+                    stream: 0,
+                    events: vec![TabEventEnvelope {
+                        tab_id: "tab_large".into(),
+                        seq: seq + 1,
+                        generation: 1,
+                        timestamp_ms: 1_700_000_999_000,
+                        turn_id: Some("turn_big".into()),
+                        step_id: None,
+                        sub_id: None,
+                        event: TabEvent::TextDelta {
+                            delta: " streaming suffix".into(),
+                            block_id: Some("stream_tail".into()),
+                        },
+                    }],
+                },
+                cx,
+            );
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        let rail_after_stream = desk.read_with(cx, |d, cx| d.rail_panel.read(cx).render_count);
+        assert_eq!(
+            rail_after_stream, rail_after,
+            "streaming text deltas must not invalidate RailPanel cache"
+        );
+
+        // 4. Message navigation sees every assistant message inside the single `step_id: None` turn.
+        desk.update(cx, |d, cx| {
+            d.jump_to_latest(cx);
+        });
+        cx.update(|window, cx| {
+            window.draw(cx).clear(cx);
+        });
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.all_message_stops.len(), 32); // 1 prompt + 30 replies + 1 streamed tail
+            assert_eq!(d.reply_stops.len(), 31);
+        });
+        desk.update(cx, |d, cx| {
+            d.jump_message(JumpFilter::AgentReplies, JumpDir::Prev, cx);
+        });
+        desk.read_with(cx, |d, _| {
+            assert!(
+                d.jump_focus.is_some(),
+                "Prev jump must focus an individual assistant message stop"
+            );
+        });
+
+        // 5. Expanding a 450-line tool output and a 500-line diff splits them into chunked rows.
+        let (tool_item_ix, diff_item_ix) = desk.read_with(cx, |d, _| {
+            let items = &d.turns[0].steps[0].items;
+            let tool_ix = items
+                .iter()
+                .position(|i| matches!(i, hrn_desk_core::store::Item::Tool(t) if t.call_id == "call_10"))
+                .expect("450-line tool present");
+            let diff_ix = items
+                .iter()
+                .position(|i| matches!(i, hrn_desk_core::store::Item::Diff { path, .. } if path == "src/ui.rs"))
+                .expect("500-line diff present");
+            (tool_ix, diff_ix)
+        });
+        let rows_before_expand = desk.read_with(cx, |d, _| d.rows.len());
+        desk.update(cx, |d, cx| {
+            d.full_output.insert((0, 0, tool_item_ix));
+            d.expanded.insert((0, 0, diff_item_ix));
+            d.on_feed_layout_changed(cx);
+        });
+        let rows_after_expand = desk.read_with(cx, |d, _| d.rows.len());
+        assert!(
+            rows_after_expand > rows_before_expand + 30,
+            "expanding 450-line tool + 500-line diff must emit virtualized chunk rows ({rows_before_expand} -> {rows_after_expand})"
+        );
+
+        // 6. Ctrl+E (`fold_all`) collapses tool groups & thinking blocks cleanly and restores them.
+        desk.update(cx, |d, cx| d.fold_all(cx));
+        let rows_folded = desk.read_with(cx, |d, _| d.rows.len());
+        assert!(
+            rows_folded < rows_initial / 2,
+            "Ctrl+E fold_all must collapse tool cards & thinking chunks ({rows_initial} -> {rows_folded})"
+        );
+        desk.update(cx, |d, cx| d.fold_all(cx));
+        let rows_unfolded = desk.read_with(cx, |d, _| d.rows.len());
+        assert!(rows_unfolded >= rows_initial);
+
+        // 7. Selection segments cover every chunk of the 24-block message and 3.5KB thinking block.
+        desk.read_with(cx, |d, _| {
+            let segs = d.turn_segments(0);
+            assert!(
+                segs.iter()
+                    .any(|s| s.text.contains("Reasoning paragraph 0"))
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s.text.contains("Reasoning paragraph 13"))
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s.text.contains("Final summary block 0"))
+            );
+            assert!(
+                segs.iter()
+                    .any(|s| s.text.contains("Final summary block 23"))
+            );
         });
     }
 }

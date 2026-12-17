@@ -1,11 +1,13 @@
 //! Layout of the desk: titlebar, rail (Inbox + fleet), focus stage and the floating glass
 //! layers (composer, approval tray, palette, toast).
 
+use std::sync::Arc;
+
 use gpui::prelude::*;
 use gpui::{
     AnyElement, ClickEvent, Context, Decorations, Div, Focusable, FontWeight, MouseButton,
-    MouseDownEvent, Render, SharedString, Stateful, Window, WindowControlArea, canvas, div, list,
-    px, svg,
+    MouseDownEvent, Render, ScrollHandle, SharedString, Stateful, StyleRefinement, WeakEntity,
+    Window, WindowControlArea, canvas, div, list, px, svg,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
@@ -360,61 +362,172 @@ impl Desk {
                 )
             })
     }
+}
 
-    /// Status dot: breathing while working, a ring when blocked, tinted on error.
-    fn status_dot(&self, tab: &TabDto, priority: Priority) -> Div {
-        let dot = div().size(px(6.)).rounded_full().flex_shrink_0();
-        match (tab.status, priority) {
-            (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => {
-                dot.size(px(7.)).border_1().border_color(ink(W1))
-            }
-            (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(fail(0.9)),
-            (TabStatus::Working, _) => dot.bg(tone(0.88)),
-            (TabStatus::Starting, _) => dot.bg(tone(0.5)),
-            (_, Priority::Done) => dot.bg(tone(0.55)),
-            (TabStatus::Idle, _) => dot.bg(tone(0.2)),
-            _ => dot.border_1().border_color(tone(0.16)),
+/// Status dot: breathing while working, a ring when blocked, tinted on error.
+fn status_dot_for(status: TabStatus, priority: Priority) -> Div {
+    let dot = div().size(px(6.)).rounded_full().flex_shrink_0();
+    match (status, priority) {
+        (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => {
+            dot.size(px(7.)).border_1().border_color(ink(W1))
+        }
+        (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(fail(0.9)),
+        (TabStatus::Working, _) => dot.bg(tone(0.88)),
+        (TabStatus::Starting, _) => dot.bg(tone(0.5)),
+        (_, Priority::Done) => dot.bg(tone(0.55)),
+        (TabStatus::Idle, _) => dot.bg(tone(0.2)),
+        _ => dot.border_1().border_color(tone(0.16)),
+    }
+}
+
+/// Equality key deciding when the cached sidebar rail must be rebuilt.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct RailKey {
+    initialized: bool,
+    rail_revision: u64,
+    selected: Option<String>,
+    open_workspaces_gen: u64,
+    settings_open: bool,
+    theme_dark: bool,
+    fleet_viewport_bits: u32,
+    fleet_max_offset_bits: u32,
+    fleet_offset_bits: u32,
+}
+
+impl RailKey {
+    #[allow(clippy::too_many_arguments)]
+    fn matches(
+        &self,
+        rail_revision: u64,
+        selected: Option<&str>,
+        open_workspaces_gen: u64,
+        settings_open: bool,
+        theme_dark: bool,
+        fleet_viewport_bits: u32,
+        fleet_max_offset_bits: u32,
+        fleet_offset_bits: u32,
+    ) -> bool {
+        self.initialized
+            && self.rail_revision == rail_revision
+            && self.selected.as_deref() == selected
+            && self.open_workspaces_gen == open_workspaces_gen
+            && self.settings_open == settings_open
+            && self.theme_dark == theme_dark
+            && self.fleet_viewport_bits == fleet_viewport_bits
+            && self.fleet_max_offset_bits == fleet_max_offset_bits
+            && self.fleet_offset_bits == fleet_offset_bits
+    }
+}
+
+#[derive(Clone)]
+struct RailTabRow {
+    tab_id: String,
+    title: String,
+    badge: &'static str,
+    status: TabStatus,
+    priority: Priority,
+    lead: bool,
+    active: bool,
+    selected: bool,
+    depth: u8,
+}
+
+impl RailTabRow {
+    fn from_tab(tab: &TabDto, depth: u8, selected: bool, priority: Priority) -> Self {
+        Self {
+            tab_id: tab.id.clone(),
+            title: tab.title.clone(),
+            badge: tab.driver.badge(),
+            status: tab.status,
+            priority,
+            lead: matches!(
+                tab.effective_role(),
+                TabRole::Director | TabRole::Subdirector
+            ),
+            active: is_active(tab),
+            selected,
+            depth,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct RailFleetGroup {
+    director_group: bool,
+    ws_id: Option<String>,
+    name: String,
+    branch: String,
+    open: bool,
+    total_tabs: usize,
+    active_count: usize,
+    blocked: bool,
+    failed: bool,
+    tabs: Vec<RailTabRow>,
+}
+
+#[derive(Clone, Default)]
+struct RailSnapshot {
+    inbox_total: usize,
+    inbox: [(&'static str, Vec<RailTabRow>); 3],
+    fleet: Vec<RailFleetGroup>,
+    settings_open: bool,
+}
+
+/// Cached sidebar view (Inbox + Fleet + Settings entry). Renders exclusively from its
+/// immutable snapshot so feed scrolling and streaming tokens replay the cached GPUI
+/// prepaint/paint slices without rebuilding or re-laying out dozens of tab rows.
+pub(crate) struct RailPanel {
+    desk: WeakEntity<Desk>,
+    fleet_scroll: ScrollHandle,
+    snapshot: Arc<RailSnapshot>,
+    #[cfg(test)]
+    pub(crate) render_count: u64,
+}
+
+impl RailPanel {
+    pub(crate) fn new(desk: WeakEntity<Desk>, fleet_scroll: ScrollHandle) -> Self {
+        Self {
+            desk,
+            fleet_scroll,
+            snapshot: Arc::default(),
+            #[cfg(test)]
+            render_count: 0,
         }
     }
 
-    fn tab_row(
-        &self,
-        tab: &TabDto,
-        depth: u8,
-        id: SharedString,
-        cx: &mut Context<Self>,
-    ) -> Stateful<Div> {
-        let selected = self.selected.as_deref() == Some(tab.id.as_str());
-        let priority = self.store.priority(tab);
-        let lead = matches!(
-            tab.effective_role(),
-            TabRole::Director | TabRole::Subdirector
-        );
-        let state = match (tab.status, priority) {
+    fn set_snapshot(&mut self, snapshot: Arc<RailSnapshot>) {
+        self.snapshot = snapshot;
+    }
+
+    fn tab_row(&self, row: &RailTabRow, id: SharedString) -> Stateful<Div> {
+        let selected = row.selected;
+        let state = match (row.status, row.priority) {
             (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => Some(("needs you", ink(W1))),
             (TabStatus::Error, _) => Some(("error", fail(0.95))),
             (TabStatus::Working, _) => Some(("working", ink(W3))),
             _ => None,
         };
-        let tab_id = tab.id.clone();
-        let menu_id = tab.id.clone();
-        let more_id = tab.id.clone();
+        let tab_id = row.tab_id.clone();
+        let menu_id = row.tab_id.clone();
+        let more_id = row.tab_id.clone();
+        let desk_right = self.desk.clone();
+        let desk_click = self.desk.clone();
+        let desk_more = self.desk.clone();
         let group: SharedString = format!("row-{id}").into();
         div()
             .id(id.clone())
             .group(group.clone())
-            .on_mouse_down(
-                MouseButton::Right,
-                cx.listener(move |desk, e: &MouseDownEvent, window, cx| {
+            .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, window, cx| {
+                let _ = desk_right.update(cx, |desk, cx| {
                     desk.open_menu(MenuTarget::Tab(menu_id.clone()), e.position, window, cx);
-                }),
-            )
+                });
+            })
             .w_full()
             .flex()
             .items_center()
             .gap(px(9.))
             .h(px(28.))
-            .pl(px(10. + f32::from(depth) * 14.))
+            .pl(px(10. + f32::from(row.depth) * 14.))
             .pr(px(8.))
             .rounded(px(8.))
             .border_1()
@@ -422,16 +535,18 @@ impl Desk {
             .when(selected, |d| d.bg(tone(0.065)))
             .when(!selected, |d| d.hover(|d| d.bg(tone(0.035))))
             .cursor_pointer()
-            .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                desk.settings = None;
-                desk.select_tab(&tab_id, cx);
-            }))
+            .on_click(move |_: &ClickEvent, _, cx| {
+                let _ = desk_click.update(cx, |desk, cx| {
+                    desk.settings = None;
+                    desk.select_tab(&tab_id, cx);
+                });
+            })
             .child(
                 div()
                     .w(px(8.))
                     .flex()
                     .justify_center()
-                    .child(self.status_dot(tab, priority)),
+                    .child(status_dot_for(row.status, row.priority)),
             )
             .child(
                 div()
@@ -439,15 +554,15 @@ impl Desk {
                     .min_w(px(0.))
                     .truncate()
                     .text_size(px(13.))
-                    .when(lead, |d| d.font_weight(FontWeight::MEDIUM))
+                    .when(row.lead, |d| d.font_weight(FontWeight::MEDIUM))
                     .text_color(ink(if selected {
                         W1
-                    } else if is_active(tab) {
+                    } else if row.active {
                         W2
                     } else {
                         W3
                     }))
-                    .child(tab.title.clone()),
+                    .child(row.title.clone()),
             )
             .when_some(state, |d, (word, color)| {
                 d.child(
@@ -473,7 +588,7 @@ impl Desk {
                             .text_size(px(9.5))
                             .text_color(ink(if selected { W4 } else { W5 }))
                             .group_hover(group.clone(), |s| s.opacity(0.))
-                            .child(tab.driver.badge()),
+                            .child(row.badge),
                     )
                     .child(
                         icon_button(format!("{id}-more"), GLYPH_MORE)
@@ -482,290 +597,23 @@ impl Desk {
                             .right(px(-4.))
                             .opacity(0.)
                             .group_hover(group, |s| s.opacity(1.))
-                            .on_click(cx.listener(move |desk, e: &ClickEvent, window, cx| {
+                            .on_click(move |e: &ClickEvent, window, cx| {
                                 cx.stop_propagation();
-                                desk.open_menu(
-                                    MenuTarget::Tab(more_id.clone()),
-                                    below(e.position()),
-                                    window,
-                                    cx,
-                                );
-                            })),
+                                let _ = desk_more.update(cx, |desk, cx| {
+                                    desk.open_menu(
+                                        MenuTarget::Tab(more_id.clone()),
+                                        below(e.position()),
+                                        window,
+                                        cx,
+                                    );
+                                });
+                            }),
                     ),
             )
-    }
-
-    fn rail(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let inbox = self.store.inbox();
-        let labels = ["Waiting for you", "Errors", "Done"];
-        let inbox_total: usize = inbox.iter().map(|(_, tabs)| tabs.len()).sum();
-        let mut inbox_el = div().flex().flex_col().gap(px(1.)).child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(8.))
-                .px(px(10.))
-                .h(px(22.))
-                .child(section_label("Inbox"))
-                .when(inbox_total > 0, |d| {
-                    d.child(mono(10., W3).child(inbox_total.to_string()))
-                }),
-        );
-        for (bucket, ((_, tabs), label)) in inbox.iter().zip(labels).enumerate() {
-            if tabs.is_empty() {
-                continue;
-            }
-            inbox_el = inbox_el.child(
-                div()
-                    .px(px(10.))
-                    .pt(px(6.))
-                    .pb(px(2.))
-                    .text_size(px(11.))
-                    .text_color(ink(W4))
-                    .child(label),
-            );
-            for (i, tab) in tabs.iter().take(6).enumerate() {
-                inbox_el =
-                    inbox_el.child(self.tab_row(tab, 0, format!("inbox-{bucket}-{i}").into(), cx));
-            }
-        }
-        if inbox_total == 0 {
-            inbox_el = inbox_el.child(
-                div()
-                    .px(px(10.))
-                    .h(px(24.))
-                    .flex()
-                    .items_center()
-                    .text_size(px(12.))
-                    .text_color(ink(W5))
-                    .child("All clear"),
-            );
-        }
-
-        let mut fleet = div().flex().flex_col().gap(px(1.));
-        for (gi, group) in self.store.fleet().into_iter().enumerate() {
-            let director_group =
-                group.workspace.is_none() && gi == 0 && group.tabs.iter().all(|t| t.depth == 0);
-            let tabs: Vec<&TabDto> = group
-                .tabs
-                .iter()
-                .filter_map(|t| self.store.tab(&t.tab_id))
-                .collect();
-            if director_group {
-                for (ti, tab) in tabs.iter().enumerate() {
-                    fleet =
-                        fleet.child(self.tab_row(tab, 0, format!("fleet-{gi}-{ti}").into(), cx));
-                }
-                continue;
-            }
-            let (name, branch, ws_id) = match &group.workspace {
-                Some(ws) => (
-                    ws.name.clone(),
-                    ws.git_branch.clone().unwrap_or_default(),
-                    Some(ws.id.clone()),
-                ),
-                None => ("Unassigned".into(), String::new(), None),
-            };
-            let open = ws_id
-                .as_ref()
-                .is_none_or(|id| self.open_workspaces.contains(id));
-            let active: Vec<&&TabDto> = tabs.iter().filter(|t| is_active(t)).collect();
-            let blocked = active.iter().any(|t| {
-                t.status == TabStatus::WaitingInput || self.store.priority(t) == Priority::Waiting
-            });
-            let failed = active.iter().any(|t| t.status == TabStatus::Error);
-            let indicator = if active.is_empty() {
-                mono(10., W5)
-                    .child(tabs.len().to_string())
-                    .into_any_element()
-            } else {
-                let dot = div().size(px(6.)).rounded_full();
-                let dot = if blocked {
-                    dot.border_1().border_color(ink(W1))
-                } else if failed {
-                    dot.bg(fail(0.9))
-                } else {
-                    dot.bg(tone(0.88))
-                };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .child(dot)
-                    .child(mono(10., W2).child(active.len().to_string()))
-                    .into_any_element()
-            };
-            let toggle_id = ws_id.clone();
-            let hover_group: SharedString = format!("ws-{gi}").into();
-            let actions =
-                ws_id.clone().map(|id| {
-                    let (add_id, more_id) = (id.clone(), id);
-                    div()
-                        .absolute()
-                        .right(px(-4.))
-                        .top_0()
-                        .flex()
-                        .opacity(0.)
-                        .group_hover(hover_group.clone(), |s| s.opacity(1.))
-                        .child(icon_button(format!("ws-{gi}-add"), GLYPH_ADD).on_click(
-                            cx.listener(move |desk, _: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                desk.run_control(
-                                    Control::NewTab {
-                                        workspace_id: Some(add_id.clone()),
-                                    },
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                        .child(icon_button(format!("ws-{gi}-more"), GLYPH_MORE).on_click(
-                            cx.listener(move |desk, e: &ClickEvent, window, cx| {
-                                cx.stop_propagation();
-                                desk.open_menu(
-                                    MenuTarget::Workspace(more_id.clone()),
-                                    below(e.position()),
-                                    window,
-                                    cx,
-                                );
-                            }),
-                        ))
-                });
-            let right_click_id = ws_id.clone();
-            fleet = fleet.child(
-                div()
-                    .id(hover_group.clone())
-                    .group(hover_group.clone())
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |desk, e: &MouseDownEvent, window, cx| {
-                            if let Some(id) = &right_click_id {
-                                desk.open_menu(
-                                    MenuTarget::Workspace(id.clone()),
-                                    e.position,
-                                    window,
-                                    cx,
-                                );
-                            }
-                        }),
-                    )
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(30.))
-                    .px(px(10.))
-                    .mt(px(8.))
-                    .rounded(px(8.))
-                    .hover(|d| d.bg(tone(0.035)))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                        if let Some(id) = &toggle_id
-                            && !desk.open_workspaces.remove(id)
-                        {
-                            desk.open_workspaces.insert(id.clone());
-                        }
-                        cx.notify();
-                    }))
-                    .child(
-                        crate::icons::glyph(if open { "\u{E70D}" } else { "\u{E76C}" }, 7.5)
-                            .w(px(10.))
-                            .text_color(ink(W5)),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .max_w(px(150.))
-                            .truncate()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ink(W2))
-                            .child(name),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .truncate()
-                            .font_family(mono_family())
-                            .text_size(px(10.))
-                            .text_color(ink(W5))
-                            .child(branch),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .relative()
-                            .h(px(22.))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div()
-                                    .when(actions.is_some(), |d| {
-                                        d.group_hover(hover_group.clone(), |s| s.opacity(0.))
-                                    })
-                                    .child(indicator),
-                            )
-                            .children(actions),
-                    ),
-            );
-            if open {
-                for (ti, (tab, ft)) in tabs.iter().zip(&group.tabs).enumerate() {
-                    fleet = fleet.child(self.tab_row(
-                        tab,
-                        ft.depth.min(2),
-                        format!("fleet-{gi}-{ti}").into(),
-                        cx,
-                    ));
-                }
-            }
-        }
-
-        div()
-            .w(px(RAIL_WIDTH))
-            .h_full()
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .gap(px(14.))
-            .px(px(8.))
-            .pt(px(4.))
-            .pb(px(10.))
-            .bg(rail_fill())
-            .border_r_1()
-            .border_color(tone(0.055))
-            .child(inbox_el)
-            .child(div().mx(px(10.)).h(px(1.)).bg(tone(0.05)))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .relative()
-                    .child(self.fleet_list(fleet, cx))
-                    .children(self.fleet_thumb())
-                    .child(crate::scroll::scroll_wheel_layer({
-                        let view = cx.entity().downgrade();
-                        move |event, _, cx| {
-                            view.update(cx, |desk, cx| {
-                                let handled = crate::scroll::handle_wheel_event(
-                                    &mut desk.fleet_smooth,
-                                    event,
-                                    std::time::Instant::now(),
-                                );
-                                if handled {
-                                    cx.notify();
-                                }
-                                handled
-                            })
-                            .unwrap_or(false)
-                        }
-                    })),
-            )
-            .child(self.settings_entry())
     }
 
     fn settings_entry(&self) -> impl IntoElement {
-        let open = self.settings.is_some();
+        let open = self.snapshot.settings_open;
         div()
             .id("rail-settings")
             .flex_shrink_0()
@@ -789,7 +637,9 @@ impl Desk {
             .child(mono(10., W5).child("Ctrl+,"))
     }
 
-    fn fleet_list(&self, fleet: Div, cx: &mut Context<Self>) -> impl IntoElement {
+    fn fleet_list(&self, fleet: Div) -> impl IntoElement {
+        let desk_add = self.desk.clone();
+        let desk_more = self.desk.clone();
         div()
             .id("fleet")
             .size_full()
@@ -806,16 +656,20 @@ impl Desk {
                     .items_center()
                     .child(section_label("Fleet"))
                     .child(div().flex_1())
-                    .child(icon_button("fleet-new-ws", GLYPH_ADD).on_click(cx.listener(
-                        |desk, _: &ClickEvent, window, cx| {
-                            desk.run_control(Control::NewWorkspace, window, cx);
+                    .child(icon_button("fleet-new-ws", GLYPH_ADD).on_click(
+                        move |_: &ClickEvent, window, cx| {
+                            let _ = desk_add.update(cx, |desk, cx| {
+                                desk.run_control(Control::NewWorkspace, window, cx);
+                            });
                         },
-                    )))
-                    .child(icon_button("fleet-more", GLYPH_MORE).on_click(cx.listener(
-                        |desk, e: &ClickEvent, window, cx| {
-                            desk.open_menu(MenuTarget::Fleet, below(e.position()), window, cx);
+                    ))
+                    .child(icon_button("fleet-more", GLYPH_MORE).on_click(
+                        move |e: &ClickEvent, window, cx| {
+                            let _ = desk_more.update(cx, |desk, cx| {
+                                desk.open_menu(MenuTarget::Fleet, below(e.position()), window, cx);
+                            });
                         },
-                    ))),
+                    )),
             )
             // Without this the column squeezes its children once it overflows.
             .child(fleet.flex_shrink_0())
@@ -839,6 +693,396 @@ impl Desk {
                 .rounded_full()
                 .bg(tone(0.16)),
         )
+    }
+}
+
+impl Render for RailPanel {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(test)]
+        {
+            self.render_count += 1;
+        }
+        let snap = &self.snapshot;
+        let mut inbox_el = div().flex().flex_col().gap(px(1.)).child(
+            div()
+                .flex()
+                .items_center()
+                .gap(px(8.))
+                .px(px(10.))
+                .h(px(22.))
+                .child(section_label("Inbox"))
+                .when(snap.inbox_total > 0, |d| {
+                    d.child(mono(10., W3).child(snap.inbox_total.to_string()))
+                }),
+        );
+        for (bucket, (label, rows)) in snap.inbox.iter().enumerate() {
+            if rows.is_empty() {
+                continue;
+            }
+            inbox_el = inbox_el.child(
+                div()
+                    .px(px(10.))
+                    .pt(px(6.))
+                    .pb(px(2.))
+                    .text_size(px(11.))
+                    .text_color(ink(W4))
+                    .child(*label),
+            );
+            for (i, row) in rows.iter().enumerate() {
+                inbox_el = inbox_el.child(self.tab_row(row, format!("inbox-{bucket}-{i}").into()));
+            }
+        }
+        if snap.inbox_total == 0 {
+            inbox_el = inbox_el.child(
+                div()
+                    .px(px(10.))
+                    .h(px(24.))
+                    .flex()
+                    .items_center()
+                    .text_size(px(12.))
+                    .text_color(ink(W5))
+                    .child("All clear"),
+            );
+        }
+
+        let mut fleet = div().flex().flex_col().gap(px(1.));
+        for (gi, group) in snap.fleet.iter().enumerate() {
+            if group.director_group {
+                for (ti, row) in group.tabs.iter().enumerate() {
+                    fleet = fleet.child(self.tab_row(row, format!("fleet-{gi}-{ti}").into()));
+                }
+                continue;
+            }
+            let indicator = if group.active_count == 0 {
+                mono(10., W5)
+                    .child(group.total_tabs.to_string())
+                    .into_any_element()
+            } else {
+                let dot = div().size(px(6.)).rounded_full();
+                let dot = if group.blocked {
+                    dot.border_1().border_color(ink(W1))
+                } else if group.failed {
+                    dot.bg(fail(0.9))
+                } else {
+                    dot.bg(tone(0.88))
+                };
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(dot)
+                    .child(mono(10., W2).child(group.active_count.to_string()))
+                    .into_any_element()
+            };
+            let hover_group: SharedString = format!("ws-{gi}").into();
+            let actions = group.ws_id.clone().map(|id| {
+                let (add_id, more_id) = (id.clone(), id);
+                let desk_add = self.desk.clone();
+                let desk_more = self.desk.clone();
+                div()
+                    .absolute()
+                    .right(px(-4.))
+                    .top_0()
+                    .flex()
+                    .opacity(0.)
+                    .group_hover(hover_group.clone(), |s| s.opacity(1.))
+                    .child(icon_button(format!("ws-{gi}-add"), GLYPH_ADD).on_click(
+                        move |_: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            let _ = desk_add.update(cx, |desk, cx| {
+                                desk.run_control(
+                                    Control::NewTab {
+                                        workspace_id: Some(add_id.clone()),
+                                    },
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ))
+                    .child(icon_button(format!("ws-{gi}-more"), GLYPH_MORE).on_click(
+                        move |e: &ClickEvent, window, cx| {
+                            cx.stop_propagation();
+                            let _ = desk_more.update(cx, |desk, cx| {
+                                desk.open_menu(
+                                    MenuTarget::Workspace(more_id.clone()),
+                                    below(e.position()),
+                                    window,
+                                    cx,
+                                );
+                            });
+                        },
+                    ))
+            });
+            let right_click_id = group.ws_id.clone();
+            let toggle_id = group.ws_id.clone();
+            let desk_right = self.desk.clone();
+            let desk_toggle = self.desk.clone();
+            fleet = fleet.child(
+                div()
+                    .id(hover_group.clone())
+                    .group(hover_group.clone())
+                    .on_mouse_down(MouseButton::Right, move |e: &MouseDownEvent, window, cx| {
+                        if let Some(id) = &right_click_id {
+                            let _ = desk_right.update(cx, |desk, cx| {
+                                desk.open_menu(
+                                    MenuTarget::Workspace(id.clone()),
+                                    e.position,
+                                    window,
+                                    cx,
+                                );
+                            });
+                        }
+                    })
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .h(px(30.))
+                    .px(px(10.))
+                    .mt(px(8.))
+                    .rounded(px(8.))
+                    .hover(|d| d.bg(tone(0.035)))
+                    .cursor_pointer()
+                    .on_click(move |_: &ClickEvent, _, cx| {
+                        if let Some(id) = &toggle_id {
+                            let _ = desk_toggle.update(cx, |desk, cx| {
+                                desk.toggle_workspace(id);
+                                cx.notify();
+                            });
+                        }
+                    })
+                    .child(
+                        crate::icons::glyph(if group.open { "\u{E70D}" } else { "\u{E76C}" }, 7.5)
+                            .w(px(10.))
+                            .text_color(ink(W5)),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .max_w(px(150.))
+                            .truncate()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(ink(W2))
+                            .child(group.name.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .font_family(mono_family())
+                            .text_size(px(10.))
+                            .text_color(ink(W5))
+                            .child(group.branch.clone()),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .relative()
+                            .h(px(22.))
+                            .flex()
+                            .items_center()
+                            .child(
+                                div()
+                                    .when(actions.is_some(), |d| {
+                                        d.group_hover(hover_group.clone(), |s| s.opacity(0.))
+                                    })
+                                    .child(indicator),
+                            )
+                            .children(actions),
+                    ),
+            );
+            if group.open {
+                for (ti, row) in group.tabs.iter().enumerate() {
+                    fleet = fleet.child(self.tab_row(row, format!("fleet-{gi}-{ti}").into()));
+                }
+            }
+        }
+
+        let desk_wheel = self.desk.clone();
+        div()
+            .w(px(RAIL_WIDTH))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(14.))
+            .px(px(8.))
+            .pt(px(4.))
+            .pb(px(10.))
+            .bg(rail_fill())
+            .border_r_1()
+            .border_color(tone(0.055))
+            .child(inbox_el)
+            .child(div().mx(px(10.)).h(px(1.)).bg(tone(0.05)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h(px(0.))
+                    .relative()
+                    .child(self.fleet_list(fleet))
+                    .children(self.fleet_thumb())
+                    .child(crate::scroll::scroll_wheel_layer(move |event, _, cx| {
+                        desk_wheel
+                            .update(cx, |desk, cx| {
+                                let handled = crate::scroll::handle_wheel_event(
+                                    &mut desk.fleet_smooth,
+                                    event,
+                                    std::time::Instant::now(),
+                                );
+                                if handled {
+                                    cx.notify();
+                                }
+                                handled
+                            })
+                            .unwrap_or(false)
+                    })),
+            )
+            .child(self.settings_entry())
+    }
+}
+
+impl Desk {
+    fn sync_rail_panel(&mut self, window: &Window, cx: &mut Context<Self>) {
+        let rail_revision = self.store.rail_revision;
+        let selected = self.selected.as_deref();
+        let open_workspaces_gen = self.open_workspaces_gen;
+        let settings_open = self.settings.is_some();
+        let theme_dark = self.theme_mode(window) == crate::theme::Mode::Dark;
+        let fleet_viewport_bits = f32::from(self.fleet_scroll.bounds().size.height).to_bits();
+        let fleet_max_offset_bits = f32::from(self.fleet_scroll.max_offset().y).to_bits();
+        let fleet_offset_bits = f32::from(self.fleet_scroll.offset().y).to_bits();
+        if self.rail_sync_key.matches(
+            rail_revision,
+            selected,
+            open_workspaces_gen,
+            settings_open,
+            theme_dark,
+            fleet_viewport_bits,
+            fleet_max_offset_bits,
+            fleet_offset_bits,
+        ) {
+            return;
+        }
+        self.rail_sync_key = RailKey {
+            initialized: true,
+            rail_revision,
+            selected: self.selected.clone(),
+            open_workspaces_gen,
+            settings_open,
+            theme_dark,
+            fleet_viewport_bits,
+            fleet_max_offset_bits,
+            fleet_offset_bits,
+        };
+        let snapshot = Arc::new(self.build_rail_snapshot());
+        self.rail_panel.update(cx, |panel, _| {
+            panel.set_snapshot(snapshot);
+        });
+        self.rail_cache_gen = self.rail_cache_gen.wrapping_add(1);
+    }
+
+    fn build_rail_snapshot(&self) -> RailSnapshot {
+        let inbox = self.store.inbox();
+        let labels = ["Waiting for you", "Errors", "Done"];
+        let inbox_total: usize = inbox.iter().map(|(_, tabs)| tabs.len()).sum();
+        let make_row = |tab: &TabDto, depth: u8| {
+            let selected = self.selected.as_deref() == Some(tab.id.as_str());
+            let priority = self.store.priority(tab);
+            RailTabRow::from_tab(tab, depth, selected, priority)
+        };
+        let inbox_rows: [(&'static str, Vec<RailTabRow>); 3] = std::array::from_fn(|i| {
+            let rows = inbox[i]
+                .1
+                .iter()
+                .take(6)
+                .map(|tab| make_row(tab, 0))
+                .collect();
+            (labels[i], rows)
+        });
+
+        let mut fleet = Vec::new();
+        for (gi, group) in self.store.fleet().into_iter().enumerate() {
+            let director_group =
+                group.workspace.is_none() && gi == 0 && group.tabs.iter().all(|t| t.depth == 0);
+            let tabs: Vec<&TabDto> = group
+                .tabs
+                .iter()
+                .filter_map(|t| self.store.tab(&t.tab_id))
+                .collect();
+            if director_group {
+                let rows = tabs.iter().map(|tab| make_row(tab, 0)).collect();
+                fleet.push(RailFleetGroup {
+                    director_group: true,
+                    ws_id: None,
+                    name: String::new(),
+                    branch: String::new(),
+                    open: true,
+                    total_tabs: tabs.len(),
+                    active_count: 0,
+                    blocked: false,
+                    failed: false,
+                    tabs: rows,
+                });
+                continue;
+            }
+            let (name, branch, ws_id) = match &group.workspace {
+                Some(ws) => (
+                    ws.name.clone(),
+                    ws.git_branch.clone().unwrap_or_default(),
+                    Some(ws.id.clone()),
+                ),
+                None => ("Unassigned".into(), String::new(), None),
+            };
+            let open = ws_id
+                .as_ref()
+                .is_none_or(|id| self.open_workspaces.contains(id));
+            let mut active_count = 0;
+            let mut blocked = false;
+            let mut failed = false;
+            for tab in &tabs {
+                if is_active(tab) {
+                    active_count += 1;
+                    if tab.status == TabStatus::WaitingInput
+                        || self.store.priority(tab) == Priority::Waiting
+                    {
+                        blocked = true;
+                    }
+                    if tab.status == TabStatus::Error {
+                        failed = true;
+                    }
+                }
+            }
+            let rows = if open {
+                tabs.iter()
+                    .zip(&group.tabs)
+                    .map(|(tab, ft)| make_row(tab, ft.depth.min(2)))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            fleet.push(RailFleetGroup {
+                director_group: false,
+                ws_id,
+                name,
+                branch,
+                open,
+                total_tabs: tabs.len(),
+                active_count,
+                blocked,
+                failed,
+                tabs: rows,
+            });
+        }
+
+        RailSnapshot {
+            inbox_total,
+            inbox: inbox_rows,
+            fleet,
+            settings_open: self.settings.is_some(),
+        }
     }
 
     fn stage_header(&self, tab: &TabDto, cx: &mut Context<Self>) -> impl IntoElement {
@@ -1051,9 +1295,7 @@ impl Desk {
         let busy = tab.is_some_and(hrn_desk_core::ops::is_busy);
         let has_text =
             !self.composer.read(cx).text().trim().is_empty() || !self.attach.items.is_empty();
-        let model = tab
-            .and_then(|t| t.model.clone())
-            .or_else(|| self.turns.iter().rev().find_map(|t| t.model.clone()));
+        let model = self.cached_model.clone();
         let context = self.context_usage();
         let pill = |text: String, level: f32| {
             div()
@@ -1438,6 +1680,7 @@ impl Render for Desk {
         let stage_width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
         let feed_inset = feed_bottom_inset(tray.is_some(), self.composer_extra(stage_width, cx));
         self.tick_smooth_scroll(feed_inset, window);
+        self.sync_rail_panel(window, cx);
         let in_settings = self.settings.is_some();
         let stage_body: AnyElement = match (&tab, mode) {
             _ if in_settings => self.settings_page(window, cx),
@@ -1604,7 +1847,18 @@ impl Render for Desk {
                     .min_h(px(0.))
                     .flex()
                     .overflow_hidden()
-                    .child(self.rail(cx))
+                    .child(
+                        div()
+                            .id(("rail-host", self.rail_cache_gen))
+                            .w(px(RAIL_WIDTH))
+                            .h_full()
+                            .flex_shrink_0()
+                            .child(
+                                self.rail_panel
+                                    .clone()
+                                    .cached(StyleRefinement::default().size_full()),
+                            ),
+                    )
                     .child(
                         div()
                             .flex_1()

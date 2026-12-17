@@ -6,6 +6,9 @@ use gpui::{
     AnyElement, ClickEvent, Context, Div, FontStyle, FontWeight, Hsla, SharedString, Stateful,
     StyledText, TextRun, Window, div, font, px,
 };
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,13 +18,15 @@ use hrn_desk_core::protocol::{
 };
 use hrn_desk_core::queue::{QueueState, QueuedPrompt, daemon_queued};
 use hrn_desk_core::settings::ToolCards;
-use hrn_desk_core::store::{ArtifactState, Item, RowKey, ToolCall};
+#[cfg(test)]
+use hrn_desk_core::store::RowKey;
+use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
 
 use crate::desk::Desk;
 use crate::diff::{self, LineKind};
 use crate::markdown;
-use crate::select::{SegKey, Segment, copy_button};
+use crate::select::{SegKey, Segment, copy_button_lazy};
 use crate::theme::{
     STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, accent, code_bg, fail, ink, mono, mono_family, ok, tone,
 };
@@ -61,6 +66,7 @@ pub fn jump_flash_alpha(elapsed: Duration) -> f32 {
 }
 
 /// Sorted list-row indices in `rows` that represent navigable messages under `filter`.
+#[cfg(test)]
 pub fn message_stops(rows: &[RowKey], turns: &[Arc<Turn>], filter: JumpFilter) -> Vec<usize> {
     rows.iter()
         .enumerate()
@@ -161,11 +167,412 @@ const COLLAPSED_PROMPT_CHARS: usize = 900;
 const COLLAPSED_PROMPT_LINES: usize = 10;
 const DIFF_PREVIEW_LINES: usize = 14;
 const DIFF_FULL_LINES: usize = 400;
+const DIFF_CHUNK_LINES: usize = 20;
 const TOOL_PREVIEW_LINES: usize = 10;
+const TOOL_COMMAND_PREVIEW_LINES: usize = 6;
+const TOOL_COMMAND_PREVIEW_CHARS: usize = 600;
+const TOOL_CHUNK_LINES: usize = 24;
+const THINKING_CHUNK_LINES: usize = 24;
 const PREVIEW_SLACK: usize = 2;
 const TOOL_OUTPUT_LINES: usize = 400;
 const ARTIFACT_VIEW_LINES: usize = 1200;
 const DIFF_ARTIFACT_LINES: usize = 2000;
+
+/// One virtualized row in the stage `ListState`.
+///
+/// Steps with dozens or hundreds of items (such as long Claude Code turns where the daemon
+/// emits `step_id: null` across 200+ tool calls and messages) are projected into small,
+/// bounded-height rows so GPUI only lays out, shapes and paints the ~4–10 rows intersecting
+/// the viewport instead of a monolithic 80,000 px container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FeedRow {
+    pub turn: usize,
+    /// `usize::MAX` for prompt / turn tail / queued rows; otherwise the `Turn::steps` index.
+    pub step: usize,
+    pub kind: FeedRowKind,
+    /// Top spacing in logical pixels (`0`, `8`, `10`, `14`, `16`, `34`).
+    pub top_pad: u16,
+    /// Content fingerprint for minimal prefix+suffix `ListState::splice` updates.
+    pub version: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum FeedRowKind {
+    Prompt,
+    MessageChunk {
+        item: usize,
+        block_start: usize,
+        block_end: usize,
+        is_first: bool,
+        is_last: bool,
+    },
+    ThinkingSingle {
+        item: usize,
+    },
+    ThinkingHeader {
+        item: usize,
+    },
+    ThinkingChunk {
+        item: usize,
+        chunk_ix: usize,
+        byte_start: usize,
+        byte_end: usize,
+    },
+    ToolGroupHeader {
+        first_item: usize,
+        count: usize,
+        open: bool,
+    },
+    ToolCard {
+        item: usize,
+        nested: bool,
+        is_first_in_group: bool,
+        is_last_in_group: bool,
+    },
+    ToolHeader {
+        item: usize,
+        nested: bool,
+        is_first_in_group: bool,
+    },
+    ToolArtifactBar {
+        item: usize,
+        nested: bool,
+    },
+    ToolCommandChunk {
+        item: usize,
+        nested: bool,
+        line_start: usize,
+        line_end: usize,
+        is_first: bool,
+        is_last: bool,
+    },
+    ToolOutputChunk {
+        item: usize,
+        nested: bool,
+        line_start: usize,
+        line_end: usize,
+        hidden_earlier: usize,
+        hidden_more: usize,
+        is_first: bool,
+        is_last: bool,
+    },
+    ToolFooter {
+        item: usize,
+        nested: bool,
+        is_last_in_group: bool,
+    },
+    DiffCard {
+        item: usize,
+    },
+    DiffHeader {
+        item: usize,
+    },
+    DiffChunk {
+        item: usize,
+        line_start: usize,
+        line_end: usize,
+        is_first: bool,
+        is_last: bool,
+    },
+    DiffFooter {
+        item: usize,
+    },
+    Item {
+        item: usize,
+    },
+    TurnTail,
+    Queued,
+}
+
+/// Minimal `(old_range, new_count)` splice transforming `old` into `new`, preserving both
+/// unchanged prefix and unchanged suffix so expanding a card mid-feed or streaming at the
+/// tail keeps every untouched row's measured height in `ListState`.
+pub(crate) fn splice_feed_rows(
+    old: &[FeedRow],
+    new: &[FeedRow],
+) -> Option<(std::ops::Range<usize>, usize)> {
+    let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+    if prefix == old.len() && prefix == new.len() {
+        return None;
+    }
+    let max_suffix = (old.len() - prefix).min(new.len() - prefix);
+    let suffix = old[old.len() - max_suffix..]
+        .iter()
+        .rev()
+        .zip(new[new.len() - max_suffix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let old_end = old.len() - suffix;
+    let new_end = new.len() - suffix;
+    Some((prefix..old_end, new_end - prefix))
+}
+
+/// Sorted list-row indices in virtualized `FeedRow`s that represent navigable messages.
+pub(crate) fn feed_message_stops(
+    rows: &[FeedRow],
+    turns: &[Arc<Turn>],
+    filter: JumpFilter,
+) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(ix, row)| match row.kind {
+            FeedRowKind::Prompt => {
+                if filter == JumpFilter::AgentReplies {
+                    return None;
+                }
+                let turn = turns.get(row.turn)?;
+                let text = turn.user_text.trim();
+                let has_user_msg =
+                    (!text.is_empty() && system_prompt(text).is_none()) || !turn.images.is_empty();
+                has_user_msg.then_some(ix)
+            }
+            FeedRowKind::MessageChunk {
+                item,
+                is_first: true,
+                ..
+            } => {
+                let msg = turns.get(row.turn)?.steps.get(row.step)?.items.get(item)?;
+                matches!(msg, Item::Message { text, .. } if !text.trim().is_empty()).then_some(ix)
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Fast O(1) content fingerprint for cache validation without hashing megabytes on every check.
+fn fast_str_sig(s: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    let b = s.as_bytes();
+    b.len().hash(&mut h);
+    let head = b.len().min(64);
+    b[..head].hash(&mut h);
+    if b.len() > 64 {
+        b[b.len() - 64..].hash(&mut h);
+    }
+    h.finish()
+}
+
+/// Byte `(start, end)` range of every logical line in `text`, matching `str::lines()`.
+fn line_byte_ranges(text: &str) -> Vec<(usize, usize)> {
+    if text.is_empty() {
+        return Vec::new();
+    }
+    let bytes = text.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            let end = if i > start && bytes[i - 1] == b'\r' {
+                i - 1
+            } else {
+                i
+            };
+            out.push((start, end));
+            start = i + 1;
+        }
+    }
+    if start < bytes.len() {
+        let mut end = bytes.len();
+        if end > start && bytes[end - 1] == b'\r' {
+            end -= 1;
+        }
+        out.push((start, end));
+    }
+    out
+}
+
+const TOOL_OUTPUT_LINE_MAX_CHARS: usize = 240;
+const TOOL_COMMAND_LINE_MAX_CHARS: usize = 600;
+
+/// Joins `ranges[slice]` from `source` with `'\n'` in one allocation, capping individual
+/// display lines at `max_line_chars` so a 26 KB single-line minified output does not force
+/// HarfBuzz to shape tens of thousands of horizontally clipped off-screen glyphs.
+fn join_line_ranges(
+    source: &str,
+    ranges: &[(usize, usize)],
+    slice: std::ops::Range<usize>,
+    max_line_chars: usize,
+) -> String {
+    let end = slice.end.min(ranges.len());
+    let start = slice.start.min(end);
+    let sub = &ranges[start..end];
+    if sub.is_empty() {
+        return String::new();
+    }
+    let cap: usize = sub
+        .iter()
+        .map(|(a, b)| (b - a).min(max_line_chars.saturating_mul(4)) + 4)
+        .sum();
+    let mut out = String::with_capacity(cap);
+    for (i, &(a, b)) in sub.iter().enumerate() {
+        if i > 0 {
+            out.push('\n');
+        }
+        let line = &source[a..b];
+        if line.len() <= max_line_chars {
+            out.push_str(line);
+        } else if let Some((cut, _)) = line.char_indices().nth(max_line_chars) {
+            out.push_str(&line[..cut]);
+            out.push('\u{2026}');
+        } else {
+            out.push_str(line);
+        }
+    }
+    out
+}
+
+fn preview_command_text(command: &str, ranges: &[(usize, usize)]) -> (SharedString, usize) {
+    if ranges.is_empty() {
+        return (SharedString::default(), 0);
+    }
+    let take_lines = ranges.len().min(TOOL_COMMAND_PREVIEW_LINES);
+    let mut out = join_line_ranges(command, ranges, 0..take_lines, TOOL_COMMAND_LINE_MAX_CHARS);
+    let mut hidden_lines = ranges.len().saturating_sub(take_lines);
+    let char_count = out.chars().count();
+    if char_count > TOOL_COMMAND_PREVIEW_CHARS {
+        let cut: String = out.chars().take(TOOL_COMMAND_PREVIEW_CHARS).collect();
+        out = format!("{}\u{2026}", cut.trim_end());
+        if hidden_lines == 0 {
+            hidden_lines = 1;
+        }
+    }
+    (SharedString::from(out), hidden_lines)
+}
+
+/// Parsed metadata for one `ToolCall`, cached per `(turn, step, item)` so `serde_json::from_str`
+/// and `.lines()` scanning run once instead of twice per tool on every 180Hz scroll frame.
+#[derive(Clone, Debug)]
+pub(crate) struct ToolMeta {
+    args_sig: u64,
+    out_sig: u64,
+    title_sig: u64,
+    pub subject: SharedString,
+    pub command: SharedString,
+    pub command_preview: SharedString,
+    pub command_hidden_lines: usize,
+    pub long_command: bool,
+    pub has_nonempty_output: bool,
+    pub multi_line_output: bool,
+    pub command_line_ranges: Vec<(usize, usize)>,
+    pub output_line_ranges: Vec<(usize, usize)>,
+}
+
+impl ToolMeta {
+    fn compute(tool: &ToolCall, args_sig: u64, out_sig: u64, title_sig: u64) -> Self {
+        let parsed: Option<serde_json::Value> = serde_json::from_str(&tool.arguments).ok();
+        let (mut subject, command) = match parsed {
+            Some(v) => {
+                let raw_main = main_arg(&v);
+                let mut subj = first_line(&raw_main, 160);
+                if let (Some(start), Some(end)) = (
+                    v.get("StartLine").and_then(serde_json::Value::as_u64),
+                    v.get("EndLine").and_then(serde_json::Value::as_u64),
+                ) {
+                    subj.push_str(&format!(":{start}-{end}"));
+                }
+                if let Some(server) = v.get("ServerName").and_then(|x| x.as_str()) {
+                    subj = format!("{server} \u{00B7} {subj}");
+                }
+                (subj, raw_main.trim().to_owned())
+            }
+            None => (
+                first_line(&tool.arguments, 160),
+                tool.arguments.trim().to_owned(),
+            ),
+        };
+        if subject.is_empty()
+            && let Some(title) = &tool.title
+        {
+            subject = first_line(title, 160);
+        }
+        let long_command = command.chars().count() > 80 || command.contains('\n');
+        let command_line_ranges = line_byte_ranges(&command);
+        let (command_preview, command_hidden_lines) =
+            preview_command_text(&command, &command_line_ranges);
+        let trimmed_out = tool.output.trim_end();
+        let has_nonempty_output = !trimmed_out.trim().is_empty();
+        let output_line_ranges = line_byte_ranges(trimmed_out);
+        let multi_line_output = tool.output.trim().lines().nth(1).is_some();
+        Self {
+            args_sig,
+            out_sig,
+            title_sig,
+            subject: SharedString::from(subject),
+            command: SharedString::from(command),
+            command_preview,
+            command_hidden_lines,
+            long_command,
+            has_nonempty_output,
+            multi_line_output,
+            command_line_ranges,
+            output_line_ranges,
+        }
+    }
+}
+
+type LineRanges = Arc<Vec<(usize, usize)>>;
+
+#[derive(Default)]
+pub(crate) struct ToolMetaCache {
+    tools: RefCell<HashMap<Key, Arc<ToolMeta>>>,
+    artifact_lines: RefCell<HashMap<(usize, usize), LineRanges>>,
+}
+
+impl ToolMetaCache {
+    pub fn clear(&self) {
+        self.tools.borrow_mut().clear();
+        self.artifact_lines.borrow_mut().clear();
+    }
+
+    pub fn get(&self, key: Key, tool: &ToolCall) -> Arc<ToolMeta> {
+        let args_sig = fast_str_sig(&tool.arguments);
+        let out_sig = fast_str_sig(&tool.output);
+        let title_sig = tool.title.as_deref().map_or(0, fast_str_sig);
+        if let Some(hit) = self.tools.borrow().get(&key)
+            && hit.args_sig == args_sig
+            && hit.out_sig == out_sig
+            && hit.title_sig == title_sig
+        {
+            return Arc::clone(hit);
+        }
+        let meta = Arc::new(ToolMeta::compute(tool, args_sig, out_sig, title_sig));
+        self.tools.borrow_mut().insert(key, Arc::clone(&meta));
+        meta
+    }
+
+    pub fn artifact_line_ranges(&self, body: &Arc<ArtifactBody>) -> Arc<Vec<(usize, usize)>> {
+        let key = (Arc::as_ptr(body) as usize, body.text.len());
+        if let Some(hit) = self.artifact_lines.borrow().get(&key) {
+            return Arc::clone(hit);
+        }
+        let ranges = Arc::new(line_byte_ranges(body.text.trim_end()));
+        let mut map = self.artifact_lines.borrow_mut();
+        if map.len() > 64 {
+            map.clear();
+        }
+        map.insert(key, Arc::clone(&ranges));
+        ranges
+    }
+}
+
+/// Byte `(start, end)` chunks into `text.trim()` when a thinking block exceeds
+/// `THINKING_CHUNK_LINES`, or empty when it fits cleanly in one row.
+fn thinking_body_chunks(trimmed: &str) -> Vec<(usize, usize)> {
+    let ranges = line_byte_ranges(trimmed);
+    if ranges.len() <= THINKING_CHUNK_LINES {
+        return Vec::new();
+    }
+    let mut chunks = Vec::with_capacity(ranges.len().div_ceil(THINKING_CHUNK_LINES));
+    let mut i = 0;
+    while i < ranges.len() {
+        let end_ix = (i + THINKING_CHUNK_LINES).min(ranges.len());
+        let byte_start = ranges[i].0;
+        let byte_end = ranges[end_ix - 1].1;
+        chunks.push((byte_start, byte_end));
+        i = end_ix;
+    }
+    chunks
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolKind {
@@ -288,6 +695,7 @@ impl ToolKind {
 }
 
 /// The most telling argument of a tool call: a command, a path or a pattern.
+#[cfg(test)]
 pub fn tool_subject(tool: &ToolCall) -> String {
     let parsed: Option<serde_json::Value> = serde_json::from_str(&tool.arguments).ok();
     let Some(v) = parsed else {
@@ -508,8 +916,609 @@ impl Desk {
             if !desk.expanded.remove(&key) {
                 desk.expanded.insert(key);
             }
-            cx.notify();
+            desk.on_feed_layout_changed(cx);
         })
+    }
+
+    /// Projects the selected tab's turns into bounded-height virtualized `FeedRow`s.
+    pub(crate) fn build_feed_rows(&self) -> Vec<FeedRow> {
+        let mut out = Vec::new();
+        for (ti, turn) in self.turns.iter().enumerate() {
+            let state = self.turn_state(ti, turn);
+            let prompt_open = self.is_open((ti, PROMPT, 0), false);
+            let prompt_ver = {
+                let mut h = DefaultHasher::new();
+                (state as u8).hash(&mut h);
+                turn.ended_ms.hash(&mut h);
+                turn.model.hash(&mut h);
+                turn.usage.map(|u| u.prompt_tokens).hash(&mut h);
+                fast_str_sig(&turn.user_text).hash(&mut h);
+                turn.attachments.hash(&mut h);
+                turn.images.len().hash(&mut h);
+                prompt_open.hash(&mut h);
+                h.finish()
+            };
+            out.push(FeedRow {
+                turn: ti,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: if out.is_empty() { 16 } else { 34 },
+                version: prompt_ver,
+            });
+
+            for (si, step) in turn.steps.iter().enumerate() {
+                let items = &step.items;
+                let mut i = 0usize;
+                let mut first_in_step = true;
+                while i < items.len() {
+                    let top_pad: u16 = if first_in_step { 14 } else { 8 };
+                    first_in_step = false;
+
+                    // Consecutive tool runs of >= 3 project into a group header row plus
+                    // individually virtualized child tool rows when open.
+                    let run_len = items[i..]
+                        .iter()
+                        .take_while(|it| matches!(it, Item::Tool(_)))
+                        .count();
+                    if run_len >= 3 {
+                        self.push_tool_group_rows(ti, si, i, items, run_len, top_pad, &mut out);
+                        i += run_len;
+                        continue;
+                    }
+
+                    self.push_item_rows(ti, si, i, &items[i], top_pad, &mut out);
+                    i += 1;
+                }
+            }
+
+            if state == TurnState::Running || turn.error.is_some() {
+                let mut h = DefaultHasher::new();
+                (state as u8).hash(&mut h);
+                turn.error.as_deref().map(fast_str_sig).hash(&mut h);
+                out.push(FeedRow {
+                    turn: ti,
+                    step: PROMPT,
+                    kind: FeedRowKind::TurnTail,
+                    top_pad: 8,
+                    version: h.finish(),
+                });
+            }
+        }
+
+        if let Some(tab) = self.selected_tab() {
+            let dq = daemon_queued(tab);
+            let lq_count = self.queue.for_tab(&tab.id).count();
+            if !dq.is_empty() || lq_count > 0 {
+                let mut h = DefaultHasher::new();
+                dq.len().hash(&mut h);
+                for q in &dq {
+                    q.id.hash(&mut h);
+                    fast_str_sig(&q.text).hash(&mut h);
+                }
+                lq_count.hash(&mut h);
+                for q in self.queue.for_tab(&tab.id) {
+                    q.id.hash(&mut h);
+                    fast_str_sig(&q.text).hash(&mut h);
+                    std::mem::discriminant(&q.state).hash(&mut h);
+                }
+                out.push(FeedRow {
+                    turn: self.turns.len().saturating_sub(1),
+                    step: PROMPT,
+                    kind: FeedRowKind::Queued,
+                    top_pad: 14,
+                    version: h.finish(),
+                });
+            }
+        }
+
+        out
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tool_group_rows(
+        &self,
+        ti: usize,
+        si: usize,
+        first_item: usize,
+        items: &[Item],
+        count: usize,
+        top_pad: u16,
+        out: &mut Vec<FeedRow>,
+    ) {
+        let mut running = 0usize;
+        let mut failed = 0usize;
+        let mut total_dur = 0u64;
+        for item in &items[first_item..first_item + count] {
+            if let Item::Tool(t) = item {
+                if !t.done {
+                    running += 1;
+                }
+                if t.state() == ToolStatus::Error {
+                    failed += 1;
+                }
+                if let Some(d) = t.duration_ms {
+                    total_dur = total_dur.saturating_add(d);
+                }
+            }
+        }
+        let key = (ti, si, GROUP_BASE + first_item);
+        let open = self.is_open(
+            key,
+            self.fold.unwrap_or(
+                self.prefs.tool_cards != ToolCards::Collapsed || running > 0 || failed > 0,
+            ),
+        );
+        let mut h = DefaultHasher::new();
+        count.hash(&mut h);
+        open.hash(&mut h);
+        running.hash(&mut h);
+        failed.hash(&mut h);
+        total_dur.hash(&mut h);
+        out.push(FeedRow {
+            turn: ti,
+            step: si,
+            kind: FeedRowKind::ToolGroupHeader {
+                first_item,
+                count,
+                open,
+            },
+            top_pad,
+            version: h.finish(),
+        });
+        if open {
+            for offset in 0..count {
+                let ii = first_item + offset;
+                if let Item::Tool(tool) = &items[ii] {
+                    self.push_tool_rows(
+                        ti,
+                        si,
+                        ii,
+                        tool,
+                        true,
+                        offset == 0,
+                        offset + 1 == count,
+                        0,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+
+    fn push_item_rows(
+        &self,
+        ti: usize,
+        si: usize,
+        ii: usize,
+        item: &Item,
+        top_pad: u16,
+        out: &mut Vec<FeedRow>,
+    ) {
+        match item {
+            Item::Tool(tool) => {
+                self.push_tool_rows(ti, si, ii, tool, false, false, false, top_pad, out);
+            }
+            Item::Message { text, live } => {
+                let blocks = markdown::parse_cached(text);
+                let chunks = markdown::block_chunks(&blocks);
+                let sig = {
+                    let mut h = DefaultHasher::new();
+                    fast_str_sig(text).hash(&mut h);
+                    live.hash(&mut h);
+                    blocks.len().hash(&mut h);
+                    h.finish()
+                };
+                if chunks.is_empty() {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::MessageChunk {
+                            item: ii,
+                            block_start: 0,
+                            block_end: 0,
+                            is_first: true,
+                            is_last: true,
+                        },
+                        top_pad,
+                        version: sig,
+                    });
+                } else {
+                    let n = chunks.len();
+                    for (ci, range) in chunks.into_iter().enumerate() {
+                        out.push(FeedRow {
+                            turn: ti,
+                            step: si,
+                            kind: FeedRowKind::MessageChunk {
+                                item: ii,
+                                block_start: range.start,
+                                block_end: range.end,
+                                is_first: ci == 0,
+                                is_last: ci + 1 == n,
+                            },
+                            top_pad: if ci == 0 { top_pad } else { 10 },
+                            version: sig,
+                        });
+                    }
+                }
+            }
+            Item::Thinking {
+                text,
+                live,
+                duration_ms,
+            } => {
+                let trimmed = text.trim();
+                let has_text = !trimmed.is_empty();
+                let open = has_text
+                    && self.is_open((ti, si, ii), self.fold.unwrap_or(self.prefs.full_reasoning));
+                let mut h = DefaultHasher::new();
+                fast_str_sig(text).hash(&mut h);
+                live.hash(&mut h);
+                duration_ms.hash(&mut h);
+                open.hash(&mut h);
+                let ver = h.finish();
+                let chunks = if open {
+                    thinking_body_chunks(trimmed)
+                } else {
+                    Vec::new()
+                };
+                if chunks.is_empty() {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::ThinkingSingle { item: ii },
+                        top_pad,
+                        version: ver,
+                    });
+                } else {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::ThinkingHeader { item: ii },
+                        top_pad,
+                        version: ver,
+                    });
+                    for (chunk_ix, (byte_start, byte_end)) in chunks.into_iter().enumerate() {
+                        out.push(FeedRow {
+                            turn: ti,
+                            step: si,
+                            kind: FeedRowKind::ThinkingChunk {
+                                item: ii,
+                                chunk_ix,
+                                byte_start,
+                                byte_end,
+                            },
+                            top_pad: 0,
+                            version: ver,
+                        });
+                    }
+                }
+            }
+            Item::Diff {
+                path,
+                diff: body,
+                state,
+                added,
+                removed,
+                artifact,
+                ..
+            } => {
+                let key = (ti, si, ii);
+                let open = self.is_open(key, false);
+                let full = artifact
+                    .as_ref()
+                    .and_then(|a| self.artifact_body(a))
+                    .filter(|_| open);
+                let art_state = artifact
+                    .as_ref()
+                    .and_then(|a| {
+                        let tab = self.selected.as_deref()?;
+                        self.store.artifacts.get(tab, &a.id)
+                    })
+                    .map(std::mem::discriminant);
+                let mut h = DefaultHasher::new();
+                fast_str_sig(path).hash(&mut h);
+                fast_str_sig(body).hash(&mut h);
+                (*state as u8).hash(&mut h);
+                added.hash(&mut h);
+                removed.hash(&mut h);
+                open.hash(&mut h);
+                full.as_ref().map(|b| b.bytes).hash(&mut h);
+                art_state.hash(&mut h);
+                let ver = h.finish();
+
+                if !open {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::DiffCard { item: ii },
+                        top_pad,
+                        version: ver,
+                    });
+                    return;
+                }
+                let src = full.as_ref().map_or(body.as_str(), |b| b.text.as_str());
+                let parsed = diff::parse_cached(src);
+                let limit = if full.is_some() {
+                    DIFF_ARTIFACT_LINES
+                } else {
+                    DIFF_FULL_LINES
+                };
+                let shown = parsed.0.len().min(limit);
+                if shown <= DIFF_CHUNK_LINES {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::DiffCard { item: ii },
+                        top_pad,
+                        version: ver,
+                    });
+                } else {
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::DiffHeader { item: ii },
+                        top_pad,
+                        version: ver,
+                    });
+                    let mut start = 0usize;
+                    while start < shown {
+                        let end = (start + DIFF_CHUNK_LINES).min(shown);
+                        out.push(FeedRow {
+                            turn: ti,
+                            step: si,
+                            kind: FeedRowKind::DiffChunk {
+                                item: ii,
+                                line_start: start,
+                                line_end: end,
+                                is_first: start == 0,
+                                is_last: end == shown,
+                            },
+                            top_pad: 0,
+                            version: ver,
+                        });
+                        start = end;
+                    }
+                    out.push(FeedRow {
+                        turn: ti,
+                        step: si,
+                        kind: FeedRowKind::DiffFooter { item: ii },
+                        top_pad: 0,
+                        version: ver,
+                    });
+                }
+            }
+            other => {
+                let mut h = DefaultHasher::new();
+                std::mem::discriminant(other).hash(&mut h);
+                match other {
+                    Item::Approval { resolution, .. } => resolution.hash(&mut h),
+                    Item::Ask { id, resolution, .. } => {
+                        id.hash(&mut h);
+                        resolution.hash(&mut h);
+                    }
+                    Item::Todos(phases) => {
+                        phases.len().hash(&mut h);
+                        for p in phases {
+                            p.tasks.len().hash(&mut h);
+                            for t in &p.tasks {
+                                (t.status as u8).hash(&mut h);
+                            }
+                        }
+                    }
+                    Item::Subagent {
+                        status, summary, ..
+                    } => {
+                        (*status as u8).hash(&mut h);
+                        summary.as_deref().map(fast_str_sig).hash(&mut h);
+                    }
+                    Item::Diagnostic { message, .. } => fast_str_sig(message).hash(&mut h),
+                    Item::Note(text) => {
+                        fast_str_sig(text).hash(&mut h);
+                        self.is_open((ti, si, ii), false).hash(&mut h);
+                    }
+                    _ => {}
+                }
+                out.push(FeedRow {
+                    turn: ti,
+                    step: si,
+                    kind: FeedRowKind::Item { item: ii },
+                    top_pad,
+                    version: h.finish(),
+                });
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn push_tool_rows(
+        &self,
+        ti: usize,
+        si: usize,
+        ii: usize,
+        tool: &ToolCall,
+        nested: bool,
+        is_first_in_group: bool,
+        is_last_in_group: bool,
+        top_pad: u16,
+        out: &mut Vec<FeedRow>,
+    ) {
+        let key = (ti, si, ii);
+        let meta = self.tool_meta.get(key, tool);
+        let state = tool.state();
+        let failed = state == ToolStatus::Error;
+        let has_output = meta.has_nonempty_output || meta.long_command || tool.artifact.is_some();
+        let worth_opening = failed
+            || state == ToolStatus::Running
+            || meta.long_command
+            || tool.artifact.is_some()
+            || meta.multi_line_output;
+        let open = has_output
+            && self.is_open(
+                key,
+                self.tool_default_open(state) && (worth_opening || self.fold == Some(true)),
+            );
+        let show_all = open && self.full_output.contains(&key);
+        let full = tool
+            .artifact
+            .as_ref()
+            .filter(|_| show_all)
+            .and_then(|a| self.artifact_body(a));
+        let art_state = tool
+            .artifact
+            .as_ref()
+            .and_then(|a| {
+                let tab = self.selected.as_deref()?;
+                self.store.artifacts.get(tab, &a.id)
+            })
+            .map(std::mem::discriminant);
+
+        let mut h = DefaultHasher::new();
+        (state as u8).hash(&mut h);
+        tool.duration_ms.hash(&mut h);
+        tool.exit_code.hash(&mut h);
+        meta.args_sig.hash(&mut h);
+        meta.out_sig.hash(&mut h);
+        meta.title_sig.hash(&mut h);
+        open.hash(&mut h);
+        show_all.hash(&mut h);
+        nested.hash(&mut h);
+        is_first_in_group.hash(&mut h);
+        is_last_in_group.hash(&mut h);
+        full.as_ref().map(|b| b.bytes).hash(&mut h);
+        art_state.hash(&mut h);
+        let ver = h.finish();
+
+        if !show_all {
+            // Closed or compact-preview tool card: bounded to 6 command preview lines +
+            // 10 output preview lines in one sleek row.
+            out.push(FeedRow {
+                turn: ti,
+                step: si,
+                kind: FeedRowKind::ToolCard {
+                    item: ii,
+                    nested,
+                    is_first_in_group,
+                    is_last_in_group,
+                },
+                top_pad,
+                version: ver,
+            });
+            return;
+        }
+
+        // `show_all == true`: chunk large commands / large outputs into virtualized rows of
+        // `TOOL_CHUNK_LINES` lines so expanding a 400–1200 line tool output stays at 180 FPS.
+        let out_total = match &full {
+            Some(body) => self.tool_meta.artifact_line_ranges(body).len(),
+            None => meta.output_line_ranges.len(),
+        };
+        let limit = if full.is_some() {
+            ARTIFACT_VIEW_LINES
+        } else {
+            TOOL_OUTPUT_LINES
+        };
+        let (out_range, hidden_lines) = output_window(out_total, limit, true);
+        let cmd_total = if meta.long_command {
+            meta.command_line_ranges.len()
+        } else {
+            0
+        };
+        let needs_chunking = cmd_total > TOOL_CHUNK_LINES || out_range.len() > TOOL_CHUNK_LINES;
+        if !needs_chunking {
+            out.push(FeedRow {
+                turn: ti,
+                step: si,
+                kind: FeedRowKind::ToolCard {
+                    item: ii,
+                    nested,
+                    is_first_in_group,
+                    is_last_in_group,
+                },
+                top_pad,
+                version: ver,
+            });
+            return;
+        }
+
+        out.push(FeedRow {
+            turn: ti,
+            step: si,
+            kind: FeedRowKind::ToolHeader {
+                item: ii,
+                nested,
+                is_first_in_group,
+            },
+            top_pad,
+            version: ver,
+        });
+        if cmd_total > 0 {
+            let mut start = 0usize;
+            while start < cmd_total {
+                let end = (start + TOOL_CHUNK_LINES).min(cmd_total);
+                out.push(FeedRow {
+                    turn: ti,
+                    step: si,
+                    kind: FeedRowKind::ToolCommandChunk {
+                        item: ii,
+                        nested,
+                        line_start: start,
+                        line_end: end,
+                        is_first: start == 0,
+                        is_last: end == cmd_total,
+                    },
+                    top_pad: 0,
+                    version: ver,
+                });
+                start = end;
+            }
+        }
+        if tool.artifact.is_some() {
+            out.push(FeedRow {
+                turn: ti,
+                step: si,
+                kind: FeedRowKind::ToolArtifactBar { item: ii, nested },
+                top_pad: 0,
+                version: ver,
+            });
+        }
+        if !out_range.is_empty() {
+            let mut start = out_range.start;
+            while start < out_range.end {
+                let end = (start + TOOL_CHUNK_LINES).min(out_range.end);
+                out.push(FeedRow {
+                    turn: ti,
+                    step: si,
+                    kind: FeedRowKind::ToolOutputChunk {
+                        item: ii,
+                        nested,
+                        line_start: start,
+                        line_end: end,
+                        hidden_earlier: if start == out_range.start {
+                            hidden_lines
+                        } else {
+                            0
+                        },
+                        hidden_more: 0,
+                        is_first: start == out_range.start,
+                        is_last: end == out_range.end,
+                    },
+                    top_pad: 0,
+                    version: ver,
+                });
+                start = end;
+            }
+        }
+        out.push(FeedRow {
+            turn: ti,
+            step: si,
+            kind: FeedRowKind::ToolFooter {
+                item: ii,
+                nested,
+                is_last_in_group,
+            },
+            top_pad: 0,
+            version: ver,
+        });
     }
 
     pub(crate) fn render_row(
@@ -518,15 +1527,11 @@ impl Desk {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let Some(key) = self.rows.get(ix).copied() else {
+        let Some(row) = self.rows.get(ix).cloned() else {
             return div().into_any_element();
         };
-        let turns = self.turns.clone();
-        let Some(turn) = turns.get(key.turn) else {
-            return div().into_any_element();
-        };
-        let column = div().w_full().px(px(28.));
         let flash = self.jump_flash_alpha(ix);
+        let column = div().w_full().px(px(28.)).pt(px(f32::from(row.top_pad)));
         let inner = div()
             .w_full()
             .max_w(px(STAGE_MAX_WIDTH))
@@ -547,51 +1552,461 @@ impl Desk {
                         .border_color(accent(0.75 * flash)),
                 )
             });
-        let state = self.turn_state(key.turn, turn);
-        let last_step = turn.steps.len().checked_sub(1);
-        let body = if key.step == usize::MAX {
-            let mut body = self.prompt_block(key.turn, turn, state, cx);
-            if state == TurnState::Running && last_step.is_none() {
-                body = body.child(self.working_row(turn));
-            }
-            column
-                .pt(px(if ix == 0 { 16. } else { 34. }))
-                .child(inner.child(body))
-        } else {
-            let Some(step) = turn.steps.get(key.step) else {
-                return div().into_any_element();
+
+        if matches!(row.kind, FeedRowKind::Queued) {
+            return match self.queued_blocks(cx) {
+                Some(queued) => column.child(inner.child(queued)).into_any_element(),
+                None => div().into_any_element(),
             };
-            let mut body = self.step_block(key.turn, key.step, &step.items, window, cx);
-            if state == TurnState::Running && last_step == Some(key.step) {
-                body = body.child(self.working_row(turn));
-            }
-            if last_step == Some(key.step)
-                && let Some(err) = &turn.error
-            {
-                body = body.child(diagnostic(err, true));
-            }
-            column.pt(px(14.)).child(inner.child(body))
-        };
-        if ix + 1 == self.rows.len()
-            && let Some(queued) = self.queued_blocks(cx)
-        {
-            return div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .child(body)
-                .child(
-                    div().w_full().px(px(28.)).pt(px(14.)).child(
-                        div()
-                            .w_full()
-                            .max_w(px(STAGE_MAX_WIDTH))
-                            .mx_auto()
-                            .child(queued),
-                    ),
-                )
-                .into_any_element();
         }
-        body.into_any_element()
+
+        let turns = self.turns.clone();
+        let Some(turn) = turns.get(row.turn) else {
+            return div().into_any_element();
+        };
+        let state = self.turn_state(row.turn, turn);
+
+        let content: AnyElement = match row.kind {
+            FeedRowKind::Prompt => self
+                .prompt_block(row.turn, turn, state, cx)
+                .into_any_element(),
+            FeedRowKind::TurnTail => {
+                let mut col = div().flex().flex_col().gap(px(8.));
+                if state == TurnState::Running {
+                    col = col.child(self.working_row(turn));
+                }
+                if let Some(err) = &turn.error {
+                    col = col.child(diagnostic(err, true));
+                }
+                col.into_any_element()
+            }
+            FeedRowKind::Queued => unreachable!(),
+            kind => {
+                let Some(step) = turn.steps.get(row.step) else {
+                    return div().into_any_element();
+                };
+                self.render_step_row(row.turn, row.step, &step.items, kind, window, cx)
+            }
+        };
+
+        column.child(inner.child(content)).into_any_element()
+    }
+
+    fn render_step_row(
+        &self,
+        ti: usize,
+        si: usize,
+        items: &[Item],
+        kind: FeedRowKind,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        match kind {
+            FeedRowKind::MessageChunk {
+                item: ii,
+                block_start,
+                block_end,
+                is_first,
+                is_last,
+            } => {
+                let Some(Item::Message { text, .. }) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let blocks = markdown::parse_cached(text);
+                let has_text = !text.trim().is_empty();
+                let view = cx.entity().downgrade();
+                div()
+                    .when(is_first, |d| d.pt(px(2.)))
+                    .when(is_last, |d| d.pb(px(2.)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(markdown::render_block_range(
+                        &format!("md-{ti}-{si}-{ii}"),
+                        &blocks,
+                        block_start..block_end,
+                        &self.sel_scope(),
+                        SegKey::item(ti, si, ii),
+                    ))
+                    .when(is_last && has_text, |d| {
+                        d.child(div().flex().ml(px(-8.)).child(copy_button_lazy(
+                            format!("copy-md-{ti}-{si}-{ii}"),
+                            move |_, cx| {
+                                view.read_with(cx, |desk, _| {
+                                    let Item::Message { text, .. } =
+                                        desk.turns.get(ti)?.steps.get(si)?.items.get(ii)?
+                                    else {
+                                        return None;
+                                    };
+                                    Some(text.trim().to_owned())
+                                })
+                                .ok()
+                                .flatten()
+                            },
+                        )))
+                    })
+                    .into_any_element()
+            }
+            FeedRowKind::ThinkingSingle { item: ii } => {
+                let Some(Item::Thinking {
+                    text,
+                    live,
+                    duration_ms,
+                }) = items.get(ii)
+                else {
+                    return div().into_any_element();
+                };
+                self.thinking((ti, si, ii), text, *live, *duration_ms, cx)
+            }
+            FeedRowKind::ThinkingHeader { item: ii } => {
+                let Some(Item::Thinking {
+                    text,
+                    live,
+                    duration_ms,
+                }) = items.get(ii)
+                else {
+                    return div().into_any_element();
+                };
+                self.thinking_header((ti, si, ii), text, *live, *duration_ms, true, cx)
+                    .into_any_element()
+            }
+            FeedRowKind::ThinkingChunk {
+                item: ii,
+                chunk_ix,
+                byte_start,
+                byte_end,
+            } => {
+                let Some(Item::Thinking { text, .. }) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let trimmed = text.trim();
+                let slice = trimmed
+                    .get(byte_start..byte_end)
+                    .unwrap_or_default()
+                    .to_owned();
+                div()
+                    .ml(px(6.))
+                    .pl(px(14.))
+                    .when(chunk_ix == 0, |d| d.pt(px(4.)))
+                    .pb(px(2.))
+                    .border_l_2()
+                    .border_color(tone(0.07))
+                    .text_size(px(13.))
+                    .line_height(px(21.))
+                    .text_color(ink(W4))
+                    .child(
+                        self.sel_scope()
+                            .text(SegKey::item(ti, si, ii).at(chunk_ix, 0), slice),
+                    )
+                    .into_any_element()
+            }
+            FeedRowKind::ToolGroupHeader {
+                first_item,
+                count,
+                open,
+            } => {
+                let end = (first_item + count).min(items.len());
+                let run: Vec<(usize, &ToolCall)> = items[first_item..end]
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(k, it)| match it {
+                        Item::Tool(t) => Some((first_item + k, t)),
+                        _ => None,
+                    })
+                    .collect();
+                if run.is_empty() {
+                    return div().into_any_element();
+                }
+                self.tool_group_header(ti, si, &run, open, cx)
+            }
+            FeedRowKind::ToolCard {
+                item: ii,
+                nested,
+                is_first_in_group,
+                is_last_in_group,
+            } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let card = self.tool_row((ti, si, ii), tool, nested, cx);
+                if nested {
+                    wrap_group_slice(card, is_first_in_group, is_last_in_group).into_any_element()
+                } else {
+                    card.into_any_element()
+                }
+            }
+            FeedRowKind::ToolHeader {
+                item: ii,
+                nested,
+                is_first_in_group,
+            } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let el = self.tool_header_slice((ti, si, ii), tool, nested, cx);
+                if nested {
+                    wrap_group_slice(el, is_first_in_group, false).into_any_element()
+                } else {
+                    el.into_any_element()
+                }
+            }
+            FeedRowKind::ToolArtifactBar { item: ii, nested } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let key = (ti, si, ii);
+                let Some(artifact) = &tool.artifact else {
+                    return div().into_any_element();
+                };
+                let bar = div()
+                    .px(px(14.))
+                    .py(px(3.))
+                    .child(self.artifact_bar(key, artifact, "output", cx));
+                wrap_tool_chunk(bar, nested)
+            }
+            FeedRowKind::ToolCommandChunk {
+                item: ii,
+                nested,
+                line_start,
+                line_end,
+                is_first,
+                is_last,
+            } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let key = (ti, si, ii);
+                let meta = self.tool_meta.get(key, tool);
+                let kind = ToolKind::of_tool(tool);
+                let prompt = if kind == ToolKind::Shell {
+                    "$"
+                } else {
+                    "\u{203A}"
+                };
+                let chunk_text = join_line_ranges(
+                    &meta.command,
+                    &meta.command_line_ranges,
+                    line_start..line_end,
+                    TOOL_COMMAND_LINE_MAX_CHARS,
+                );
+                let text = if is_first {
+                    format!("{prompt} {chunk_text}")
+                } else {
+                    chunk_text
+                };
+                let body = div()
+                    .px(px(14.))
+                    .when(is_first, |d| d.pt(px(2.)))
+                    .when(is_last, |d| d.pb(px(6.)))
+                    .child(mono(11.5, W2).line_height(px(18.)).child(text));
+                wrap_tool_chunk(body, nested)
+            }
+            FeedRowKind::ToolOutputChunk {
+                item: ii,
+                nested,
+                line_start,
+                line_end,
+                hidden_earlier,
+                hidden_more,
+                is_first,
+                is_last,
+            } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let key = (ti, si, ii);
+                let failed = tool.state() == ToolStatus::Error;
+                let full = tool.artifact.as_ref().and_then(|a| self.artifact_body(a));
+                let chunk_text = match &full {
+                    Some(body) => {
+                        let ranges = self.tool_meta.artifact_line_ranges(body);
+                        join_line_ranges(
+                            body.text.trim_end(),
+                            &ranges,
+                            line_start..line_end,
+                            TOOL_OUTPUT_LINE_MAX_CHARS,
+                        )
+                    }
+                    None => {
+                        let meta = self.tool_meta.get(key, tool);
+                        join_line_ranges(
+                            tool.output.trim_end(),
+                            &meta.output_line_ranges,
+                            line_start..line_end,
+                            TOOL_OUTPUT_LINE_MAX_CHARS,
+                        )
+                    }
+                };
+                let box_el = div()
+                    .mx(px(14.))
+                    .px(px(12.))
+                    .when(is_first, |d| d.pt(px(8.)).rounded_t(px(8.)))
+                    .when(is_last, |d| d.pb(px(8.)).rounded_b(px(8.)))
+                    .bg(code_bg())
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .when(hidden_earlier > 0, |d| {
+                        d.child(
+                            mono(10.5, W5)
+                                .pb(px(4.))
+                                .child(format!("{hidden_earlier} earlier lines")),
+                        )
+                    })
+                    .child(
+                        mono(11.5, if failed { W2 } else { W3 })
+                            .whitespace_nowrap()
+                            .child(chunk_text),
+                    )
+                    .when(hidden_more > 0, |d| {
+                        d.child(
+                            mono(10.5, W5)
+                                .pt(px(4.))
+                                .child(format!("{hidden_more} more lines")),
+                        )
+                    });
+                wrap_tool_chunk(box_el, nested)
+            }
+            FeedRowKind::ToolFooter {
+                item: ii,
+                nested,
+                is_last_in_group,
+            } => {
+                let Some(Item::Tool(tool)) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let key = (ti, si, ii);
+                let footer = div()
+                    .px(px(14.))
+                    .pt(px(6.))
+                    .pb(px(10.))
+                    .bg(tone(0.025))
+                    .when(!nested, |d| {
+                        d.border_l_1()
+                            .border_r_1()
+                            .border_b_1()
+                            .border_color(tone(0.08))
+                            .rounded_b(px(9.))
+                    })
+                    .child(self.tool_action_bar(key, tool, Some("Show less".to_owned()), true, cx));
+                if nested {
+                    wrap_group_slice(footer, false, is_last_in_group).into_any_element()
+                } else {
+                    footer.into_any_element()
+                }
+            }
+            FeedRowKind::DiffCard { item: ii } => {
+                let Some(Item::Diff {
+                    path,
+                    diff: body,
+                    state,
+                    added,
+                    removed,
+                    artifact,
+                    ..
+                }) = items.get(ii)
+                else {
+                    return div().into_any_element();
+                };
+                self.diff_card(
+                    (ti, si, ii),
+                    path,
+                    body,
+                    *state,
+                    (*added, *removed),
+                    artifact.as_ref(),
+                    cx,
+                )
+            }
+            FeedRowKind::DiffHeader { item: ii } => {
+                let Some(Item::Diff {
+                    path,
+                    state,
+                    added,
+                    removed,
+                    ..
+                }) = items.get(ii)
+                else {
+                    return div().into_any_element();
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_t(px(10.))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(tone(0.07))
+                    .bg(tone(0.02))
+                    .overflow_hidden()
+                    .child(self.diff_header_bar((ti, si, ii), path, *state, (*added, *removed)))
+                    .into_any_element()
+            }
+            FeedRowKind::DiffChunk {
+                item: ii,
+                line_start,
+                line_end,
+                is_first,
+                is_last,
+            } => {
+                let Some(Item::Diff {
+                    diff: body,
+                    artifact,
+                    ..
+                }) = items.get(ii)
+                else {
+                    return div().into_any_element();
+                };
+                let full = artifact.as_ref().and_then(|a| self.artifact_body(a));
+                let parsed = diff::parse_cached(full.as_ref().map_or(body, |b| b.text.as_str()));
+                let lines = &parsed.0;
+                let end = line_end.min(lines.len());
+                let start = line_start.min(end);
+                div()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(tone(0.07))
+                    .bg(tone(0.02))
+                    .when(is_first, |d| d.pt(px(6.)))
+                    .when(is_last, |d| d.pb(px(6.)))
+                    .flex()
+                    .flex_col()
+                    .overflow_hidden()
+                    .children(lines[start..end].iter().map(render_diff_line))
+                    .into_any_element()
+            }
+            FeedRowKind::DiffFooter { item: ii } => {
+                let Some(Item::Diff { artifact, .. }) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                let key = (ti, si, ii);
+                let artifact_bar = artifact
+                    .as_ref()
+                    .map(|a| self.artifact_bar(key, a, "diff", cx));
+                div()
+                    .flex()
+                    .flex_col()
+                    .rounded_b(px(10.))
+                    .border_b_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(tone(0.07))
+                    .bg(tone(0.02))
+                    .overflow_hidden()
+                    .when_some(artifact_bar, |d, bar| {
+                        d.child(div().px(px(14.)).pb(px(6.)).child(bar))
+                    })
+                    .child(self.diff_toggle_footer(key, "Collapse".to_owned(), cx))
+                    .into_any_element()
+            }
+            FeedRowKind::Item { item: ii } => {
+                let Some(item) = items.get(ii) else {
+                    return div().into_any_element();
+                };
+                self.item(ti, si, ii, item, window, cx)
+            }
+            FeedRowKind::Prompt | FeedRowKind::TurnTail | FeedRowKind::Queued => unreachable!(),
+        }
     }
 
     fn prompt_block(
@@ -928,36 +2343,6 @@ impl Desk {
             .child(mono(10.5, W5).child(elapsed))
     }
 
-    fn step_block(
-        &self,
-        ti: usize,
-        si: usize,
-        items: &[Item],
-        window: &Window,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let mut body = div().flex().flex_col().gap(px(8.));
-        let mut i = 0;
-        while i < items.len() {
-            let run: Vec<(usize, &ToolCall)> = items[i..]
-                .iter()
-                .enumerate()
-                .map_while(|(k, item)| match item {
-                    Item::Tool(tool) => Some((i + k, tool)),
-                    _ => None,
-                })
-                .collect();
-            if run.len() >= 3 {
-                body = body.child(self.tool_group(ti, si, &run, cx));
-                i += run.len();
-                continue;
-            }
-            body = body.child(self.item(ti, si, i, &items[i], window, cx));
-            i += 1;
-        }
-        body
-    }
-
     fn item(
         &self,
         ti: usize,
@@ -974,24 +2359,38 @@ impl Desk {
                 live,
                 duration_ms,
             } => self.thinking(key, text, *live, *duration_ms, cx),
-            Item::Message { text, .. } => div()
-                .py(px(2.))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .child(markdown::render(
-                    &format!("md-{ti}-{si}-{ii}"),
-                    text,
-                    &self.sel_scope(),
-                    SegKey::item(ti, si, ii),
-                ))
-                .when(!text.trim().is_empty(), |d| {
-                    d.child(div().flex().ml(px(-8.)).child(copy_button(
-                        format!("copy-md-{ti}-{si}-{ii}"),
-                        text.trim().to_owned(),
-                    )))
-                })
-                .into_any_element(),
+            Item::Message { text, .. } => {
+                let view = cx.entity().downgrade();
+                div()
+                    .py(px(2.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(markdown::render(
+                        &format!("md-{ti}-{si}-{ii}"),
+                        text,
+                        &self.sel_scope(),
+                        SegKey::item(ti, si, ii),
+                    ))
+                    .when(!text.trim().is_empty(), |d| {
+                        d.child(div().flex().ml(px(-8.)).child(copy_button_lazy(
+                            format!("copy-md-{ti}-{si}-{ii}"),
+                            move |_, cx| {
+                                view.read_with(cx, |desk, _| {
+                                    let Item::Message { text, .. } =
+                                        desk.turns.get(ti)?.steps.get(si)?.items.get(ii)?
+                                    else {
+                                        return None;
+                                    };
+                                    Some(text.trim().to_owned())
+                                })
+                                .ok()
+                                .flatten()
+                            },
+                        )))
+                    })
+                    .into_any_element()
+            }
             Item::Tool(tool) => self.tool_row(key, tool, false, cx).into_any_element(),
             Item::Diff {
                 path,
@@ -1196,16 +2595,16 @@ impl Desk {
         }
     }
 
-    fn thinking(
+    fn thinking_header(
         &self,
         key: Key,
         text: &str,
         live: bool,
         duration_ms: Option<u64>,
+        open: bool,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> Stateful<Div> {
         let has_text = !text.trim().is_empty();
-        let open = has_text && self.is_open(key, self.fold.unwrap_or(self.prefs.full_reasoning));
         let label = if live {
             "Thinking".to_owned()
         } else {
@@ -1221,49 +2620,60 @@ impl Desk {
         } else {
             first_line(text, 140)
         };
+        hit(format!("think-{}-{}-{}", key.0, key.1, key.2))
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .h(px(24.))
+            .px(px(2.))
+            .rounded(px(6.))
+            .when(has_text, |d| {
+                d.cursor_pointer()
+                    .hover(|d| d.bg(tone(0.03)))
+                    .on_click(self.toggler(key, cx))
+            })
+            .child(
+                icon("\u{E945}", 10., if live { W2 } else { W4 })
+                    .when(live, |d| d.text_color(ink(W1).opacity(0.45 + 0.55 * pulse))),
+            )
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.))
+                    .text_color(ink(W3))
+                    .child(label),
+            )
+            .when(has_text, |d| {
+                d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
+            })
+            .when(!preview.is_empty(), |d| {
+                d.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(px(12.))
+                        .text_color(ink(W5))
+                        .child(preview),
+                )
+            })
+    }
+
+    fn thinking(
+        &self,
+        key: Key,
+        text: &str,
+        live: bool,
+        duration_ms: Option<u64>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let has_text = !text.trim().is_empty();
+        let open = has_text && self.is_open(key, self.fold.unwrap_or(self.prefs.full_reasoning));
         div()
             .flex()
             .flex_col()
             .gap(px(4.))
-            .child(
-                hit(format!("think-{}-{}-{}", key.0, key.1, key.2))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .h(px(24.))
-                    .px(px(2.))
-                    .rounded(px(6.))
-                    .when(has_text, |d| {
-                        d.cursor_pointer()
-                            .hover(|d| d.bg(tone(0.03)))
-                            .on_click(self.toggler(key, cx))
-                    })
-                    .child(
-                        icon("\u{E945}", 10., if live { W2 } else { W4 })
-                            .when(live, |d| d.text_color(ink(W1).opacity(0.45 + 0.55 * pulse))),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.))
-                            .text_color(ink(W3))
-                            .child(label),
-                    )
-                    .when(has_text, |d| {
-                        d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
-                    })
-                    .when(!preview.is_empty(), |d| {
-                        d.child(
-                            div()
-                                .flex_1()
-                                .min_w(px(0.))
-                                .truncate()
-                                .text_size(px(12.))
-                                .text_color(ink(W5))
-                                .child(preview),
-                        )
-                    }),
-            )
+            .child(self.thinking_header(key, text, live, duration_ms, open, cx))
             .when(open, |d| {
                 d.child(
                     div()
@@ -1297,37 +2707,19 @@ impl Desk {
         }
     }
 
-    fn tool_row(
+    fn tool_header_bar(
         &self,
         key: Key,
         tool: &ToolCall,
-        nested: bool,
+        meta: &ToolMeta,
+        has_output: bool,
+        open: bool,
         cx: &mut Context<Self>,
     ) -> Stateful<Div> {
         let kind = ToolKind::of_tool(tool);
         let state = tool.state();
         let failed = state == ToolStatus::Error;
-        let mut subject = tool_subject(tool);
-        if subject.is_empty()
-            && let Some(title) = &tool.title
-        {
-            subject = first_line(title, 160);
-        }
-        let command = tool_command(tool);
-        let long_command = command.chars().count() > 80 || command.contains('\n');
         let pulse = self.pulse();
-        let has_output = !tool.output.trim().is_empty() || long_command || tool.artifact.is_some();
-        // A one-line result such as "ok" or "412 lines" says nothing a card would add.
-        let worth_opening = failed
-            || state == ToolStatus::Running
-            || long_command
-            || tool.artifact.is_some()
-            || tool.output.trim().lines().nth(1).is_some();
-        let open = has_output
-            && self.is_open(
-                key,
-                self.tool_default_open(state) && (worth_opening || self.fold == Some(true)),
-            );
         let label = if tool.name.is_empty() {
             kind.label().to_owned()
         } else if kind == ToolKind::Other || kind == ToolKind::Mcp {
@@ -1339,45 +2731,254 @@ impl Desk {
         } else {
             kind.label().to_owned()
         };
+        let exit = tool
+            .exit_code
+            .filter(|c| *c != 0)
+            .map(|c| format!("exit {c}"));
+        hit(format!("tool-h-{}-{}-{}", key.0, key.1, key.2))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(32.))
+            .px(px(12.))
+            .when(has_output, |d| {
+                d.cursor_pointer().on_click(self.toggler(key, cx))
+            })
+            .hover(|d| d.bg(tone(0.035)))
+            .child(icon(kind.glyph(), 11.5, W3).w(px(14.)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink(W2))
+                    .child(label),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .font_family(mono_family())
+                    .text_size(px(12.))
+                    .text_color(ink(W4))
+                    .truncate()
+                    .child(meta.subject.clone()),
+            )
+            .when_some(exit, |d, e| {
+                d.child(
+                    mono(10.5, W1)
+                        .flex_shrink_0()
+                        .px(px(6.))
+                        .rounded(px(5.))
+                        .bg(fail(0.16))
+                        .text_color(fail(0.95))
+                        .child(e),
+                )
+            })
+            .when(state == ToolStatus::Pending, |d| {
+                d.child(mono(10.5, W3).flex_shrink_0().child("pending"))
+            })
+            .child(
+                mono(10.5, W5)
+                    .flex_shrink_0()
+                    .child(duration(tool.duration_ms)),
+            )
+            .when(has_output, |d| {
+                d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
+            })
+            .child(div().w(px(12.)).flex().justify_center().child(
+                if state == ToolStatus::Pending {
+                    pending_mark()
+                } else {
+                    status_mark(tool.done, failed, pulse)
+                },
+            ))
+    }
+
+    fn tool_header_slice(
+        &self,
+        key: Key,
+        tool: &ToolCall,
+        nested: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let meta = self.tool_meta.get(key, tool);
+        hit(format!("tool-{}-{}-{}", key.0, key.1, key.2))
+            .flex()
+            .flex_col()
+            .when(!nested, |d| {
+                d.rounded_t(px(9.))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(tone(0.08))
+            })
+            .bg(tone(0.025))
+            .overflow_hidden()
+            .child(self.tool_header_bar(key, tool, &meta, true, true, cx))
+    }
+
+    fn tool_action_bar(
+        &self,
+        key: Key,
+        tool: &ToolCall,
+        more: Option<String>,
+        has_copy: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let (ti, si, ii) = key;
+        let view = cx.entity().downgrade();
+        let has_artifact = tool.artifact.is_some();
+        div()
+            .flex()
+            .items_center()
+            .when_some(more, |d, label| {
+                d.child(
+                    hit(format!("tool-more-{ti}-{si}-{ii}"))
+                        .text_size(px(11.5))
+                        .text_color(ink(W4))
+                        .cursor_pointer()
+                        .hover(|d| d.text_color(ink(W1)))
+                        .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                            if !desk.full_output.remove(&key) {
+                                desk.full_output.insert(key);
+                            }
+                            desk.on_feed_layout_changed(cx);
+                        }))
+                        .child(label),
+                )
+            })
+            .child(div().flex_1())
+            .when(has_copy, |d| {
+                d.child(copy_button_lazy(
+                    format!("copy-tool-{ti}-{si}-{ii}"),
+                    move |_, cx| {
+                        view.read_with(cx, |desk, _| {
+                            let Item::Tool(tool) =
+                                desk.turns.get(ti)?.steps.get(si)?.items.get(ii)?
+                            else {
+                                return None;
+                            };
+                            let show_all = desk.full_output.contains(&key);
+                            let full = has_artifact
+                                .then(|| {
+                                    tool.artifact
+                                        .as_ref()
+                                        .filter(|_| show_all)
+                                        .and_then(|a| desk.artifact_body(a))
+                                })
+                                .flatten();
+                            let text = full
+                                .as_ref()
+                                .map_or(tool.output.as_str(), |b| b.text.as_str())
+                                .trim_end();
+                            if !text.trim().is_empty() {
+                                Some(text.to_owned())
+                            } else {
+                                let cmd = tool_command(tool);
+                                (!cmd.trim().is_empty()).then_some(cmd)
+                            }
+                        })
+                        .ok()
+                        .flatten()
+                    },
+                ))
+            })
+    }
+
+    fn tool_row(
+        &self,
+        key: Key,
+        tool: &ToolCall,
+        nested: bool,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let kind = ToolKind::of_tool(tool);
+        let state = tool.state();
+        let failed = state == ToolStatus::Error;
+        let meta = self.tool_meta.get(key, tool);
+        let has_output = meta.has_nonempty_output || meta.long_command || tool.artifact.is_some();
+        // A one-line result such as "ok" or "412 lines" says nothing a card would add.
+        let worth_opening = failed
+            || state == ToolStatus::Running
+            || meta.long_command
+            || tool.artifact.is_some()
+            || meta.multi_line_output;
+        let open = has_output
+            && self.is_open(
+                key,
+                self.tool_default_open(state) && (worth_opening || self.fold == Some(true)),
+            );
         let show_all = open && self.full_output.contains(&key);
         let full = tool
             .artifact
             .as_ref()
             .filter(|_| show_all)
             .and_then(|a| self.artifact_body(a));
-        let exit = tool
-            .exit_code
-            .filter(|c| *c != 0)
-            .map(|c| format!("exit {c}"));
-        let text = full
-            .as_ref()
-            .map_or(tool.output.as_str(), |b| b.text.as_str());
         // Running and failed calls matter at the end of their output; finished ones at the start.
         let tail = state != ToolStatus::Ok;
-        let (output, hidden_lines, total) = if open {
-            let lines: Vec<&str> = text.trim_end().lines().collect();
-            let total = lines.len();
+        let (output_text, hidden_lines, total) = if open {
             let limit = match (show_all, &full) {
                 (false, _) => TOOL_PREVIEW_LINES,
                 (true, Some(_)) => ARTIFACT_VIEW_LINES,
                 (true, None) => TOOL_OUTPUT_LINES,
             };
-            let (range, hidden) = output_window(total, limit, tail || show_all);
-            let shown: Vec<String> = lines[range].iter().map(|l| (*l).to_owned()).collect();
-            (shown, hidden, total)
+            match &full {
+                Some(body) => {
+                    let ranges = self.tool_meta.artifact_line_ranges(body);
+                    let total = ranges.len();
+                    let (range, hidden) = output_window(total, limit, tail || show_all);
+                    (
+                        join_line_ranges(
+                            body.text.trim_end(),
+                            &ranges,
+                            range,
+                            TOOL_OUTPUT_LINE_MAX_CHARS,
+                        ),
+                        hidden,
+                        total,
+                    )
+                }
+                None => {
+                    let total = meta.output_line_ranges.len();
+                    let (range, hidden) = output_window(total, limit, tail || show_all);
+                    (
+                        join_line_ranges(
+                            tool.output.trim_end(),
+                            &meta.output_line_ranges,
+                            range,
+                            TOOL_OUTPUT_LINE_MAX_CHARS,
+                        ),
+                        hidden,
+                        total,
+                    )
+                }
+            }
         } else {
-            (Vec::new(), 0, 0)
+            (String::new(), 0, 0)
+        };
+        let hidden_cmd = if show_all {
+            0
+        } else {
+            meta.command_hidden_lines
         };
         let more = if !open {
             None
-        } else if !show_all && (hidden_lines > 0 || tool.artifact.is_some()) {
+        } else if !show_all && (hidden_lines > 0 || hidden_cmd > 0 || tool.artifact.is_some()) {
             Some(if tool.artifact.is_some() {
                 "Show full output".to_owned()
-            } else {
+            } else if hidden_lines > 0 {
                 format!("Show all {total} lines")
+            } else {
+                format!(
+                    "Show full command ({} lines)",
+                    meta.command_line_ranges.len()
+                )
             })
         } else if show_all
-            && (total > TOOL_PREVIEW_LINES + PREVIEW_SLACK || tool.artifact.is_some())
+            && (total > TOOL_PREVIEW_LINES + PREVIEW_SLACK
+                || meta.command_hidden_lines > 0
+                || tool.artifact.is_some())
         {
             Some("Show less".to_owned())
         } else {
@@ -1393,18 +2994,14 @@ impl Desk {
         } else {
             "\u{203A}"
         };
-        let show_command = long_command;
-        // The whole output, not the preview: the card may hold more than it shows.
-        let copy = open
-            .then(|| {
-                let out = text.trim_end();
-                if out.trim().is_empty() {
-                    command.clone()
-                } else {
-                    out.to_owned()
-                }
-            })
-            .filter(|t| !t.trim().is_empty());
+        let show_command = meta.long_command && !meta.command.is_empty();
+        let command_shown = if show_all {
+            meta.command.clone()
+        } else {
+            meta.command_preview.clone()
+        };
+        let has_copy =
+            open && (meta.has_nonempty_output || !meta.command.is_empty() || full.is_some());
         hit(format!("tool-{}-{}-{}", key.0, key.1, key.2))
             .flex()
             .flex_col()
@@ -1415,66 +3012,7 @@ impl Desk {
             })
             .when(open, |d| d.bg(tone(0.025)))
             .overflow_hidden()
-            .child(
-                hit(format!("tool-h-{}-{}-{}", key.0, key.1, key.2))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(32.))
-                    .px(px(12.))
-                    .when(has_output, |d| {
-                        d.cursor_pointer().on_click(self.toggler(key, cx))
-                    })
-                    .hover(|d| d.bg(tone(0.035)))
-                    .child(icon(kind.glyph(), 11.5, W3).w(px(14.)))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ink(W2))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w(px(0.))
-                            .font_family(mono_family())
-                            .text_size(px(12.))
-                            .text_color(ink(W4))
-                            .truncate()
-                            .child(subject),
-                    )
-                    .when_some(exit, |d, e| {
-                        d.child(
-                            mono(10.5, W1)
-                                .flex_shrink_0()
-                                .px(px(6.))
-                                .rounded(px(5.))
-                                .bg(fail(0.16))
-                                .text_color(fail(0.95))
-                                .child(e),
-                        )
-                    })
-                    .when(state == ToolStatus::Pending, |d| {
-                        d.child(mono(10.5, W3).flex_shrink_0().child("pending"))
-                    })
-                    .child(
-                        mono(10.5, W5)
-                            .flex_shrink_0()
-                            .child(duration(tool.duration_ms)),
-                    )
-                    .when(has_output, |d| {
-                        d.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5))
-                    })
-                    .child(div().w(px(12.)).flex().justify_center().child(
-                        if state == ToolStatus::Pending {
-                            pending_mark()
-                        } else {
-                            status_mark(tool.done, failed, pulse)
-                        },
-                    )),
-            )
+            .child(self.tool_header_bar(key, tool, &meta, has_output, open, cx))
             .when(open, |d| {
                 d.child(
                     div()
@@ -1484,15 +3022,26 @@ impl Desk {
                         .flex()
                         .flex_col()
                         .gap(px(6.))
-                        .when(show_command && !command.is_empty(), |d| {
+                        .when(show_command, |d| {
                             d.child(
-                                mono(11.5, W2)
-                                    .line_height(px(18.))
-                                    .child(format!("{prompt} {command}")),
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.))
+                                    .child(
+                                        mono(11.5, W2)
+                                            .line_height(px(18.))
+                                            .child(format!("{prompt} {command_shown}")),
+                                    )
+                                    .when(hidden_cmd > 0, |d| {
+                                        d.child(mono(10.5, W5).child(format!(
+                                            "\u{2026} {hidden_cmd} more command lines"
+                                        )))
+                                    }),
                             )
                         })
                         .when_some(artifact_bar, |d, bar| d.child(bar))
-                        .when(!output.is_empty(), |d| {
+                        .when(!output_text.is_empty(), |d| {
                             d.child(
                                 div()
                                     .px(px(12.))
@@ -1509,11 +3058,11 @@ impl Desk {
                                                 .child(format!("{hidden_lines} earlier lines")),
                                         )
                                     })
-                                    .children(output.into_iter().map(|line| {
+                                    .child(
                                         mono(11.5, if failed { W2 } else { W3 })
                                             .whitespace_nowrap()
-                                            .child(line)
-                                    }))
+                                            .child(output_text),
+                                    )
                                     .when(hidden_lines > 0 && !tail && !show_all, |d| {
                                         d.child(
                                             mono(10.5, W5)
@@ -1523,47 +3072,19 @@ impl Desk {
                                     }),
                             )
                         })
-                        .when(more.is_some() || copy.is_some(), |d| {
-                            d.child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .when_some(more, |d, label| {
-                                        d.child(
-                                            hit(format!("tool-more-{}-{}-{}", key.0, key.1, key.2))
-                                                .text_size(px(11.5))
-                                                .text_color(ink(W4))
-                                                .cursor_pointer()
-                                                .hover(|d| d.text_color(ink(W1)))
-                                                .on_click(cx.listener(
-                                                    move |desk, _: &ClickEvent, _, cx| {
-                                                        if !desk.full_output.remove(&key) {
-                                                            desk.full_output.insert(key);
-                                                        }
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(label),
-                                        )
-                                    })
-                                    .child(div().flex_1())
-                                    .when_some(copy, |d, text| {
-                                        d.child(copy_button(
-                                            format!("copy-tool-{}-{}-{}", key.0, key.1, key.2),
-                                            text,
-                                        ))
-                                    }),
-                            )
+                        .when(more.is_some() || has_copy, |d| {
+                            d.child(self.tool_action_bar(key, tool, more, has_copy, cx))
                         }),
                 )
             })
     }
 
-    fn tool_group(
+    fn tool_group_header(
         &self,
         ti: usize,
         si: usize,
         run: &[(usize, &ToolCall)],
+        open: bool,
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let running = run.iter().filter(|(_, t)| !t.done).count();
@@ -1572,12 +3093,6 @@ impl Desk {
             .filter(|(_, t)| t.state() == ToolStatus::Error)
             .count();
         let key = (ti, si, GROUP_BASE + run[0].0);
-        let open = self.is_open(
-            key,
-            self.fold.unwrap_or(
-                self.prefs.tool_cards != ToolCards::Collapsed || running > 0 || failed > 0,
-            ),
-        );
         let mut counts: Vec<(ToolKind, usize)> = Vec::new();
         for (_, tool) in run {
             let kind = ToolKind::of_tool(tool);
@@ -1600,12 +3115,19 @@ impl Desk {
             duration(Some(total))
         };
         let pulse = self.pulse();
-        let mut el = hit(format!("group-{ti}-{si}-{}", run[0].0))
+        hit(format!("group-{ti}-{si}-{}", run[0].0))
             .flex()
             .flex_col()
-            .rounded(px(9.))
-            .border_1()
-            .border_color(tone(if open { 0.08 } else { 0.05 }))
+            .when(open, |d| {
+                d.rounded_t(px(9.))
+                    .border_t_1()
+                    .border_l_1()
+                    .border_r_1()
+                    .border_color(tone(0.08))
+            })
+            .when(!open, |d| {
+                d.rounded(px(9.)).border_1().border_color(tone(0.05))
+            })
             .overflow_hidden()
             .child(
                 hit(format!("group-h-{ti}-{si}-{}", run[0].0))
@@ -1643,20 +3165,85 @@ impl Desk {
                         failed > 0,
                         pulse,
                     ))),
-            );
-        if open {
-            let mut rows = div()
-                .flex()
-                .flex_col()
-                .border_t_1()
-                .border_color(tone(0.05))
-                .py(px(2.));
-            for (ii, tool) in run {
-                rows = rows.child(self.tool_row((ti, si, *ii), tool, true, cx));
-            }
-            el = el.child(rows);
-        }
-        el.into_any_element()
+            )
+            .into_any_element()
+    }
+
+    fn diff_header_bar(
+        &self,
+        key: Key,
+        path: &str,
+        state: DiffState,
+        (added, removed): (u64, u64),
+    ) -> Div {
+        let (file, dir) = path_parts(path);
+        let (state_word, state_level) = match state {
+            DiffState::Proposed => ("editing", W2),
+            DiffState::Applied => ("", W4),
+            DiffState::Rejected => ("failed", W1),
+            DiffState::Unknown => ("", W4),
+        };
+        let target = path.to_owned();
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .h(px(34.))
+            .px(px(12.))
+            .border_b_1()
+            .border_color(tone(0.05))
+            .child(icon("\u{E70F}", 11.5, W3).w(px(14.)))
+            .child(
+                div()
+                    .text_size(px(12.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(ink(W2))
+                    .child("Edit"),
+            )
+            .child(
+                hit(format!("diff-path-{}-{}-{}", key.0, key.1, key.2))
+                    .flex()
+                    .items_baseline()
+                    .gap(px(6.))
+                    .min_w(px(0.))
+                    .flex_1()
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| markdown::open_target(&target, cx))
+                    .child(
+                        mono(12., W1)
+                            .flex_shrink_0()
+                            .hover(|d| d.underline())
+                            .child(file),
+                    )
+                    .child(mono(11., W5).truncate().child(dir)),
+            )
+            .child(
+                mono(11., W1)
+                    .text_color(ok(0.95))
+                    .child(format!("+{added}")),
+            )
+            .child(
+                mono(11., W1)
+                    .text_color(fail(0.95))
+                    .child(format!("\u{2212}{removed}")),
+            )
+            .when(!state_word.is_empty(), |d| {
+                d.child(mono(10.5, state_level).child(state_word))
+            })
+    }
+
+    fn diff_toggle_footer(&self, key: Key, label: String, cx: &mut Context<Self>) -> Stateful<Div> {
+        hit(format!("diff-more-{}-{}-{}", key.0, key.1, key.2))
+            .px(px(14.))
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .border_t_1()
+            .border_color(tone(0.05))
+            .cursor_pointer()
+            .hover(|d| d.bg(tone(0.03)))
+            .on_click(self.toggler(key, cx))
+            .child(div().text_size(px(11.5)).text_color(ink(W4)).child(label))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1666,7 +3253,7 @@ impl Desk {
         path: &str,
         body: &str,
         state: DiffState,
-        (added, removed): (u64, u64),
+        counts: (u64, u64),
         artifact: Option<&ArtifactRef>,
         cx: &mut Context<Self>,
     ) -> AnyElement {
@@ -1674,8 +3261,14 @@ impl Desk {
         let full = artifact
             .and_then(|a| self.artifact_body(a))
             .filter(|_| open);
-        let parsed = diff::parse_cached(full.as_ref().map_or(body, |b| b.text.as_str()));
-        let lines = &parsed.0;
+        let (preview_holder, full_holder);
+        let (lines, total_lines): (&[diff::DiffLine], usize) = if !open {
+            preview_holder = diff::parse_preview_cached(body, DIFF_PREVIEW_LINES);
+            (&preview_holder.0, preview_holder.1)
+        } else {
+            full_holder = diff::parse_cached(full.as_ref().map_or(body, |b| b.text.as_str()));
+            (&full_holder.0, full_holder.0.len())
+        };
         let limit = match (open, &full) {
             (true, Some(_)) => DIFF_ARTIFACT_LINES,
             (true, None) => DIFF_FULL_LINES,
@@ -1685,127 +3278,29 @@ impl Desk {
             .filter(|_| open)
             .map(|a| self.artifact_bar(key, a, "diff", cx));
         let shown = lines.len().min(limit);
-        let hidden = lines.len() - shown;
-        let (file, dir) = path_parts(path);
-        let (state_word, state_level) = match state {
-            DiffState::Proposed => ("editing", W2),
-            DiffState::Applied => ("", W4),
-            DiffState::Rejected => ("failed", W1),
-            DiffState::Unknown => ("", W4),
+        let hidden = total_lines.saturating_sub(shown);
+        let footer_label = if open {
+            "Collapse".to_owned()
+        } else if hidden == 0 {
+            "Show full diff".to_owned()
+        } else {
+            format!("Show {hidden} more lines")
         };
-        let line_bg = |kind: LineKind| -> Hsla {
-            match kind {
-                LineKind::Added => ok(0.085),
-                LineKind::Removed => fail(0.085),
-                _ => tone(0.),
-            }
-        };
-        let target = path.to_owned();
         card()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(10.))
-                    .h(px(34.))
-                    .px(px(12.))
-                    .border_b_1()
-                    .border_color(tone(0.05))
-                    .child(icon("\u{E70F}", 11.5, W3).w(px(14.)))
-                    .child(
-                        div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(ink(W2))
-                            .child("Edit"),
-                    )
-                    .child(
-                        hit(format!("diff-path-{}-{}-{}", key.0, key.1, key.2))
-                            .flex()
-                            .items_baseline()
-                            .gap(px(6.))
-                            .min_w(px(0.))
-                            .flex_1()
-                            .cursor_pointer()
-                            .on_click(move |_, _, cx| markdown::open_target(&target, cx))
-                            .child(
-                                mono(12., W1)
-                                    .flex_shrink_0()
-                                    .hover(|d| d.underline())
-                                    .child(file),
-                            )
-                            .child(mono(11., W5).truncate().child(dir)),
-                    )
-                    .child(
-                        mono(11., W1)
-                            .text_color(ok(0.95))
-                            .child(format!("+{added}")),
-                    )
-                    .child(
-                        mono(11., W1)
-                            .text_color(fail(0.95))
-                            .child(format!("\u{2212}{removed}")),
-                    )
-                    .when(!state_word.is_empty(), |d| {
-                        d.child(mono(10.5, state_level).child(state_word))
-                    }),
-            )
+            .child(self.diff_header_bar(key, path, state, counts))
             .child(
                 div()
                     .py(px(6.))
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .children(lines.iter().take(shown).map(|line| {
-                        let gutter = match line.kind {
-                            LineKind::Added => line.new_no.map(|n| format!("{n:>4} +")),
-                            LineKind::Removed => line.old_no.map(|n| format!("{n:>4} \u{2212}")),
-                            LineKind::Context => line.new_no.map(|n| format!("{n:>4}  ")),
-                            LineKind::Hunk => None,
-                        }
-                        .unwrap_or_else(|| "      ".into());
-                        div()
-                            .flex()
-                            .bg(line_bg(line.kind))
-                            .px(px(10.))
-                            .child(mono(11.5, W5).w(px(52.)).flex_shrink_0().child(gutter))
-                            .child(
-                                mono(12., W2)
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .child(diff_line_text(line.kind, &line.spans)),
-                            )
-                    })),
+                    .children(lines.iter().take(shown).map(render_diff_line)),
             )
             .when_some(artifact_bar, |d, bar| {
                 d.child(div().px(px(14.)).pb(px(6.)).child(bar))
             })
             .when(hidden > 0 || open || artifact.is_some(), |d| {
-                d.child(
-                    hit(format!("diff-more-{}-{}-{}", key.0, key.1, key.2))
-                        .px(px(14.))
-                        .h(px(28.))
-                        .flex()
-                        .items_center()
-                        .border_t_1()
-                        .border_color(tone(0.05))
-                        .cursor_pointer()
-                        .hover(|d| d.bg(tone(0.03)))
-                        .on_click(self.toggler(key, cx))
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(ink(W4))
-                                .child(if open {
-                                    "Collapse".to_owned()
-                                } else if hidden == 0 {
-                                    "Show full diff".to_owned()
-                                } else {
-                                    format!("Show {hidden} more lines")
-                                }),
-                        ),
-                )
+                d.child(self.diff_toggle_footer(key, footer_label, cx))
             })
             .into_any_element()
     }
@@ -1870,6 +3365,67 @@ impl Desk {
                 }))
             })
     }
+}
+
+fn wrap_group_slice(inner: impl IntoElement, is_first: bool, is_last: bool) -> Div {
+    let body = if is_first {
+        div()
+            .border_t_1()
+            .border_color(tone(0.05))
+            .pt(px(2.))
+            .child(inner)
+            .into_any_element()
+    } else {
+        inner.into_any_element()
+    };
+    div()
+        .border_l_1()
+        .border_r_1()
+        .border_color(tone(0.08))
+        .when(is_last, |d| d.pb(px(2.)).rounded_b(px(9.)).border_b_1())
+        .overflow_hidden()
+        .child(body)
+}
+
+fn wrap_tool_chunk(inner: impl IntoElement, nested: bool) -> AnyElement {
+    let chunk = div().bg(tone(0.025)).child(inner);
+    if nested {
+        wrap_group_slice(chunk, false, false).into_any_element()
+    } else {
+        chunk
+            .border_l_1()
+            .border_r_1()
+            .border_color(tone(0.08))
+            .overflow_hidden()
+            .into_any_element()
+    }
+}
+
+fn render_diff_line(line: &diff::DiffLine) -> Div {
+    let bg: Hsla = match line.kind {
+        LineKind::Added => ok(0.085),
+        LineKind::Removed => fail(0.085),
+        _ => tone(0.),
+    };
+    let gutter = match line.kind {
+        LineKind::Added => line.new_no.map(|n| format!("{n:>4} +")),
+        LineKind::Removed => line.old_no.map(|n| format!("{n:>4} \u{2212}")),
+        LineKind::Context => line.new_no.map(|n| format!("{n:>4}  ")),
+        LineKind::Hunk => None,
+    }
+    .unwrap_or_else(|| "      ".into());
+    div()
+        .flex()
+        .bg(bg)
+        .px(px(10.))
+        .child(mono(11.5, W5).w(px(52.)).flex_shrink_0().child(gutter))
+        .child(
+            mono(12., W2)
+                .flex_1()
+                .min_w(px(0.))
+                .truncate()
+                .child(diff_line_text(line.kind, &line.spans)),
+        )
 }
 
 /// One highlighted diff line as a single text run list, so truncation ends it in one ellipsis.
@@ -1943,7 +3499,19 @@ impl Desk {
                                 self.fold.unwrap_or(self.prefs.full_reasoning),
                             ) =>
                     {
-                        out.push(Segment::new(key, text.trim(), "\n\n"));
+                        let trimmed = text.trim();
+                        let chunks = thinking_body_chunks(trimmed);
+                        if chunks.is_empty() {
+                            out.push(Segment::new(key, trimmed, "\n\n"));
+                        } else {
+                            for (ci, (bs, be)) in chunks.into_iter().enumerate() {
+                                out.push(Segment::new(
+                                    key.at(ci, 0),
+                                    &trimmed[bs..be],
+                                    if ci == 0 { "\n\n" } else { "\n" },
+                                ));
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -2284,5 +3852,82 @@ mod tests {
         let mid = jump_flash_alpha(Duration::from_millis(450));
         assert!(mid > 0.05 && mid < 0.5, "mid alpha={mid}");
         assert_eq!(jump_flash_alpha(JUMP_FLASH_DURATION), 0.0);
+    }
+
+    #[test]
+    fn splice_feed_rows_diffs_minimal_range_for_toggle_and_append() {
+        let mk = |item: usize, ver: u64| FeedRow {
+            turn: 0,
+            step: 0,
+            kind: FeedRowKind::Item { item },
+            top_pad: 8,
+            version: ver,
+        };
+        let a = vec![mk(0, 1), mk(1, 1), mk(2, 1), mk(3, 1)];
+        assert_eq!(splice_feed_rows(&a, &a), None);
+
+        // Appending one row only splices the empty tail range.
+        let mut appended = a.clone();
+        appended.push(mk(4, 1));
+        assert_eq!(splice_feed_rows(&a, &appended), Some((4..4, 1)));
+
+        // Expanding row 1 into 3 rows only splices 1..2 with 3 items (preserving rows 0, 2, 3).
+        let expanded = vec![
+            mk(0, 1),
+            mk(1, 2),
+            mk(101, 2),
+            mk(102, 2),
+            mk(2, 1),
+            mk(3, 1),
+        ];
+        assert_eq!(splice_feed_rows(&a, &expanded), Some((1..2, 3)));
+    }
+
+    #[test]
+    fn tool_meta_caches_json_and_caps_long_nowrap_lines() {
+        let long_cmd = (0..25)
+            .map(|i| format!("echo step_{i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let long_single_line_output = "A".repeat(26_000);
+        let tool = ToolCall {
+            call_id: "c1".into(),
+            name: "Bash".into(),
+            title: None,
+            kind: None,
+            arguments: serde_json::json!({ "command": long_cmd }).to_string(),
+            output: long_single_line_output.clone(),
+            artifact: None,
+            done: true,
+            is_error: false,
+            exit_code: Some(0),
+            status: None,
+            duration_ms: Some(12),
+        };
+        let cache = ToolMetaCache::default();
+        let meta = cache.get((0, 0, 0), &tool);
+        assert_eq!(meta.subject.as_ref(), "echo step_0");
+        assert_eq!(meta.command_line_ranges.len(), 25);
+        assert_eq!(
+            meta.command_preview.lines().count(),
+            TOOL_COMMAND_PREVIEW_LINES
+        );
+        assert_eq!(meta.command_hidden_lines, 25 - TOOL_COMMAND_PREVIEW_LINES);
+        assert_eq!(meta.output_line_ranges.len(), 1);
+
+        let displayed = join_line_ranges(
+            tool.output.trim_end(),
+            &meta.output_line_ranges,
+            0..1,
+            TOOL_OUTPUT_LINE_MAX_CHARS,
+        );
+        assert_eq!(displayed.chars().count(), TOOL_OUTPUT_LINE_MAX_CHARS + 1);
+        assert!(displayed.ends_with('\u{2026}'));
+        // Original tool output stays untouched for clipboard copy.
+        assert_eq!(tool.output.len(), 26_000);
+
+        // Cache returns identical Arc on repeat lookup.
+        let again = cache.get((0, 0, 0), &tool);
+        assert!(Arc::ptr_eq(&meta, &again));
     }
 }
