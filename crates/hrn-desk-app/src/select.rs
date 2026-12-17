@@ -467,7 +467,7 @@ impl Desk {
         let selected = !selection.is_empty();
         drop(st);
         if selected {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
         cx.notify();
     }
@@ -492,7 +492,7 @@ impl Desk {
         };
         if changed {
             if selected && !self.focus.is_focused(window) {
-                window.focus(&self.focus);
+                window.focus(&self.focus, cx);
             }
             cx.notify();
         }

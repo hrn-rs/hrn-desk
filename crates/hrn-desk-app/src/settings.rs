@@ -182,7 +182,7 @@ impl Desk {
                 window,
                 |desk, _, event: &InputEvent, window, cx| match event {
                     InputEvent::Submit { .. } => desk.save_settings(cx),
-                    InputEvent::Cancel => window.focus(&desk.focus),
+                    InputEvent::Cancel => window.focus(&desk.focus, cx),
                     InputEvent::Changed => {
                         if let Some(s) = desk.settings.as_mut() {
                             s.errors.clear();
@@ -223,7 +223,7 @@ impl Desk {
             window,
             |desk, _, event: &InputEvent, window, cx| match event {
                 InputEvent::Submit { .. } => desk.apply_remote_url(cx),
-                InputEvent::Cancel => window.focus(&desk.focus),
+                InputEvent::Cancel => window.focus(&desk.focus, cx),
                 InputEvent::Changed => cx.notify(),
                 _ => {}
             },
@@ -257,14 +257,14 @@ impl Desk {
             scroll: ScrollHandle::new(),
             _subs: subs,
         });
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         cx.notify();
     }
 
     pub fn close_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.settings.take().is_some() {
             self.save_prefs(cx);
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }

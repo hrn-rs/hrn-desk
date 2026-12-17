@@ -10,9 +10,9 @@ use gpui::{
     EventEmitter, FocusHandle, Focusable, FontStyle, FontWeight, GlobalElementId, Hitbox,
     HitboxBehavior, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, PaintQuad, ParentElement, Pixels, Point,
-    Render, ScrollWheelEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Task,
-    TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font, hsla, point, px,
-    relative, size,
+    Render, ScrollEvent, ShapedLine, SharedString, StrikethroughStyle, Style, Styled, Task,
+    TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, actions, div, fill, font, hsla,
+    point, px, relative, size,
 };
 use hrn_desk_core::Client;
 use hrn_desk_core::pane_ws::{PaneEvent, PaneWriter, attach_pane};
@@ -140,7 +140,7 @@ impl TerminalView {
                 let pump = cx.spawn(async move |this, cx| {
                     while let Some(first) = rx.next().await {
                         let mut batch = vec![first];
-                        while let Ok(Some(event)) = rx.try_next() {
+                        while let Ok(event) = rx.try_recv() {
                             batch.push(event);
                         }
                         if this
@@ -275,7 +275,7 @@ impl TerminalView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         let Some((col, row)) = self.cell_at(event.position) else {
             return;
         };
@@ -302,7 +302,7 @@ impl TerminalView {
         }
     }
 
-    fn on_scroll(&mut self, event: &ScrollWheelEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_scroll(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
         let line_h = self.metrics.map_or(px(17.), |m| m.line_h);
         self.scroll_accum += f32::from(event.delta.pixel_delta(line_h).y) / f32::from(line_h);
         let lines = self.scroll_accum.trunc() as i32;
@@ -336,7 +336,7 @@ impl Render for TerminalView {
             .on_action(cx.listener(Self::paste))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::on_mouse_down))
             .on_mouse_move(cx.listener(Self::on_mouse_move))
-            .on_scroll_wheel(cx.listener(Self::on_scroll))
+            .on_scroll(cx.listener(Self::on_scroll))
             .child(TerminalGrid { view: cx.entity() })
     }
 }
@@ -431,14 +431,6 @@ pub struct GridPaint {
     overlay_lines: Vec<(Point<Pixels>, ShapedLine)>,
     line_h: Pixels,
     _hitbox: Hitbox,
-}
-
-impl IntoElement for TerminalGrid {
-    type Element = Self;
-
-    fn into_element(self) -> Self::Element {
-        self
-    }
 }
 
 fn metrics(window: &Window) -> Metrics {
@@ -723,13 +715,13 @@ impl Element for TerminalGrid {
                 window.paint_quad(quad);
             }
             for (origin, line) in &state.lines {
-                let _ = line.paint(*origin, state.line_h, window, cx);
+                let _ = line.paint(*origin, state.line_h, TextAlign::Left, None, window, cx);
             }
             for quad in state.overlay.drain(..) {
                 window.paint_quad(quad);
             }
             for (origin, line) in &state.overlay_lines {
-                let _ = line.paint(*origin, state.line_h, window, cx);
+                let _ = line.paint(*origin, state.line_h, TextAlign::Left, None, window, cx);
             }
         });
     }

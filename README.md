@@ -5,8 +5,7 @@ window drives the whole `hrn mux` fleet: workspaces and tabs running Claude Code
 Antigravity (AGY), hrn and plain shells, an inbox of tabs that need a decision, a structured
 transcript per tab, and the raw PTY one key away.
 
-Rendering is [`gpui-hrn`](https://github.com/hrn-rs/gpui-hrn), a GPUI fork with Windows 11 system
-backdrops. The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
+Rendering is upstream [GPUI](https://gpui.rs) 0.3 (`gpui` + `gpui_platform`, wgpu on Linux). The daemon is reached over loopback HTTP, SSE and a PTY WebSocket.
 
 ![Transcript with an ask card](docs/assets/hrn_01_transcript_framed.png)
 
@@ -180,9 +179,9 @@ Settings > Remote turns on the daemon's phone listener and pairs phones with it:
 
 ## Window
 
-On Windows 11 22H2+ the window uses the Acrylic system backdrop. When the system does not blur
-(remote desktop, older Windows) the base turns opaque, so nothing behind the window is readable;
-gpui-hrn re-checks the session type when the window is activated.
+The window asks for a blurred background. Upstream GPUI 0.3 has no Windows system backdrops, no
+in-window backdrop blur and no way to ask whether the compositor blurs, so glass panels use a flat
+tint and the base stays translucent.
 
 ## Keys
 
@@ -245,15 +244,8 @@ target\release\hrn-desk.exe --mock          # offline demo fleet, writes only to
 
 ## gpui dependency
 
-`gpui` is a git dependency on a `hrn-rs/gpui-hrn` tag pinned in `Cargo.toml`. To build against a
-sibling checkout without touching `Cargo.lock`, create `.cargo/config.toml` (git-ignored):
-
-```toml
-paths = ["../gpui-hrn"]
-```
-
-The checkout must match the pinned tag's version and dependency set; cargo warns when it does
-not. Cargo still loads the git source once, so run `cargo fetch` online before working offline.
+`gpui` and `gpui_platform` come from crates.io at 0.3.0. To build against a local GPUI checkout,
+add a `[patch.crates-io]` entry for both crates in `Cargo.toml`.
 
 ## Checks
 

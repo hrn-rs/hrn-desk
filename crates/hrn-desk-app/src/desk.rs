@@ -284,7 +284,6 @@ pub struct Desk {
     pub(crate) mock_dir: Option<PathBuf>,
     pub(crate) blur: bool,
     /// Palette the window frame was last set to.
-    pub(crate) frame_mode: Option<Mode>,
     pub(crate) toast: Option<(String, Instant)>,
     pub(crate) approval_seen: HashMap<String, Instant>,
     pub(crate) smoke: SmokeStats,
@@ -381,10 +380,6 @@ impl Desk {
     pub(crate) fn apply_theme(&mut self, window: &mut Window) {
         let mode = self.theme_mode(window);
         crate::theme::set_mode(mode);
-        if self.frame_mode != Some(mode) {
-            self.frame_mode = Some(mode);
-            window.set_frame_dark(Some(mode == Mode::Dark));
-        }
     }
 
     pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -395,7 +390,7 @@ impl Desk {
         let pump = cx.spawn(async move |this, cx| {
             while let Some(first) = rx.next().await {
                 let mut batch = vec![first];
-                while let Ok(Some(msg)) = rx.try_next() {
+                while let Ok(msg) = rx.try_recv() {
                     batch.push(msg);
                 }
                 if this
@@ -420,7 +415,7 @@ impl Desk {
                 InputEvent::Submit { to_parent, steer } => {
                     desk.submit_composer(*to_parent, *steer, cx);
                 }
-                InputEvent::Cancel => window.focus(&desk.focus),
+                InputEvent::Cancel => window.focus(&desk.focus, cx),
                 InputEvent::PasteImage(image) => desk.paste_image(image, cx),
                 _ => {}
             },
@@ -472,7 +467,6 @@ impl Desk {
         };
         let mut desk = Self {
             blur: opts.blur,
-            frame_mode: None,
             opts,
             backend,
             store,
@@ -484,7 +478,7 @@ impl Desk {
             tab_streams: HashMap::new(),
             recent_tabs: Vec::new(),
             mux_stream,
-            list: ListState::new(0, ListAlignment::Bottom, px(600.)).smooth_wheel(),
+            list: ListState::new(0, ListAlignment::Bottom, px(600.)),
             sel: crate::select::Shared::default(),
             fleet_scroll: ScrollHandle::new(),
             rows: Vec::new(),
@@ -1206,10 +1200,10 @@ impl Desk {
         self.set_view_mode(&tab.id, next, cx);
         if next == ViewMode::Terminal {
             if let Some(term) = self.terminals.get(&tab.id) {
-                window.focus(&term.focus_handle(cx));
+                window.focus(&term.focus_handle(cx), cx);
             }
         } else {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
         }
     }
 
@@ -1618,7 +1612,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         self.palette = None;
-        window.focus(&self.focus);
+        window.focus(&self.focus, cx);
         if matches!(action, PaletteAction::Tab(_) | PaletteAction::Workspace(_)) {
             self.settings = None;
         }
@@ -1857,7 +1851,7 @@ impl Desk {
                     }
                     InputEvent::Cancel => {
                         desk.palette = None;
-                        window.focus(&desk.focus);
+                        window.focus(&desk.focus, cx);
                     }
                     InputEvent::Submit { .. } => {
                         let selected = desk.palette.as_ref().map_or(0, |p| p.selected);
@@ -1870,7 +1864,7 @@ impl Desk {
                 cx.notify();
             },
         );
-        window.focus(&input.focus_handle(cx));
+        window.focus(&input.focus_handle(cx), cx);
         self.palette = Some(PaletteState {
             input,
             selected: 0,
@@ -2026,7 +2020,7 @@ impl Desk {
             desk.modal = None;
             desk.menu = None;
             if desk.palette.take().is_some() {
-                window.focus(&desk.focus);
+                window.focus(&desk.focus, cx);
                 cx.notify();
             } else {
                 desk.open_palette(window, cx);
@@ -2050,7 +2044,7 @@ impl Desk {
             if !layered {
                 desk.close_settings(window, cx);
             }
-            window.focus(&desk.focus);
+            window.focus(&desk.focus, cx);
             cx.notify();
         }))
         .on_action(cx.listener(|desk, _: &ToggleBlur, _, cx| {
@@ -2077,7 +2071,7 @@ impl Desk {
             cx.listener(|desk, _: &Deny, _, cx| desk.resolve_approval(ApprovalDecision::Deny, cx)),
         )
         .on_action(cx.listener(|desk, _: &FocusComposer, window, cx| {
-            window.focus(&desk.composer.focus_handle(cx));
+            window.focus(&desk.composer.focus_handle(cx), cx);
         }))
         .on_action(|_: &Quit, _, cx| cx.quit())
         .on_action(cx.listener(|desk, _: &NewTab, window, cx| {
@@ -2241,7 +2235,7 @@ mod tests {
         let (desk, cx) = mock_desk(cx);
         desk.update_in(cx, |d, window, cx| {
             d.select_tab("tab_ops_tf", cx);
-            window.focus(&d.focus);
+            window.focus(&d.focus, cx);
         });
         for keys in ["y", "a", "n"] {
             cx.simulate_keystrokes(keys);
@@ -2254,7 +2248,7 @@ mod tests {
 
         desk.update_in(cx, |d, window, cx| {
             d.select_tab("tab_core_dag", cx);
-            window.focus(&d.focus);
+            window.focus(&d.focus, cx);
         });
         cx.simulate_keystrokes("n");
         assert_eq!(pending(&desk, "tab_core_dag", cx), 0);
@@ -2266,7 +2260,7 @@ mod tests {
         let (desk, cx) = mock_desk(cx);
         desk.update_in(cx, |d, window, cx| {
             d.select_tab("tab_ops_tf", cx);
-            window.focus(&d.focus);
+            window.focus(&d.focus, cx);
             let ti = d.turns.len() - 1;
             let segs = d.turn_segments(ti);
             let prompt = &segs[0];
@@ -2514,7 +2508,7 @@ mod tests {
         let (desk, cx) = mock_desk(cx);
         desk.update_in(cx, |d, window, cx| {
             d.select_tab("tab_core_dag", cx);
-            window.focus(&d.focus);
+            window.focus(&d.focus, cx);
             assert!(d.prefs.full_reasoning);
             assert_eq!(d.prefs.tool_cards, ToolCards::Expanded);
             assert!(d.all_unfolded());
@@ -2553,7 +2547,7 @@ mod tests {
         let scratch = std::env::temp_dir();
         assert!(config_path.starts_with(&scratch), "{config_path:?}");
         assert!(prefs_path.starts_with(&scratch), "{prefs_path:?}");
-        desk.update_in(cx, |d, window, _| window.focus(&d.focus));
+        desk.update_in(cx, |d, window, cx| window.focus(&d.focus, cx));
         cx.simulate_keystrokes("ctrl-,");
         desk.update_in(cx, |d, _, cx| {
             let s = d.settings.as_mut().expect("Ctrl+, opens Settings");

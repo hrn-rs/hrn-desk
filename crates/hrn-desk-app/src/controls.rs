@@ -568,7 +568,7 @@ impl Desk {
         cx: &mut Context<Self>,
     ) {
         let focus = cx.focus_handle();
-        window.focus(&focus);
+        window.focus(&focus, cx);
         self.palette = None;
         self.menu = Some(MenuState {
             target,
@@ -590,7 +590,7 @@ impl Desk {
 
     pub(crate) fn close_menu(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.menu.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -609,7 +609,7 @@ impl Desk {
             "enter" | "space" => {
                 let selected = menu.selected;
                 if let Some(item) = self.menu_items().into_iter().nth(selected) {
-                    window.focus(&self.focus);
+                    window.focus(&self.focus, cx);
                     self.run_control(item.control, window, cx);
                 }
             }
@@ -653,7 +653,7 @@ impl Desk {
                 .hover(|d| d.bg(tone(0.06)))
                 .cursor_pointer()
                 .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
-                    window.focus(&desk.focus);
+                    window.focus(&desk.focus, cx);
                     desk.run_control(control.clone(), window, cx);
                 }))
                 .child(item.label)
@@ -792,8 +792,8 @@ impl Desk {
         let focus = cx.focus_handle();
         let first_is_picker = matches!(kind, ModalKind::NewTab { .. });
         match fields.first() {
-            Some(field) if !first_is_picker => window.focus(&field.input.focus_handle(cx)),
-            _ => window.focus(&focus),
+            Some(field) if !first_is_picker => window.focus(&field.input.focus_handle(cx), cx),
+            _ => window.focus(&focus, cx),
         }
         self.modal = Some(ModalState {
             kind,
@@ -866,7 +866,7 @@ impl Desk {
 
     pub(crate) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.modal.take().is_some() {
-            window.focus(&self.focus);
+            window.focus(&self.focus, cx);
             cx.notify();
         }
     }
@@ -899,8 +899,8 @@ impl Desk {
             Some(next)
         };
         match field.and_then(|i| modal.fields.get(i)) {
-            Some(f) => window.focus(&f.input.focus_handle(cx)),
-            None => window.focus(&modal.focus),
+            Some(f) => window.focus(&f.input.focus_handle(cx), cx),
+            None => window.focus(&modal.focus, cx),
         }
         cx.notify();
     }
@@ -1145,7 +1145,7 @@ impl Desk {
                     .on_click(cx.listener(move |desk, _: &ClickEvent, window, cx| {
                         desk.set_modal_driver(driver, cx);
                         if let Some(modal) = desk.modal.as_ref() {
-                            window.focus(&modal.focus);
+                            window.focus(&modal.focus, cx);
                         }
                         cx.notify();
                     }))

@@ -22,7 +22,6 @@ pub const ICONS: &str = "Segoe Fluent Icons";
 
 pub const TITLEBAR_HEIGHT: f32 = 40.;
 pub const RAIL_WIDTH: f32 = 300.;
-pub const GLASS_BLUR: f32 = 28.;
 pub const STAGE_MAX_WIDTH: f32 = 920.;
 
 /// sRGB hex plus alpha, written the way THEME_ARCHITECTURE_PLAN.md lists the tokens.
@@ -277,6 +276,7 @@ pub fn ambient(density: f32) -> Div {
                 offset: point(px(0.), px(0.)),
                 blur_radius: px(blur),
                 spread_radius: px(40.),
+                inset: false,
             }])
     };
     div()
@@ -321,14 +321,10 @@ pub fn glass(blur: bool) -> Div {
             offset: point(px(0.), px(if light { 14. } else { 18. })),
             blur_radius: px(if light { 36. } else { 44. }),
             spread_radius: px(if light { -8. } else { -6. }),
+            inset: false,
         }]);
     if blur {
-        panel
-            .backdrop_blur(px(GLASS_BLUR))
-            .backdrop_saturation(p.glass_saturation)
-            .backdrop_tint(p.glass_tint.hsla())
-            .backdrop_noise(0.018)
-            .backdrop_highlight(p.glass_highlight)
+        panel.bg(p.glass_tint.hsla())
     } else {
         panel.bg(p.elevated.hsla())
     }

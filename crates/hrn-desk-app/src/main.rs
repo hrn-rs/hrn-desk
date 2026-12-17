@@ -21,8 +21,8 @@ mod widgets;
 use std::path::PathBuf;
 
 use gpui::{
-    App, AppContext, Application, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance,
-    WindowBounds, WindowOptions, px, size,
+    App, AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
+    WindowOptions, px, size,
 };
 
 use crate::desk::{Desk, Options, Smoke};
@@ -185,7 +185,7 @@ fn main() {
         }
     };
 
-    Application::new()
+    gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             desk::bind_keys(cx);
@@ -199,39 +199,41 @@ fn main() {
                 .select
                 .as_deref()
                 .and_then(settings::Section::from_select);
-            let window = cx
-                .open_window(
-                    WindowOptions {
-                        window_bounds: Some(WindowBounds::Windowed(bounds)),
-                        window_min_size: Some(size(px(960.), px(600.))),
-                        titlebar: Some(TitlebarOptions {
-                            title: Some("hrn desk".into()),
-                            appears_transparent: true,
-                            traffic_light_position: None,
-                        }),
-                        window_background: WindowBackgroundAppearance::AcrylicBackdrop,
-                        app_id: Some("hrn.desk".into()),
-                        focus: !args.no_activate,
-                        show: !args.hidden,
-                        ..Default::default()
-                    },
-                    |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
-                )
-                .expect("open window");
-            window
-                .update(cx, |desk, window, cx| {
-                    window.focus(&desk.focus_handle(cx));
-                    if !attach.is_empty() {
-                        desk.drop_paths(&attach, cx);
-                        window.focus(&desk.composer.focus_handle(cx));
-                    }
-                    if let Some(section) = open_settings {
-                        desk.open_settings(section, window, cx);
-                    }
-                    cx.notify();
-                })
-                .ok();
-            cx.on_window_closed(|cx| cx.quit()).detach();
+            let opening = cx.open_window(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(bounds)),
+                    window_min_size: Some(size(px(960.), px(600.))),
+                    titlebar: Some(TitlebarOptions {
+                        title: Some("hrn desk".into()),
+                        appears_transparent: true,
+                        traffic_light_position: None,
+                    }),
+                    window_background: WindowBackgroundAppearance::Blurred,
+                    app_id: Some("hrn.desk".into()),
+                    focus: !args.no_activate,
+                    show: !args.hidden,
+                    ..Default::default()
+                },
+                |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
+            );
+            cx.spawn(async move |cx| {
+                let window = opening.await.expect("open window");
+                window
+                    .update(cx, |desk, window, cx| {
+                        window.focus(&desk.focus_handle(cx), cx);
+                        if !attach.is_empty() {
+                            desk.drop_paths(&attach, cx);
+                            window.focus(&desk.composer.focus_handle(cx), cx);
+                        }
+                        if let Some(section) = open_settings {
+                            desk.open_settings(section, window, cx);
+                        }
+                        cx.notify();
+                    })
+                    .ok();
+            })
+            .detach();
+            cx.on_window_closed(|cx, _| cx.quit()).detach();
             if !args.no_activate {
                 cx.activate(true);
             }

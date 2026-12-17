@@ -768,7 +768,7 @@ impl Desk {
         let handle = &self.fleet_scroll;
         let (top, height) = scroll_thumb(
             f32::from(handle.bounds().size.height),
-            f32::from(handle.max_offset().height),
+            f32::from(handle.max_offset().y),
             f32::from(handle.offset().y),
         )?;
         Some(
@@ -804,10 +804,10 @@ impl Desk {
                     desk.set_view_mode(&tab_id, target, cx);
                     if target == ViewMode::Terminal {
                         if let Some(term) = desk.terminals.get(&tab_id) {
-                            window.focus(&term.focus_handle(cx));
+                            window.focus(&term.focus_handle(cx), cx);
                         }
                     } else {
-                        window.focus(&desk.focus);
+                        window.focus(&desk.focus, cx);
                     }
                 }))
                 .child(label)
@@ -1411,7 +1411,8 @@ impl Render for Desk {
             .relative()
             .on_drop(crate::attach::on_drop_listener(cx))
             .font_family(SANS)
-            .bg(base(window.backdrop_blurs(), self.prefs.tint))
+            // gpui 0.3 cannot tell whether the compositor blurs behind the window.
+            .bg(base(true, self.prefs.tint))
             .text_color(ink(W1))
             .flex()
             .flex_col()

@@ -305,7 +305,7 @@ impl TextInput {
             self.insert(&text, cx);
         } else if let Some(image) = item.entries().iter().find_map(|e| match e {
             ClipboardEntry::Image(image) => Some(image.clone()),
-            ClipboardEntry::String(_) => None,
+            ClipboardEntry::String(_) | ClipboardEntry::ExternalPaths(_) => None,
         }) {
             cx.emit(InputEvent::PasteImage(image));
         }
@@ -466,7 +466,7 @@ impl Render for TextInput {
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, _| window.focus(&this.focus)),
+                cx.listener(|this, _, window, cx| window.focus(&this.focus, cx)),
             )
             .cursor(gpui::CursorStyle::IBeam)
             .w_full()
@@ -529,14 +529,6 @@ impl Render for TextInput {
 /// Zero-size element that registers the platform input handler while focused.
 struct InputHandlerHost {
     view: Entity<TextInput>,
-}
-
-impl IntoElement for InputHandlerHost {
-    type Element = Self;
-
-    fn into_element(self) -> Self {
-        self
-    }
 }
 
 impl Element for InputHandlerHost {
@@ -734,7 +726,7 @@ mod tests {
         let (host, cx) =
             cx.add_window_view(|_, cx| Host(cx.new(|cx| TextInput::new("Message", true, cx))));
         let input = cx.read(|cx| host.read(cx).0.clone());
-        cx.update(|window, cx| window.focus(&input.focus_handle(cx)));
+        cx.update(|window, cx| window.focus(&input.focus_handle(cx), cx));
         (input, cx)
     }
 
