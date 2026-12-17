@@ -8,7 +8,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use futures::StreamExt;
 use gpui::prelude::*;
 use gpui::{
-    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListState,
+    App, Context, Entity, FocusHandle, Focusable, KeyBinding, ListAlignment, ListOffset, ListState,
     ScrollHandle, Subscription, Task, Window, WindowAppearance, actions, px,
 };
 use hrn_desk_core::autostart::{self, Progress, StartError, Step};
@@ -29,6 +29,10 @@ use hrn_desk_term::{TermEvent, TermSource, TerminalView};
 
 use crate::ask::AskDraft;
 use crate::controls::{Control, MenuState, ModalState};
+use crate::feed::{
+    JUMP_FLASH_DURATION, JumpDir, JumpFilter, current_stop_position, jump_flash_alpha,
+    message_stops, pick_jump_target,
+};
 use crate::input::{InputEvent, TextInput};
 use crate::settings::{HrnBinary, Section, SettingsState};
 
@@ -38,6 +42,11 @@ actions!(
         TogglePalette,
         NextTab,
         PrevTab,
+        PrevMessage,
+        NextMessage,
+        PrevReply,
+        NextReply,
+        JumpLatest,
         ToggleTerminal,
         Dismiss,
         ToggleBlur,
@@ -66,6 +75,7 @@ actions!(
 
 pub const ROOT_CONTEXT: &str = "HrnDesk";
 const NAV: &str = "HrnDesk && !Composer && !PaletteInput && !Terminal && !Modal";
+const FEED_NAV: &str = "HrnDesk && !Terminal && !PaletteInput && !Modal";
 const NOT_TERMINAL: &str = "HrnDesk && !Terminal";
 /// Attached terminals kept off screen; each holds up to a full scrollback (about 38 MB at
 /// 160 columns) and keeps parsing its pane's output.
@@ -113,6 +123,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("ctrl-t", NewTab, Some(NOT_TERMINAL)),
         KeyBinding::new("ctrl-shift-n", NewWorkspace, Some(NOT_TERMINAL)),
         KeyBinding::new("ctrl-e", FoldAll, Some(NOT_TERMINAL)),
+        KeyBinding::new("alt-up", PrevMessage, Some(FEED_NAV)),
+        KeyBinding::new("alt-down", NextMessage, Some(FEED_NAV)),
+        KeyBinding::new("alt-shift-up", PrevReply, Some(FEED_NAV)),
+        KeyBinding::new("alt-shift-down", NextReply, Some(FEED_NAV)),
+        KeyBinding::new("[", PrevMessage, Some(NAV)),
+        KeyBinding::new("]", NextMessage, Some(NAV)),
         KeyBinding::new("f2", RenameTab, Some(NAV)),
         KeyBinding::new("j", NextTab, Some(NAV)),
         KeyBinding::new("k", PrevTab, Some(NAV)),
@@ -236,6 +252,8 @@ pub enum PaletteAction {
     Command(TabCommand),
     MarkAllSeen,
     FoldAll,
+    JumpMessage(JumpFilter, JumpDir),
+    JumpLatest,
     Control(Control),
     Settings,
     Quit,
@@ -248,6 +266,18 @@ pub struct PaletteItem {
     pub detail: String,
     pub action: PaletteAction,
 }
+
+/// Active smooth-scroll jump target inside the virtualized feed list.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct JumpTarget {
+    pub row_ix: usize,
+    pub going_down: bool,
+    pub started: Instant,
+}
+
+const JUMP_TOP_MARGIN_PX: f32 = 16.0;
+const JUMP_MAX_GLIDE_ROWS: usize = 16;
+const JUMP_GLIDE_TIMEOUT: Duration = Duration::from_millis(380);
 
 pub struct Desk {
     pub(crate) opts: Options,
@@ -264,6 +294,10 @@ pub struct Desk {
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
     pub(crate) feed_smooth: crate::scroll::SmoothScroll,
+    pub(crate) jump_target: Option<JumpTarget>,
+    pub(crate) jump_focus: Option<usize>,
+    pub(crate) jump_flash: Option<(usize, Instant)>,
+    pub(crate) last_feed_inset: f32,
     pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) fleet_smooth: crate::scroll::SmoothScroll,
@@ -534,6 +568,10 @@ impl Desk {
             mux_stream,
             list: ListState::new(0, ListAlignment::Bottom, px(600.)),
             feed_smooth: crate::scroll::SmoothScroll::feed(),
+            jump_target: None,
+            jump_focus: None,
+            jump_flash: None,
+            last_feed_inset: 142.,
             sel: crate::select::Shared::default(),
             fleet_scroll: ScrollHandle::new(),
             fleet_smooth: crate::scroll::SmoothScroll::panel(),
@@ -1066,6 +1104,9 @@ impl Desk {
         }
         let Some(tab) = self.selected_tab().cloned() else {
             self.feed_smooth.cancel();
+            self.jump_target = None;
+            self.jump_focus = None;
+            self.jump_flash = None;
             self.list.reset(0);
             self.rows.clear();
             self.turns = Arc::default();
@@ -1082,6 +1123,9 @@ impl Desk {
         if self.list_tab.as_deref() != Some(tab.id.as_str()) {
             self.clear_selection();
             self.feed_smooth.cancel();
+            self.jump_target = None;
+            self.jump_focus = None;
+            self.jump_flash = None;
             self.list.reset(keys.len());
             self.list_tab = Some(tab.id.clone());
         } else if let Some((range, count)) = splice_for(&self.rows, &keys) {
@@ -1090,20 +1134,257 @@ impl Desk {
         self.rows = keys;
     }
 
-    /// Advances active Zen/Firefox MSD scroll springs using real wall-clock `dt` and keeps
-    /// requesting compositor frames while any axis is still gliding.
+    /// Opacity (0..1) of the brief jump highlight for `row_ix`, or `0.0` when inactive.
+    pub(crate) fn jump_flash_alpha(&self, row_ix: usize) -> f32 {
+        match self.jump_flash {
+            Some((ix, at)) if ix == row_ix => jump_flash_alpha(at.elapsed()),
+            _ => 0.0,
+        }
+    }
+
+    /// True when the feed is detached from the bottom tail (user scrolled up to read earlier turns).
+    pub(crate) fn is_feed_scrolled_up(&self) -> bool {
+        let count = self.list.item_count();
+        count > 0 && self.list.logical_scroll_top().item_ix < count
+    }
+
+    /// `(current_1based, total, can_prev, can_next)` for the compact message jump pill in the
+    /// stage header; returns `None` when fewer than two navigable messages exist.
+    pub(crate) fn message_nav_state(&self) -> Option<(usize, usize, bool, bool)> {
+        let stops = message_stops(&self.rows, &self.turns, JumpFilter::AllMessages);
+        if stops.len() < 2 {
+            return None;
+        }
+        let count = self.list.item_count();
+        let top = self.list.logical_scroll_top();
+        let pinned_bottom = top.item_ix >= count;
+        let focused = self.jump_target.map(|t| t.row_ix).or(self.jump_focus);
+        let (cur, total) = current_stop_position(&stops, top.item_ix, pinned_bottom, focused)?;
+        let viewport = self.list.viewport_bounds();
+        let last_offscreen = stops.last().is_some_and(|&last| {
+            self.list
+                .bounds_for_item(last)
+                .is_some_and(|b| b.origin.y < viewport.origin.y - px(24.))
+        });
+        let can_prev = pick_jump_target(
+            &stops,
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            pinned_bottom,
+            last_offscreen,
+            focused,
+            JumpDir::Prev,
+        )
+        .is_some();
+        let can_next = pick_jump_target(
+            &stops,
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            pinned_bottom,
+            last_offscreen,
+            focused,
+            JumpDir::Next,
+        )
+        .is_some();
+        Some((cur, total, can_prev, can_next))
+    }
+
+    /// Jumps smoothly via Zen MSD physics to the previous/next user or agent message and flashes it.
+    pub fn jump_message(&mut self, filter: JumpFilter, dir: JumpDir, cx: &mut Context<Self>) {
+        if self.settings.is_some() {
+            return;
+        }
+        let Some(tab) = self.selected_tab() else {
+            return;
+        };
+        if self.view_mode(tab) != ViewMode::Feed {
+            return;
+        }
+        let stops = message_stops(&self.rows, &self.turns, filter);
+        if stops.is_empty() {
+            return;
+        }
+        let count = self.list.item_count();
+        let top = self.list.logical_scroll_top();
+        let pinned_bottom = top.item_ix >= count;
+        let viewport = self.list.viewport_bounds();
+        let viewport_h = f32::from(viewport.size.height);
+        let focused = self.jump_target.map(|t| t.row_ix).or(self.jump_focus);
+        let last_offscreen = stops.last().is_some_and(|&last| {
+            self.list
+                .bounds_for_item(last)
+                .is_some_and(|b| b.origin.y < viewport.origin.y - px(24.))
+        });
+        let Some(target_row) = pick_jump_target(
+            &stops,
+            top.item_ix,
+            f32::from(top.offset_in_item),
+            pinned_bottom,
+            last_offscreen,
+            focused,
+            dir,
+        ) else {
+            return;
+        };
+
+        let now = Instant::now();
+        self.jump_focus = Some(target_row);
+        self.jump_flash = Some((target_row, now));
+
+        if viewport_h <= 0.0 {
+            self.list.scroll_to(ListOffset {
+                item_ix: target_row,
+                offset_in_item: px(0.),
+            });
+            self.jump_target = None;
+            self.feed_smooth.cancel();
+            cx.notify();
+            return;
+        }
+
+        let desired_top = viewport.origin.y + px(JUMP_TOP_MARGIN_PX);
+        if let Some(bounds) = self.list.bounds_for_item(target_row) {
+            let err = f32::from(bounds.origin.y - desired_top);
+            let going_down = err >= 0.0;
+            self.jump_target = Some(JumpTarget {
+                row_ix: target_row,
+                going_down,
+                started: now,
+            });
+            self.feed_smooth.retarget(err, now);
+        } else {
+            let cur_ix = if pinned_bottom { count } else { top.item_ix };
+            let going_down = target_row > cur_ix;
+            if target_row.abs_diff(cur_ix) > JUMP_MAX_GLIDE_ROWS {
+                self.list.scroll_to(ListOffset {
+                    item_ix: target_row,
+                    offset_in_item: px(0.),
+                });
+                self.jump_target = None;
+                self.feed_smooth.cancel();
+            } else {
+                self.jump_target = Some(JumpTarget {
+                    row_ix: target_row,
+                    going_down,
+                    started: now,
+                });
+                let kick = if going_down {
+                    viewport_h * 0.85
+                } else {
+                    -viewport_h * 0.85
+                };
+                self.feed_smooth.retarget(kick, now);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Smoothly returns to the latest message at the bottom and re-engages sticky tail follow.
+    pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
+        self.jump_target = None;
+        self.jump_focus = None;
+        let count = self.list.item_count();
+        let top = self.list.logical_scroll_top();
+        if count == 0 || top.item_ix >= count {
+            self.feed_smooth.cancel();
+            return;
+        }
+        let now = Instant::now();
+        let max_y = f32::from(self.list.max_offset_for_scrollbar().y) + self.last_feed_inset;
+        let cur_y = (-f32::from(self.list.scroll_px_offset_for_scrollbar().y)).max(0.0);
+        let dist = (max_y - cur_y).max(0.0);
+        if dist <= 2400.0 && count.saturating_sub(top.item_ix) <= 20 {
+            self.feed_smooth.retarget(dist + 80.0, now);
+        } else {
+            self.feed_smooth.cancel();
+            self.list.scroll_to_end();
+        }
+        cx.notify();
+    }
+
+    /// Advances active Zen/Firefox MSD scroll springs, active jump targets and flash fades using
+    /// real wall-clock `dt`, requesting the next compositor frame while any animation is running.
     pub(crate) fn tick_smooth_scroll(&mut self, feed_inset: f32, window: &mut Window) {
+        self.last_feed_inset = feed_inset;
         let now = Instant::now();
         let mut active = false;
+
+        if self
+            .jump_flash
+            .is_some_and(|(_, at)| at.elapsed() >= JUMP_FLASH_DURATION)
+        {
+            self.jump_flash = None;
+        }
+        if self.jump_flash.is_some() {
+            active = true;
+        }
+
         if self.settings.is_none() {
+            if let Some(target) = self.jump_target {
+                let count = self.list.item_count();
+                let viewport = self.list.viewport_bounds();
+                let viewport_h = f32::from(viewport.size.height);
+                let desired_top = viewport.origin.y + px(JUMP_TOP_MARGIN_PX);
+                if target.row_ix >= count || viewport_h <= 0.0 {
+                    self.jump_target = None;
+                } else if let Some(item_bounds) = self.list.bounds_for_item(target.row_ix) {
+                    let err = f32::from(item_bounds.origin.y - desired_top);
+                    let top = self.list.logical_scroll_top();
+                    let at_bottom = top.item_ix >= count && err > 0.0;
+                    let at_top =
+                        top.item_ix == 0 && f32::from(top.offset_in_item) <= 0.5 && err < 0.0;
+                    let already_in_bottom_window = !target.going_down
+                        && err > 0.0
+                        && item_bounds.bottom() <= viewport.bottom();
+                    if at_bottom
+                        || at_top
+                        || already_in_bottom_window
+                        || (err.abs() <= 1.0 && !self.feed_smooth.is_active())
+                    {
+                        self.jump_target = None;
+                        self.feed_smooth.cancel();
+                    } else {
+                        self.feed_smooth.retarget(err, now);
+                    }
+                } else {
+                    let top = self.list.logical_scroll_top();
+                    let overshot = (!target.going_down && top.item_ix < target.row_ix)
+                        || (target.going_down
+                            && top.item_ix > target.row_ix
+                            && top.item_ix < count);
+                    if overshot || target.started.elapsed() >= JUMP_GLIDE_TIMEOUT {
+                        self.list.scroll_to(ListOffset {
+                            item_ix: target.row_ix,
+                            offset_in_item: px(0.),
+                        });
+                        self.jump_target = None;
+                        self.feed_smooth.cancel();
+                    } else if self.feed_smooth.remaining().abs() < viewport_h * 0.4 {
+                        let kick = if target.going_down {
+                            viewport_h * 0.85
+                        } else {
+                            -viewport_h * 0.85
+                        };
+                        self.feed_smooth.retarget(kick, now);
+                    }
+                }
+            }
+
             active |= crate::scroll::apply_to_bottom_list(
                 &mut self.feed_smooth,
                 &self.list,
                 feed_inset,
                 now,
             );
+            if let Some(target) = self.jump_target
+                && !self.feed_smooth.is_active()
+                && self.list.bounds_for_item(target.row_ix).is_some()
+            {
+                self.jump_target = None;
+            }
         } else {
             self.feed_smooth.cancel();
+            self.jump_target = None;
         }
         active |=
             crate::scroll::apply_to_scroll_handle(&mut self.fleet_smooth, &self.fleet_scroll, now);
@@ -1767,6 +2048,8 @@ impl Desk {
             }
             PaletteAction::Quit => cx.quit(),
             PaletteAction::FoldAll => self.fold_all(cx),
+            PaletteAction::JumpMessage(filter, dir) => self.jump_message(filter, dir, cx),
+            PaletteAction::JumpLatest => self.jump_to_latest(cx),
             PaletteAction::Control(control) => self.run_control(control, window, cx),
             PaletteAction::SwitchTransport(transport) => {
                 self.post_tab_action("switch-transport", cx, move |client, tab| {
@@ -1935,6 +2218,35 @@ impl Desk {
                         PaletteAction::Command(TabCommand::SetMode { mode: mode.into() }),
                     ));
                 }
+            }
+        }
+        if self
+            .selected_tab()
+            .is_some_and(|t| self.view_mode(t) == ViewMode::Feed)
+            && !self.rows.is_empty()
+        {
+            items.push(cmd(
+                "Previous message",
+                "Alt+\u{2191}",
+                PaletteAction::JumpMessage(JumpFilter::AllMessages, JumpDir::Prev),
+            ));
+            items.push(cmd(
+                "Next message",
+                "Alt+\u{2193}",
+                PaletteAction::JumpMessage(JumpFilter::AllMessages, JumpDir::Next),
+            ));
+            items.push(cmd(
+                "Previous agent reply",
+                "Alt+Shift+\u{2191}",
+                PaletteAction::JumpMessage(JumpFilter::AgentReplies, JumpDir::Prev),
+            ));
+            items.push(cmd(
+                "Next agent reply",
+                "Alt+Shift+\u{2193}",
+                PaletteAction::JumpMessage(JumpFilter::AgentReplies, JumpDir::Next),
+            ));
+            if self.is_feed_scrolled_up() {
+                items.push(cmd("Jump to latest", "bottom", PaletteAction::JumpLatest));
             }
         }
         items.push(cmd("Settings", "Ctrl+,", PaletteAction::Settings));
@@ -2162,6 +2474,19 @@ impl Desk {
         }))
         .on_action(cx.listener(|desk, _: &NextTab, _, cx| desk.step_tab(1, cx)))
         .on_action(cx.listener(|desk, _: &PrevTab, _, cx| desk.step_tab(-1, cx)))
+        .on_action(cx.listener(|desk, _: &PrevMessage, _, cx| {
+            desk.jump_message(JumpFilter::AllMessages, JumpDir::Prev, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &NextMessage, _, cx| {
+            desk.jump_message(JumpFilter::AllMessages, JumpDir::Next, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &PrevReply, _, cx| {
+            desk.jump_message(JumpFilter::AgentReplies, JumpDir::Prev, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &NextReply, _, cx| {
+            desk.jump_message(JumpFilter::AgentReplies, JumpDir::Next, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &JumpLatest, _, cx| desk.jump_to_latest(cx)))
         .on_action(
             cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
         )
@@ -3229,6 +3554,171 @@ mod tests {
                 (actual_fleet - expected_fleet).abs() < 2.0,
                 "expected fleet scroll ~{expected_fleet}, got {actual_fleet}"
             );
+        });
+    }
+
+    #[gpui::test]
+    fn message_jump_shortcuts_navigate_replies_and_work_from_composer(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        cx.simulate_resize(gpui::size(px(1024.), px(420.)));
+        let tab_id = "tab_dir".to_owned();
+        desk.update(cx, |d, cx| {
+            d.select_tab(&tab_id, cx);
+            d.store.timelines.remove(&tab_id);
+            let mut seq = 0u64;
+            let mut events = Vec::new();
+            for t in 0..8 {
+                let turn_id = format!("jmp_t{t}");
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_500_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s_tool".into()),
+                    sub_id: None,
+                    event: TabEvent::TurnStart {
+                        turn_id: turn_id.clone(),
+                        user_text: format!("User question {t}\n\nDetails for turn {t}."),
+                        client_msg_id: None,
+                    },
+                });
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_500_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s_tool".into()),
+                    sub_id: None,
+                    event: TabEvent::ToolStart {
+                        call_id: format!("tc_{t}"),
+                        name: "Read".into(),
+                        arguments: r#"{"path":"src/main.rs"}"#.into(),
+                    },
+                });
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_500_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s_reply".into()),
+                    sub_id: None,
+                    event: TabEvent::TextDelta {
+                        delta: format!("Agent answer {t}\n\nParagraph for turn {t}."),
+                        block_id: None,
+                    },
+                });
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_500_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s_reply".into()),
+                    sub_id: None,
+                    event: TabEvent::TurnDone {
+                        turn_id,
+                        model: None,
+                        text: String::new(),
+                        usage: None,
+                        context_window: None,
+                        context_used: None,
+                    },
+                });
+            }
+            d.store.apply_tab_events(&tab_id, &events);
+            d.sync_list();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // 8 turns * (user + tool_step + reply_step) = 24 rows, 16 message stops (8 user + 8 reply).
+        desk.update_in(cx, |d, window, cx| {
+            window.focus(&d.focus, cx);
+            assert_eq!(d.rows.len(), 24);
+            let all = message_stops(&d.rows, &d.turns, JumpFilter::AllMessages);
+            let replies = message_stops(&d.rows, &d.turns, JumpFilter::AgentReplies);
+            assert_eq!(all.len(), 16);
+            assert_eq!(replies.len(), 8);
+            assert_eq!(d.message_nav_state(), Some((16, 16, true, false)));
+        });
+
+        // 1. Alt+Up jumps from 16/16 -> 15/16 (user prompt of last turn, skipping tool row) & flashes it.
+        cx.simulate_keystrokes("alt-up");
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.message_nav_state(), Some((15, 16, true, true)));
+            let target = d.jump_focus.expect("jump focus set");
+            assert_eq!(d.rows[target].step, usize::MAX);
+            assert!(d.jump_flash_alpha(target) > 0.5);
+        });
+
+        // 2. Focus composer: Alt+Up still jumps (15 -> 14, agent reply of turn 6), while '[' types normally.
+        desk.update_in(cx, |d, window, cx| {
+            window.focus(&d.composer.focus_handle(cx), cx);
+        });
+        cx.simulate_keystrokes("alt-up");
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.message_nav_state(), Some((14, 16, true, true)));
+            let target = d.jump_focus.expect("jump focus set");
+            assert_ne!(d.rows[target].step, usize::MAX, "landed on agent reply");
+        });
+
+        // 3. Alt+Shift+Up skips user prompts and jumps strictly across agent replies (14 -> 12 -> 10 -> 8).
+        cx.simulate_keystrokes("alt-shift-up");
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.message_nav_state(), Some((12, 16, true, true)));
+        });
+        cx.simulate_keystrokes("alt-shift-up");
+        cx.simulate_keystrokes("alt-shift-up");
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.message_nav_state(), Some((8, 16, true, true)));
+        });
+
+        // Step animation frames so scroll settles detached from bottom, then verify palette & jump_to_latest.
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(5));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            if desk.read_with(cx, |d, _| {
+                d.jump_target.is_none() && !d.feed_smooth.is_active()
+            }) {
+                break;
+            }
+        }
+        desk.read_with(cx, |d, _| {
+            assert!(d.is_feed_scrolled_up(), "should be detached from bottom");
+            let palette = d.palette_items("");
+            assert!(palette.iter().any(|i| i.label == "Previous message"));
+            assert!(palette.iter().any(|i| i.label == "Next agent reply"));
+            assert!(palette.iter().any(|i| i.label == "Jump to latest"));
+        });
+
+        // 4. Jump to latest smoothly returns and re-pins to bottom tail.
+        desk.update(cx, |d, cx| d.jump_to_latest(cx));
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(5));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            if desk.read_with(cx, |d, _| !d.feed_smooth.is_active()) {
+                break;
+            }
+        }
+        desk.read_with(cx, |d, _| {
+            assert!(!d.is_feed_scrolled_up(), "must re-pin sticky-to-bottom");
+            assert_eq!(d.message_nav_state(), Some((16, 16, true, false)));
         });
     }
 }

@@ -12,11 +12,11 @@ use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTr
 use hrn_desk_core::store::Priority;
 
 use crate::controls::{
-    Control, GLYPH_ADD, GLYPH_MORE, GLYPH_SEARCH, GLYPH_SETTINGS, GLYPH_STOP, MenuTarget, below,
-    icon, icon_button,
+    Control, GLYPH_ADD, GLYPH_CHEVRON_DOWN, GLYPH_CHEVRON_UP, GLYPH_MORE, GLYPH_SEARCH,
+    GLYPH_SETTINGS, GLYPH_STOP, MenuTarget, below, icon, icon_button,
 };
 use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
-use crate::feed::context_label;
+use crate::feed::{JumpDir, JumpFilter, context_label};
 use crate::settings::Section;
 use crate::theme::{
     BrandLayer, RAIL_WIDTH, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient, base,
@@ -843,6 +843,9 @@ impl Desk {
 
     fn stage_header(&self, tab: &TabDto, cx: &mut Context<Self>) -> impl IntoElement {
         let mode = self.view_mode(tab);
+        let msg_nav = (mode == ViewMode::Feed)
+            .then(|| self.message_nav_state())
+            .flatten();
         let segment = |id: &'static str,
                        label: &'static str,
                        active: bool,
@@ -898,6 +901,74 @@ impl Desk {
             .when_some(tab.model.clone(), |d, m| d.child(chip(W4).child(m)))
             .child(chip(status_level(tab).max(W4)).child(status_word(tab)))
             .child(div().flex_1())
+            .when_some(msg_nav, |d, (cur, total, can_prev, can_next)| {
+                d.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .h(px(26.))
+                        .p(px(2.))
+                        .gap(px(2.))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(tone(0.07))
+                        .child(
+                            div()
+                                .id("nav-msg-prev")
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(ink(if can_prev { W3 } else { W5 }))
+                                .when(can_prev, |b| {
+                                    b.cursor_pointer()
+                                        .hover(|s| s.bg(tone(0.07)).text_color(ink(W1)))
+                                        .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                                            desk.jump_message(
+                                                JumpFilter::AllMessages,
+                                                JumpDir::Prev,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .tooltip(tip("Previous message \u{00B7} Alt+\u{2191}"))
+                                .child(crate::icons::glyph(GLYPH_CHEVRON_UP, 10.)),
+                        )
+                        .child(
+                            div()
+                                .id("nav-msg-count")
+                                .px(px(5.))
+                                .tooltip(tip(
+                                    "Messages \u{00B7} Alt+\u{2191}/\u{2193} all \u{00B7} Alt+Shift+\u{2191}/\u{2193} agent replies",
+                                ))
+                                .child(mono(10.5, W4).child(format!("{cur}/{total}"))),
+                        )
+                        .child(
+                            div()
+                                .id("nav-msg-next")
+                                .size(px(20.))
+                                .rounded(px(5.))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .text_color(ink(if can_next { W3 } else { W5 }))
+                                .when(can_next, |b| {
+                                    b.cursor_pointer()
+                                        .hover(|s| s.bg(tone(0.07)).text_color(ink(W1)))
+                                        .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                                            desk.jump_message(
+                                                JumpFilter::AllMessages,
+                                                JumpDir::Next,
+                                                cx,
+                                            );
+                                        }))
+                                })
+                                .tooltip(tip("Next message \u{00B7} Alt+\u{2193}"))
+                                .child(crate::icons::glyph(GLYPH_CHEVRON_DOWN, 10.)),
+                        ),
+                )
+            })
             .when(
                 tab.status == TabStatus::Working && self.can_interrupt(tab),
                 |d| {
@@ -1431,6 +1502,14 @@ impl Render for Desk {
                     let view = cx.entity().downgrade();
                     move |event, _, cx| {
                         view.update(cx, |desk, cx| {
+                            let is_vertical = match event.delta {
+                                gpui::ScrollDelta::Lines(d) => d.y != 0.0,
+                                gpui::ScrollDelta::Pixels(d) => d.y != px(0.),
+                            };
+                            if is_vertical {
+                                desk.jump_target = None;
+                                desk.jump_focus = None;
+                            }
                             let handled = crate::scroll::handle_wheel_event(
                                 &mut desk.feed_smooth,
                                 event,
@@ -1444,6 +1523,34 @@ impl Render for Desk {
                         .unwrap_or(false)
                     }
                 }))
+                .when(self.is_feed_scrolled_up(), |d| {
+                    d.child(
+                        div()
+                            .id("jump-latest")
+                            .occlude()
+                            .absolute()
+                            .right(px(28.))
+                            .bottom(px(feed_inset + 8.))
+                            .child(
+                                glass(self.blur)
+                                    .id("jump-latest-btn")
+                                    .px(px(10.))
+                                    .h(px(28.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.))
+                                    .cursor_pointer()
+                                    .text_color(ink(W2))
+                                    .hover(|s| s.bg(tone(0.10)).text_color(ink(W1)))
+                                    .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                                        desk.jump_to_latest(cx);
+                                    }))
+                                    .child(crate::icons::glyph(GLYPH_CHEVRON_DOWN, 10.))
+                                    .child(mono(10.5, W2).child("Latest")),
+                            ),
+                    )
+                })
                 .into_any_element(),
         };
 

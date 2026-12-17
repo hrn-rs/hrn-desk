@@ -334,8 +334,8 @@ impl TextInput {
             }),
             "escape" => cx.emit(InputEvent::Cancel),
             "tab" => cx.emit(InputEvent::Tab { back: m.shift }),
-            "up" => cx.emit(InputEvent::Up),
-            "down" => cx.emit(InputEvent::Down),
+            "up" if !m.alt && !m.control => cx.emit(InputEvent::Up),
+            "down" if !m.alt && !m.control => cx.emit(InputEvent::Down),
             "backspace" => {
                 let to = if word {
                     prev_word(&self.text, self.caret)

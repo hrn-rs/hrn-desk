@@ -126,6 +126,29 @@ impl SmoothScroll {
         true
     }
 
+    /// Retargets the spring to a newly measured remaining distance (`+` down, `-` up) while
+    /// preserving velocity in the same direction and guaranteeing zero overshoot.
+    pub fn retarget(&mut self, remaining_down: f32, now: Instant) -> bool {
+        if !remaining_down.is_finite() {
+            return false;
+        }
+        if remaining_down.abs() < STOP_REMAINING_PX && self.velocity.abs() < STOP_VELOCITY_PX_S {
+            self.cancel();
+            return false;
+        }
+        let clamped = remaining_down.clamp(-MAX_REMAINING_PX, MAX_REMAINING_PX);
+        if self.velocity != 0.0 && self.velocity.signum() != clamped.signum() {
+            self.velocity = 0.0;
+            self.last_tick = Some(now);
+        } else if self.last_tick.is_none() {
+            self.last_tick = Some(now);
+        }
+        self.remaining = clamped;
+        let max_v = self.omega * self.remaining.abs();
+        self.velocity = self.velocity.clamp(-max_v, max_v);
+        true
+    }
+
     /// Advances the spring to `now` and returns the signed pixel step (`+` down, `-` up).
     pub fn step(&mut self, now: Instant) -> f32 {
         let Some(prev) = self.last_tick else {
@@ -481,5 +504,33 @@ mod tests {
         s.cancel();
         assert!(!s.is_active());
         assert_eq!(s.step_dt(0.016), 0.0);
+    }
+
+    #[test]
+    fn retarget_preserves_same_direction_velocity_without_overshoot() {
+        let now = Instant::now();
+        let mut s = SmoothScroll::feed();
+        s.push_pixels(500.0, now);
+        for _ in 0..8 {
+            s.step_dt(1.0 / 180.0);
+        }
+        assert!(s.velocity() > 1000.0);
+
+        // Target message enters the viewport 60px away: retarget smoothly without overshooting.
+        assert!(s.retarget(60.0, now));
+        let mut moved = 0.0;
+        let mut max_moved = 0.0f32;
+        while s.is_active() {
+            moved += s.step_dt(1.0 / 180.0);
+            max_moved = max_moved.max(moved);
+        }
+        assert!(
+            (moved - 60.0).abs() < 1e-2,
+            "expected exact 60px arrival, got {moved}"
+        );
+        assert!(
+            max_moved <= 60.01,
+            "retarget must never overshoot (max={max_moved})"
+        );
     }
 }

@@ -283,6 +283,11 @@ pub fn tone(alpha: f32) -> Hsla {
     palette().tone.alpha(alpha)
 }
 
+/// Calm brand accent tint for transient navigation highlights (Dark `#8E97E6`, Light `#5560C8`).
+pub fn accent(alpha: f32) -> Hsla {
+    palette().mark_accent.alpha(alpha)
+}
+
 /// Top rim of a card that wants attention (approval countdown, open ask).
 pub fn rim(alpha: f32) -> Div {
     let p = palette();

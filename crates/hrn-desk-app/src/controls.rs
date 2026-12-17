@@ -153,6 +153,8 @@ pub const GLYPH_STOP: &str = "\u{E71A}";
 pub const GLYPH_SEARCH: &str = "\u{E721}";
 pub const GLYPH_SETTINGS: &str = "\u{E713}";
 pub const GLYPH_CLOSE: &str = "\u{E711}";
+pub const GLYPH_CHEVRON_UP: &str = "\u{E70E}";
+pub const GLYPH_CHEVRON_DOWN: &str = "\u{E70D}";
 
 impl Desk {
     // ---- intents ----

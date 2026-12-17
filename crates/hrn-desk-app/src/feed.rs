@@ -7,6 +7,7 @@ use gpui::{
     StyledText, TextRun, Window, div, font, px,
 };
 use std::sync::Arc;
+use std::time::Duration;
 
 use hrn_desk_core::client::ArtifactBody;
 use hrn_desk_core::protocol::{
@@ -14,7 +15,7 @@ use hrn_desk_core::protocol::{
 };
 use hrn_desk_core::queue::{QueueState, QueuedPrompt, daemon_queued};
 use hrn_desk_core::settings::ToolCards;
-use hrn_desk_core::store::{ArtifactState, Item, ToolCall};
+use hrn_desk_core::store::{ArtifactState, Item, RowKey, ToolCall};
 use hrn_desk_core::{Turn, TurnState};
 
 use crate::desk::Desk;
@@ -22,8 +23,134 @@ use crate::diff::{self, LineKind};
 use crate::markdown;
 use crate::select::{SegKey, Segment, copy_button};
 use crate::theme::{
-    STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, code_bg, fail, ink, mono, mono_family, ok, tone,
+    STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, accent, code_bg, fail, ink, mono, mono_family, ok, tone,
 };
+
+/// Which feed rows count as jump stops.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpFilter {
+    /// Both user prompts and agent text replies (skips tool-only / thinking-only rows).
+    AllMessages,
+    /// Only agent text replies (skips user prompts and tool-only / thinking-only rows).
+    AgentReplies,
+}
+
+/// Direction for message-to-message jumps in the feed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum JumpDir {
+    Prev,
+    Next,
+}
+
+/// Duration of the brief accent highlight after jumping to a message.
+pub const JUMP_FLASH_DURATION: Duration = Duration::from_millis(750);
+
+/// Smooth opacity curve (0..1) for the jump highlight: 150ms hold then 600ms cubic ease-out.
+pub fn jump_flash_alpha(elapsed: Duration) -> f32 {
+    if elapsed >= JUMP_FLASH_DURATION {
+        return 0.0;
+    }
+    let ms = elapsed.as_secs_f32() * 1000.0;
+    if ms <= 150.0 {
+        1.0
+    } else {
+        let t = ((ms - 150.0) / 600.0).clamp(0.0, 1.0);
+        let inv = 1.0 - t;
+        inv * inv * inv
+    }
+}
+
+/// Sorted list-row indices in `rows` that represent navigable messages under `filter`.
+pub fn message_stops(rows: &[RowKey], turns: &[Arc<Turn>], filter: JumpFilter) -> Vec<usize> {
+    rows.iter()
+        .enumerate()
+        .filter_map(|(ix, key)| {
+            let turn = turns.get(key.turn)?;
+            if key.step == PROMPT {
+                if filter == JumpFilter::AgentReplies {
+                    return None;
+                }
+                let text = turn.user_text.trim();
+                let has_user_msg =
+                    (!text.is_empty() && system_prompt(text).is_none()) || !turn.images.is_empty();
+                has_user_msg.then_some(ix)
+            } else {
+                let step = turn.steps.get(key.step)?;
+                let has_reply = step.items.iter().any(
+                    |item| matches!(item, Item::Message { text, .. } if !text.trim().is_empty()),
+                );
+                has_reply.then_some(ix)
+            }
+        })
+        .collect()
+}
+
+/// Picks the next/previous row index to jump to from the current scroll or focused-jump anchor.
+pub fn pick_jump_target(
+    stops: &[usize],
+    anchor_row: usize,
+    anchor_offset_px: f32,
+    pinned_bottom: bool,
+    last_stop_top_offscreen: bool,
+    focused: Option<usize>,
+    dir: JumpDir,
+) -> Option<usize> {
+    if stops.is_empty() {
+        return None;
+    }
+    if let Some(focused_row) = focused {
+        return match dir {
+            JumpDir::Prev => stops.iter().rev().copied().find(|&s| s < focused_row),
+            JumpDir::Next => stops.iter().copied().find(|&s| s > focused_row),
+        };
+    }
+    if pinned_bottom {
+        return match dir {
+            JumpDir::Prev => {
+                let last = *stops.last()?;
+                if last_stop_top_offscreen || stops.len() < 2 {
+                    Some(last)
+                } else {
+                    Some(stops[stops.len() - 2])
+                }
+            }
+            JumpDir::Next => None,
+        };
+    }
+    match dir {
+        JumpDir::Prev => {
+            if anchor_offset_px > 32.0 && stops.binary_search(&anchor_row).is_ok() {
+                return Some(anchor_row);
+            }
+            stops.iter().rev().copied().find(|&s| s < anchor_row)
+        }
+        JumpDir::Next => stops.iter().copied().find(|&s| s > anchor_row),
+    }
+}
+
+/// 1-based `(current, total)` position among `stops` for the compact header indicator.
+pub fn current_stop_position(
+    stops: &[usize],
+    top_ix: usize,
+    pinned_bottom: bool,
+    focused: Option<usize>,
+) -> Option<(usize, usize)> {
+    if stops.is_empty() {
+        return None;
+    }
+    let total = stops.len();
+    if let Some(focused_row) = focused {
+        let idx = stops
+            .binary_search(&focused_row)
+            .unwrap_or_else(|ins| ins.saturating_sub(1));
+        return Some((idx + 1, total));
+    }
+    if pinned_bottom {
+        return Some((total, total));
+    }
+    let idx = stops.partition_point(|&s| s <= top_ix).saturating_sub(1);
+    Some((idx + 1, total))
+}
 
 /// Expansion key: (turn, step, item). Steps use `usize::MAX` for the prompt row.
 pub type Key = (usize, usize, usize);
@@ -399,7 +526,27 @@ impl Desk {
             return div().into_any_element();
         };
         let column = div().w_full().px(px(28.));
-        let inner = div().w_full().max_w(px(STAGE_MAX_WIDTH)).mx_auto();
+        let flash = self.jump_flash_alpha(ix);
+        let inner = div()
+            .w_full()
+            .max_w(px(STAGE_MAX_WIDTH))
+            .mx_auto()
+            .relative()
+            .when(flash > 0.005, |d| {
+                // Zero-layout-shift highlight overlay that fades out smoothly at 180Hz.
+                d.child(
+                    div()
+                        .absolute()
+                        .top(px(-6.))
+                        .bottom(px(-6.))
+                        .left(px(-14.))
+                        .right(px(-14.))
+                        .rounded(px(12.))
+                        .bg(accent(0.11 * flash))
+                        .border_l_2()
+                        .border_color(accent(0.75 * flash)),
+                )
+            });
         let state = self.turn_state(key.turn, turn);
         let last_step = turn.steps.len().checked_sub(1);
         let body = if key.step == usize::MAX {
@@ -2024,5 +2171,118 @@ mod tests {
         assert_eq!(context_label(48_211, Some(200_000)), "49k / 200k");
         assert_eq!(context_label(268_419, None), "269k used");
         assert_eq!(context_label(5, Some(0)), "5 used");
+    }
+
+    #[test]
+    fn message_stops_skip_tool_only_and_system_notification_rows() {
+        use hrn_desk_core::store::{Step, row_keys};
+
+        let turns = vec![
+            Arc::new(Turn {
+                user_text: "Fix the FPS drop".into(),
+                steps: vec![
+                    Step {
+                        items: vec![Item::Thinking {
+                            text: "checking...".into(),
+                            live: false,
+                            duration_ms: None,
+                        }],
+                        ..Step::default()
+                    },
+                    Step {
+                        items: vec![Item::Tool(ToolCall::default())],
+                        ..Step::default()
+                    },
+                    Step {
+                        items: vec![Item::Message {
+                            text: "Found the 30fps throttle.".into(),
+                            live: false,
+                        }],
+                        ..Step::default()
+                    },
+                ],
+                ..Turn::default()
+            }),
+            Arc::new(Turn {
+                user_text: "[hrn-notify]\n- background task done".into(),
+                steps: vec![Step {
+                    items: vec![Item::Message {
+                        text: "Merged and tested.".into(),
+                        live: false,
+                    }],
+                    ..Step::default()
+                }],
+                ..Turn::default()
+            }),
+        ];
+        let rows = row_keys(&turns);
+        // rows: [0: user0, 1: think, 2: tool, 3: reply0, 4: hrn-notify(skip), 5: reply1]
+        assert_eq!(rows.len(), 6);
+        assert_eq!(
+            message_stops(&rows, &turns, JumpFilter::AllMessages),
+            vec![0, 3, 5]
+        );
+        assert_eq!(
+            message_stops(&rows, &turns, JumpFilter::AgentReplies),
+            vec![3, 5]
+        );
+    }
+
+    #[test]
+    fn pick_jump_target_and_counter_handle_pinned_detached_and_focused_states() {
+        let stops = [0, 3, 5, 9];
+
+        // Pinned at bottom: counter is 4/4, Prev jumps to 5 (or 9 if 9's top is offscreen).
+        assert_eq!(current_stop_position(&stops, 10, true, None), Some((4, 4)));
+        assert_eq!(
+            pick_jump_target(&stops, 10, 0.0, true, false, None, JumpDir::Prev),
+            Some(5)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 10, 0.0, true, true, None, JumpDir::Prev),
+            Some(9)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 10, 0.0, true, false, None, JumpDir::Next),
+            None
+        );
+
+        // Chained jumps via `focused` step cleanly across adjacent stops.
+        assert_eq!(
+            current_stop_position(&stops, 4, false, Some(5)),
+            Some((3, 4))
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 4, 0.0, false, false, Some(5), JumpDir::Prev),
+            Some(3)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 4, 0.0, false, false, Some(5), JumpDir::Next),
+            Some(9)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 0, 0.0, false, false, Some(0), JumpDir::Prev),
+            None
+        );
+
+        // Detached partway down inside a message row -> Prev returns to the top of that row first.
+        assert_eq!(
+            pick_jump_target(&stops, 3, 80.0, false, false, None, JumpDir::Prev),
+            Some(3)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 3, 0.0, false, false, None, JumpDir::Prev),
+            Some(0)
+        );
+        assert_eq!(
+            pick_jump_target(&stops, 4, 0.0, false, false, None, JumpDir::Next),
+            Some(5)
+        );
+
+        // Flash alpha holds briefly, fades smoothly, and reaches 0 at duration.
+        assert_eq!(jump_flash_alpha(Duration::from_millis(50)), 1.0);
+        let mid = jump_flash_alpha(Duration::from_millis(450));
+        assert!(mid > 0.05 && mid < 0.5, "mid alpha={mid}");
+        assert_eq!(jump_flash_alpha(JUMP_FLASH_DURATION), 0.0);
     }
 }
