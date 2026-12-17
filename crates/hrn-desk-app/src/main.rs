@@ -207,6 +207,35 @@ fn window_decorations() -> Option<gpui::WindowDecorations> {
     }
 }
 
+fn build_window_options(
+    bounds: Bounds<gpui::Pixels>,
+    blur: bool,
+    no_activate: bool,
+    hidden: bool,
+) -> WindowOptions {
+    WindowOptions {
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        window_min_size: Some(window_min_size()),
+        titlebar: Some(TitlebarOptions {
+            title: Some("hrn desk".into()),
+            appears_transparent: true,
+            traffic_light_position: None,
+        }),
+        window_background: window_background(blur),
+        window_decorations: window_decorations(),
+        app_id: Some("hrn.desk".into()),
+        focus: !no_activate,
+        show: !hidden,
+        // GPUI 0.3 defaults these to 30/60Hz; on Wayland throttled frames fall back to a 60Hz
+        // retry timer, dropping unfocused Niri columns to ~25.7 FPS when hover-scrolling or
+        // watching live agent streams. Idle windows still park at 0 FPS when nothing is dirty.
+        inactive_frame_interval: None,
+        low_power_frame_interval: None,
+        thermal_frame_interval: None,
+        ..Default::default()
+    }
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -236,21 +265,7 @@ fn main() {
                 .as_deref()
                 .and_then(settings::Section::from_select);
             let opening = cx.open_window(
-                WindowOptions {
-                    window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(window_min_size()),
-                    titlebar: Some(TitlebarOptions {
-                        title: Some("hrn desk".into()),
-                        appears_transparent: true,
-                        traffic_light_position: None,
-                    }),
-                    window_background: window_background(opts.blur),
-                    window_decorations: window_decorations(),
-                    app_id: Some("hrn.desk".into()),
-                    focus: !args.no_activate,
-                    show: !args.hidden,
-                    ..Default::default()
-                },
+                build_window_options(bounds, opts.blur, args.no_activate, args.hidden),
                 |window, cx| cx.new(|cx| Desk::new(opts, window, cx)),
             );
             cx.spawn(async move |cx| {
@@ -359,6 +374,15 @@ mod tests {
     fn linux_window_options_request_ssd_and_compositor_blur() {
         assert_eq!(window_background(true), WindowBackgroundAppearance::Blurred);
         assert_eq!(window_background(false), WindowBackgroundAppearance::Opaque);
+        let opts = build_window_options(
+            Bounds::new(gpui::point(px(0.), px(0.)), size(px(1200.), px(800.))),
+            true,
+            false,
+            false,
+        );
+        assert_eq!(opts.inactive_frame_interval, None);
+        assert_eq!(opts.low_power_frame_interval, None);
+        assert_eq!(opts.thermal_frame_interval, None);
         #[cfg(target_os = "linux")]
         {
             assert_eq!(window_decorations(), Some(WindowDecorations::Server));

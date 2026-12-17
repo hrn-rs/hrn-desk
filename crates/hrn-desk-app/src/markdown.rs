@@ -1,7 +1,11 @@
 //! Markdown for assistant messages: headings, emphasis, inline code, lists, quotes, tables,
 //! fenced code with a language badge and copy button, and clickable links and file paths.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
+use std::sync::Arc;
 
 use gpui::prelude::*;
 use gpui::{
@@ -44,6 +48,54 @@ pub enum Block {
     },
     Table(Vec<Vec<Vec<Span>>>),
     Rule,
+}
+
+const PARSE_CACHE_MAX_ENTRIES: usize = 256;
+const PARSE_CACHE_MAX_TEXT_BYTES: usize = 64 * 1024;
+
+type ParsedBlocks = Arc<Vec<Block>>;
+
+#[derive(Default)]
+struct ParseCache {
+    map: HashMap<(u64, usize), (String, ParsedBlocks)>,
+    order: VecDeque<(u64, usize)>,
+}
+
+impl ParseCache {
+    fn get_or_parse(&mut self, text: &str) -> ParsedBlocks {
+        if text.len() > PARSE_CACHE_MAX_TEXT_BYTES {
+            return Arc::new(parse(text));
+        }
+        let mut hasher = DefaultHasher::new();
+        text.hash(&mut hasher);
+        let key = (hasher.finish(), text.len());
+        if let Some((cached_text, blocks)) = self.map.get(&key)
+            && cached_text == text
+        {
+            return Arc::clone(blocks);
+        }
+        let blocks = Arc::new(parse(text));
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.map.insert(key, (text.to_owned(), Arc::clone(&blocks)));
+        while self.map.len() > PARSE_CACHE_MAX_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        blocks
+    }
+}
+
+thread_local! {
+    static PARSE_CACHE: RefCell<ParseCache> = RefCell::new(ParseCache::default());
+}
+
+/// Memoized markdown parse for hot 180Hz feed renders; falls back to uncached parse for huge texts.
+pub fn parse_cached(text: &str) -> Arc<Vec<Block>> {
+    PARSE_CACHE.with(|cache| cache.borrow_mut().get_or_parse(text))
 }
 
 pub fn parse(text: &str) -> Vec<Block> {
@@ -458,14 +510,15 @@ pub fn render_spans(
 
 /// What each block of a message gives the copy, keyed like `render` keys its text.
 pub fn segments(key: SegKey, text: &str) -> Vec<Segment> {
+    let blocks = parse_cached(text);
     let mut out = Vec::new();
     let mut prev_item = false;
-    for (bi, block) in parse(text).into_iter().enumerate() {
+    for (bi, block) in blocks.iter().enumerate() {
         let k = key.at(bi, 0);
         let is_item = matches!(block, Block::Item { .. });
         match block {
             Block::Heading(_, spans) | Block::Para(spans) | Block::Quote(spans) => {
-                out.push(Segment::new(k, spans_text(&spans), "\n\n"));
+                out.push(Segment::new(k, spans_text(spans), "\n\n"));
             }
             Block::Item {
                 depth,
@@ -474,15 +527,15 @@ pub fn segments(key: SegKey, text: &str) -> Vec<Segment> {
             } => out.push(Segment {
                 prefix: format!(
                     "{}{} ",
-                    "  ".repeat(depth),
+                    "  ".repeat(*depth),
                     marker.as_deref().unwrap_or("-")
                 ),
-                ..Segment::new(k, spans_text(&spans), if prev_item { "\n" } else { "\n\n" })
+                ..Segment::new(k, spans_text(spans), if prev_item { "\n" } else { "\n\n" })
             }),
             Block::Code { text, .. } => {
-                let shown = code_shown(&text);
+                let shown = code_shown(text);
                 out.push(Segment {
-                    whole: (shown != text).then_some(text),
+                    whole: (shown != *text).then(|| text.clone()),
                     ..Segment::new(k, shown, "\n\n")
                 });
             }
@@ -509,10 +562,10 @@ pub fn segments(key: SegKey, text: &str) -> Vec<Segment> {
 
 /// Rendered message body. `id` must be unique among the visible rows; `key` is the item's.
 pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
-    let blocks = parse(text);
+    let blocks = parse_cached(text);
     let mut col = div().flex().flex_col().gap(px(10.)).min_w(px(0.));
     let mut list_run: Option<Div> = None;
-    for (bi, block) in blocks.into_iter().enumerate() {
+    for (bi, block) in blocks.iter().enumerate() {
         let bid = |suffix: &str| ElementId::Name(SharedString::from(format!("{id}-{bi}{suffix}")));
         let k = key.at(bi, 0);
         if !matches!(block, Block::Item { .. })
@@ -534,7 +587,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                         .line_height(px((size * 1.4f32).round()))
                         .child(render_spans(
                             bid(""),
-                            &spans,
+                            spans,
                             W1,
                             FontWeight::SEMIBOLD,
                             scope,
@@ -549,7 +602,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                         .line_height(px(BODY_LINE))
                         .child(render_spans(
                             bid(""),
-                            &spans,
+                            spans,
                             W2,
                             FontWeight::NORMAL,
                             scope,
@@ -565,13 +618,13 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                 let list = list_run
                     .take()
                     .unwrap_or_else(|| div().flex().flex_col().gap(px(4.)));
-                let bullet = match &marker {
+                let bullet = match marker {
                     Some(m) => mono(12., W4).child(m.clone()).into_any_element(),
                     None => div()
                         .mt(px(9.))
                         .size(px(4.5))
                         .rounded_full()
-                        .bg(ink(if depth == 0 { W3 } else { W5 }))
+                        .bg(ink(if *depth == 0 { W3 } else { W5 }))
                         .into_any_element(),
                 };
                 list_run = Some(
@@ -580,7 +633,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                             .flex()
                             .items_start()
                             .gap(px(10.))
-                            .pl(px(4. + depth as f32 * 18.))
+                            .pl(px(4. + *depth as f32 * 18.))
                             .child(
                                 div()
                                     .w(px(if marker.is_some() { 20. } else { 8. }))
@@ -598,7 +651,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                                     .line_height(px(BODY_LINE))
                                     .child(render_spans(
                                         bid(""),
-                                        &spans,
+                                        spans,
                                         W2,
                                         FontWeight::NORMAL,
                                         scope,
@@ -618,7 +671,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                         .line_height(px(BODY_LINE))
                         .child(render_spans(
                             bid(""),
-                            &spans,
+                            spans,
                             W3,
                             FontWeight::NORMAL,
                             scope,
@@ -627,13 +680,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
                 );
             }
             Block::Code { lang, text } => {
-                col = col.child(code_block(
-                    &format!("{id}-{bi}-code"),
-                    &lang,
-                    &text,
-                    scope,
-                    k,
-                ));
+                col = col.child(code_block(&format!("{id}-{bi}-code"), lang, text, scope, k));
             }
             Block::Table(rows) => col = col.child(table(&bid(""), rows, scope, k)),
             Block::Rule => col = col.child(div().h(px(1.)).bg(tone(0.08)).my(px(4.))),
@@ -645,7 +692,7 @@ pub fn render(id: &str, text: &str, scope: &Scope, key: SegKey) -> AnyElement {
     col.into_any_element()
 }
 
-fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>, scope: &Scope, key: SegKey) -> Div {
+fn table(id: &ElementId, rows: &[Vec<Vec<Span>>], scope: &Scope, key: SegKey) -> Div {
     let columns = rows.iter().map(Vec::len).max().unwrap_or(0);
     let mut grid = div()
         .flex()
@@ -654,13 +701,13 @@ fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>, scope: &Scope, key: SegKey) 
         .border_1()
         .border_color(tone(0.07))
         .overflow_hidden();
-    for (ri, row) in rows.into_iter().enumerate() {
+    for (ri, row) in rows.iter().enumerate() {
         let mut line = div()
             .flex()
             .when(ri == 0, |d| d.bg(tone(0.04)))
             .when(ri > 0, |d| d.border_t_1().border_color(tone(0.05)));
         for ci in 0..columns {
-            let spans = row.get(ci).cloned().unwrap_or_default();
+            let spans = row.get(ci).map(Vec::as_slice).unwrap_or(&[]);
             line = line.child(
                 div()
                     .flex_1()
@@ -671,7 +718,7 @@ fn table(id: &ElementId, rows: Vec<Vec<Vec<Span>>>, scope: &Scope, key: SegKey) 
                     .line_height(px(20.))
                     .child(render_spans(
                         ElementId::Name(SharedString::from(format!("{id}-t{ri}-{ci}"))),
-                        &spans,
+                        spans,
                         if ri == 0 { W1 } else { W2 },
                         if ri == 0 {
                             FontWeight::SEMIBOLD
@@ -870,5 +917,14 @@ mod tests {
         assert!(matches!(&blocks[6], Block::Table(rows) if rows.len() == 2));
         assert!(matches!(&blocks[7], Block::Quote(_)));
         assert!(matches!(&blocks[8], Block::Rule));
+    }
+
+    #[test]
+    fn parse_cached_reuses_arc_for_identical_markdown() {
+        let md = "# Heading\n\nBody with `code` and **bold**.";
+        let first = parse_cached(md);
+        let second = parse_cached(md);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.len(), 2);
     }
 }

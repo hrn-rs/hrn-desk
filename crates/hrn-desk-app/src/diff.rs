@@ -1,6 +1,11 @@
 //! Unified diff rendering by brightness: added lines bright on a faint lift, removed lines
 //! dim, context in between; inside a line keywords lift and comments/strings sink.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::Arc;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LineKind {
     Hunk,
@@ -167,6 +172,54 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
     Some((num(parts.next())?, num(parts.next())?))
 }
 
+const DIFF_CACHE_MAX_ENTRIES: usize = 128;
+const DIFF_CACHE_MAX_BYTES: usize = 128 * 1024;
+
+type ParsedDiff = Arc<(Vec<DiffLine>, DiffStat)>;
+
+#[derive(Default)]
+struct DiffCache {
+    map: HashMap<(u64, usize), (String, ParsedDiff)>,
+    order: VecDeque<(u64, usize)>,
+}
+
+impl DiffCache {
+    fn get_or_parse(&mut self, diff: &str) -> ParsedDiff {
+        if diff.len() > DIFF_CACHE_MAX_BYTES {
+            return Arc::new(parse(diff));
+        }
+        let mut hasher = DefaultHasher::new();
+        diff.hash(&mut hasher);
+        let key = (hasher.finish(), diff.len());
+        if let Some((cached, parsed)) = self.map.get(&key)
+            && cached == diff
+        {
+            return Arc::clone(parsed);
+        }
+        let parsed = Arc::new(parse(diff));
+        if !self.map.contains_key(&key) {
+            self.order.push_back(key);
+        }
+        self.map.insert(key, (diff.to_owned(), Arc::clone(&parsed)));
+        while self.map.len() > DIFF_CACHE_MAX_ENTRIES {
+            let Some(oldest) = self.order.pop_front() else {
+                break;
+            };
+            self.map.remove(&oldest);
+        }
+        parsed
+    }
+}
+
+thread_local! {
+    static DIFF_CACHE: RefCell<DiffCache> = RefCell::new(DiffCache::default());
+}
+
+/// Memoized diff parse + syntax highlight for hot 180Hz feed renders.
+pub fn parse_cached(diff: &str) -> ParsedDiff {
+    DIFF_CACHE.with(|cache| cache.borrow_mut().get_or_parse(diff))
+}
+
 pub fn parse(diff: &str) -> (Vec<DiffLine>, DiffStat) {
     let mut lines = Vec::new();
     let mut stat = DiffStat::default();
@@ -273,5 +326,15 @@ mod tests {
     fn added_lines_outshine_removed() {
         assert!(level(LineKind::Added, Tok::Plain) > level(LineKind::Context, Tok::Plain));
         assert!(level(LineKind::Context, Tok::Plain) > level(LineKind::Removed, Tok::Plain));
+    }
+
+    #[test]
+    fn parse_cached_reuses_arc_for_identical_diff() {
+        let sample = "@@ -1,2 +1,2 @@\n-let a = 1;\n+let a = 2;";
+        let first = parse_cached(sample);
+        let second = parse_cached(sample);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(first.1.added, 1);
+        assert_eq!(first.1.removed, 1);
     }
 }

@@ -1527,7 +1527,8 @@ impl Desk {
         let full = artifact
             .and_then(|a| self.artifact_body(a))
             .filter(|_| open);
-        let (lines, _) = diff::parse(full.as_ref().map_or(body, |b| b.text.as_str()));
+        let parsed = diff::parse_cached(full.as_ref().map_or(body, |b| b.text.as_str()));
+        let lines = &parsed.0;
         let limit = match (open, &full) {
             (true, Some(_)) => DIFF_ARTIFACT_LINES,
             (true, None) => DIFF_FULL_LINES,
@@ -1608,7 +1609,7 @@ impl Desk {
                     .flex()
                     .flex_col()
                     .overflow_hidden()
-                    .children(lines.into_iter().take(shown).map(|line| {
+                    .children(lines.iter().take(shown).map(|line| {
                         let gutter = match line.kind {
                             LineKind::Added => line.new_no.map(|n| format!("{n:>4} +")),
                             LineKind::Removed => line.old_no.map(|n| format!("{n:>4} \u{2212}")),
@@ -1626,7 +1627,7 @@ impl Desk {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .child(diff_line_text(line.kind, line.spans)),
+                                    .child(diff_line_text(line.kind, &line.spans)),
                             )
                     })),
             )
@@ -1725,12 +1726,12 @@ impl Desk {
 }
 
 /// One highlighted diff line as a single text run list, so truncation ends it in one ellipsis.
-fn diff_line_text(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> StyledText {
+fn diff_line_text(kind: LineKind, spans: &[(diff::Tok, String)]) -> StyledText {
     let (text, runs) = diff_line_runs(kind, spans);
     StyledText::new(text).with_runs(runs)
 }
 
-fn diff_line_runs(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> (String, Vec<TextRun>) {
+fn diff_line_runs(kind: LineKind, spans: &[(diff::Tok, String)]) -> (String, Vec<TextRun>) {
     let mut text = String::new();
     let mut runs = Vec::with_capacity(spans.len());
     for (tok, span) in spans {
@@ -1738,21 +1739,21 @@ fn diff_line_runs(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> (String, V
             continue;
         }
         let mut f = font(mono_family());
-        if tok == diff::Tok::Keyword {
+        if *tok == diff::Tok::Keyword {
             f.weight = FontWeight::SEMIBOLD;
         }
-        if tok == diff::Tok::Comment {
+        if *tok == diff::Tok::Comment {
             f.style = FontStyle::Italic;
         }
         runs.push(TextRun {
             len: span.len(),
             font: f,
-            color: ink(diff::level(kind, tok)),
+            color: ink(diff::level(kind, *tok)),
             background_color: None,
             underline: None,
             strikethrough: None,
         });
-        text.push_str(&span);
+        text.push_str(span);
     }
     (text, runs)
 }
@@ -1909,7 +1910,7 @@ mod tests {
     fn diff_line_runs_cover_the_text_and_style_tokens() {
         let (text, runs) = diff_line_runs(
             LineKind::Added,
-            vec![
+            &[
                 (diff::Tok::Keyword, "fn".into()),
                 (diff::Tok::Plain, String::new()),
                 (diff::Tok::Plain, " main()".into()),
