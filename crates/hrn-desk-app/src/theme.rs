@@ -135,8 +135,11 @@ pub struct Palette {
     pub tint_boost: f32,
     pub panel: Hex,
     pub elevated: Hex,
+    #[allow(dead_code)]
     pub glass_tint: Hex,
+    #[allow(dead_code)]
     pub glass_saturation: f32,
+    #[allow(dead_code)]
     pub glass_highlight: f32,
     /// Overlay color of `tone`: white on Dark, cool black on Light.
     pub tone: Hex,
@@ -386,7 +389,9 @@ pub fn rail_fill() -> Hsla {
     palette().panel.hsla()
 }
 
-/// Floating glass panel. Without blur it falls back to a near-opaque fill.
+/// Floating glass panel. Upstream GPUI 0.3 does not paint in-window backdrop blur, so when
+/// blur is enabled we use a slightly translucent elevated fill that keeps underlying feed text
+/// crisp while letting compositor blur (`background-effect { blur true; }`) breathe around it.
 pub fn glass(blur: bool) -> Div {
     let p = palette();
     let light = p.mode == Mode::Light;
@@ -402,7 +407,7 @@ pub fn glass(blur: bool) -> Div {
             inset: false,
         }]);
     if blur {
-        panel.bg(p.glass_tint.hsla())
+        panel.bg(p.elevated.alpha(if light { 0.96 } else { 0.94 }))
     } else {
         panel.bg(p.elevated.hsla())
     }

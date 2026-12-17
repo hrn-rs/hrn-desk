@@ -3,8 +3,9 @@
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Focusable, FontWeight, MouseButton, MouseDownEvent,
-    Render, SharedString, Stateful, Window, WindowControlArea, canvas, div, list, px, svg,
+    AnyElement, ClickEvent, Context, Decorations, Div, Focusable, FontWeight, MouseButton,
+    MouseDownEvent, Render, SharedString, Stateful, Window, WindowControlArea, canvas, div, list,
+    px, svg,
 };
 use hrn_desk_core::Connection;
 use hrn_desk_core::protocol::{ApprovalRequest, TabDto, TabRole, TabStatus, TabTransport};
@@ -144,8 +145,46 @@ fn brand_mark() -> Div {
         .child(layer(crate::assets::MARK_ACCENT).text_color(brand(BrandLayer::Accent)))
 }
 
+#[cfg(target_os = "linux")]
+fn is_niri_session() -> bool {
+    static IS_NIRI: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *IS_NIRI.get_or_init(|| {
+        std::env::var_os("NIRI_SOCKET").is_some_and(|v| !v.is_empty())
+            || std::env::var("XDG_CURRENT_DESKTOP").is_ok_and(|v| {
+                v.split(':')
+                    .any(|part| part.trim().eq_ignore_ascii_case("niri"))
+            })
+    })
+}
+
+/// Whether the header bar should paint client-side min/max/close caption buttons.
+/// Under server-side decorations or tiling compositors (such as Niri `prefer-no-csd`) the
+/// compositor owns window management and borders, so caption buttons are omitted.
+fn show_window_controls_for(decorations: Decorations, niri: bool) -> bool {
+    if cfg!(windows) {
+        return true;
+    }
+    if cfg!(target_os = "macos") || niri {
+        return false;
+    }
+    match decorations {
+        Decorations::Server => false,
+        Decorations::Client { tiling } => !tiling.is_tiled(),
+    }
+}
+
+fn show_window_controls(window: &Window) -> bool {
+    #[cfg(target_os = "linux")]
+    let niri = is_niri_session();
+    #[cfg(not(target_os = "linux"))]
+    let niri = false;
+    show_window_controls_for(window.window_decorations(), niri)
+}
+
 impl Desk {
-    fn titlebar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    fn titlebar(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let show_controls = show_window_controls(window);
+        let controls = window.window_controls();
         let caption = |id: &'static str, glyph: &'static str, area: WindowControlArea| {
             let close = area == WindowControlArea::Close;
             div()
@@ -254,7 +293,8 @@ impl Desk {
                     .items_center()
                     .justify_between()
                     .gap(px(16.))
-                    .px(px(16.))
+                    .pl(px(16.))
+                    .pr(px(if show_controls { 16. } else { 18. }))
                     .window_control_area(WindowControlArea::Drag)
                     .child(
                         mono(11.5, W4)
@@ -291,28 +331,34 @@ impl Desk {
                             .child(conn),
                     ),
             )
-            .child(
-                caption("min", "\u{E921}", WindowControlArea::Min).on_click(|_, window, cx| {
-                    window.minimize_window();
-                    cx.stop_propagation();
-                }),
-            )
-            .child(
-                caption("max", "\u{E922}", WindowControlArea::Max).on_click(|_, window, cx| {
-                    if !window.is_maximized() {
-                        window.zoom_window();
+            .when(show_controls && (cfg!(windows) || controls.minimize), |d| {
+                d.child(caption("min", "\u{E921}", WindowControlArea::Min).on_click(
+                    |_, window, cx| {
+                        window.minimize_window();
                         cx.stop_propagation();
-                    }
-                }),
-            )
-            .child(
-                caption("close", "\u{E8BB}", WindowControlArea::Close).on_click(cx.listener(
-                    |_, _: &ClickEvent, window, cx| {
-                        window.remove_window();
-                        cx.quit();
                     },
-                )),
-            )
+                ))
+            })
+            .when(show_controls && (cfg!(windows) || controls.maximize), |d| {
+                d.child(caption("max", "\u{E922}", WindowControlArea::Max).on_click(
+                    |_, window, cx| {
+                        if !window.is_maximized() {
+                            window.zoom_window();
+                            cx.stop_propagation();
+                        }
+                    },
+                ))
+            })
+            .when(show_controls, |d| {
+                d.child(
+                    caption("close", "\u{E8BB}", WindowControlArea::Close).on_click(cx.listener(
+                        |_, _: &ClickEvent, window, cx| {
+                            window.remove_window();
+                            cx.quit();
+                        },
+                    )),
+                )
+            })
     }
 
     /// Status dot: breathing while working, a ring when blocked, tinted on error.
@@ -1406,13 +1452,12 @@ impl Render for Desk {
             .relative()
             .on_drop(crate::attach::on_drop_listener(cx))
             .font_family(sans())
-            // gpui 0.3 cannot tell whether the compositor blurs behind the window.
-            .bg(base(true, self.prefs.tint))
+            .bg(base(self.backdrop_blurs(), self.prefs.tint))
             .text_color(ink(W1))
             .flex()
             .flex_col()
             .child(ambient(self.prefs.gradient))
-            .child(self.titlebar(cx))
+            .child(self.titlebar(window, cx))
             .child(
                 div()
                     .flex_1()
@@ -1521,5 +1566,45 @@ mod tests {
     fn short_truncates_on_char_boundaries() {
         assert_eq!(short("привет мир", 6), "приве\u{2026}");
         assert_eq!(short("a\nb", 5), "a");
+    }
+
+    #[test]
+    fn window_controls_hide_under_ssd_tiling_and_niri() {
+        use gpui::Tiling;
+
+        #[cfg(target_os = "linux")]
+        {
+            assert!(!show_window_controls_for(Decorations::Server, false));
+            assert!(!show_window_controls_for(Decorations::Server, true));
+            assert!(!show_window_controls_for(
+                Decorations::Client {
+                    tiling: Tiling::tiled()
+                },
+                false,
+            ));
+            assert!(!show_window_controls_for(
+                Decorations::Client {
+                    tiling: Tiling::default()
+                },
+                true,
+            ));
+            assert!(show_window_controls_for(
+                Decorations::Client {
+                    tiling: Tiling::default()
+                },
+                false,
+            ));
+        }
+
+        #[cfg(windows)]
+        {
+            assert!(show_window_controls_for(Decorations::Server, false));
+            assert!(show_window_controls_for(
+                Decorations::Client {
+                    tiling: Tiling::tiled()
+                },
+                false,
+            ));
+        }
     }
 }

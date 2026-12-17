@@ -21,6 +21,8 @@ mod widgets;
 
 use std::path::PathBuf;
 
+#[cfg(target_os = "linux")]
+use gpui::WindowDecorations;
 use gpui::{
     App, AppContext, Bounds, Focusable, TitlebarOptions, WindowBackgroundAppearance, WindowBounds,
     WindowOptions, px, size,
@@ -173,6 +175,38 @@ mod console {
     }
 }
 
+fn window_min_size() -> gpui::Size<gpui::Pixels> {
+    #[cfg(target_os = "linux")]
+    {
+        // Fits narrow tiling columns (e.g. Niri 1/3 column on 2560x1440) cleanly.
+        size(px(720.), px(480.))
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        size(px(960.), px(600.))
+    }
+}
+
+fn window_background(blur: bool) -> WindowBackgroundAppearance {
+    if blur {
+        WindowBackgroundAppearance::Blurred
+    } else {
+        WindowBackgroundAppearance::Opaque
+    }
+}
+
+fn window_decorations() -> Option<gpui::WindowDecorations> {
+    #[cfg(target_os = "linux")]
+    {
+        // Cooperate with tiling Wayland compositors (`prefer-no-csd` in Niri) without CSD rims.
+        Some(WindowDecorations::Server)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        None
+    }
+}
+
 fn main() {
     let args = match parse_args(std::env::args().skip(1)) {
         Ok(args) => args,
@@ -204,13 +238,14 @@ fn main() {
             let opening = cx.open_window(
                 WindowOptions {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
-                    window_min_size: Some(size(px(960.), px(600.))),
+                    window_min_size: Some(window_min_size()),
                     titlebar: Some(TitlebarOptions {
                         title: Some("hrn desk".into()),
                         appears_transparent: true,
                         traffic_light_position: None,
                     }),
-                    window_background: WindowBackgroundAppearance::Blurred,
+                    window_background: window_background(opts.blur),
+                    window_decorations: window_decorations(),
                     app_id: Some("hrn.desk".into()),
                     focus: !args.no_activate,
                     show: !args.hidden,
@@ -318,5 +353,20 @@ mod tests {
         let pinned = parse(&["--addr", "127.0.0.1:1", "--run-file", "r.json"]).unwrap();
         assert_eq!(pinned.opts.addr.as_deref(), Some("127.0.0.1:1"));
         assert_eq!(pinned.opts.run_file, Some(PathBuf::from("r.json")));
+    }
+
+    #[test]
+    fn linux_window_options_request_ssd_and_compositor_blur() {
+        assert_eq!(window_background(true), WindowBackgroundAppearance::Blurred);
+        assert_eq!(window_background(false), WindowBackgroundAppearance::Opaque);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(window_decorations(), Some(WindowDecorations::Server));
+            assert_eq!(window_min_size(), size(px(720.), px(480.)));
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            assert_eq!(window_decorations(), None);
+        }
     }
 }

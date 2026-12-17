@@ -410,6 +410,21 @@ impl Desk {
         crate::theme::set_mode(mode);
     }
 
+    pub(crate) fn backdrop_blurs(&self) -> bool {
+        // gpui 0.3 does not report whether the compositor blurs behind the window; honour the
+        // user's blur toggle so `--no-blur` / `B` flips cleanly between frosted and opaque.
+        self.blur
+    }
+
+    pub(crate) fn toggle_blur(&mut self, window: &mut Window) {
+        self.blur = !self.blur;
+        window.set_background_appearance(if self.blur {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
+    }
+
     pub fn new(opts: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (tx, mut rx) = futures::channel::mpsc::unbounded::<CoreMsg>();
         let emit: Emit = Arc::new(move |msg| {
@@ -1711,7 +1726,7 @@ impl Desk {
                     self.jump_workspace(n, cx);
                 }
             }
-            PaletteAction::ToggleBlur => self.blur = !self.blur,
+            PaletteAction::ToggleBlur => self.toggle_blur(window),
             PaletteAction::MarkAllSeen => {
                 let ids: Vec<String> = self.store.tabs.iter().map(|t| t.id.clone()).collect();
                 for id in ids {
@@ -2134,8 +2149,8 @@ impl Desk {
             window.focus(&desk.focus, cx);
             cx.notify();
         }))
-        .on_action(cx.listener(|desk, _: &ToggleBlur, _, cx| {
-            desk.blur = !desk.blur;
+        .on_action(cx.listener(|desk, _: &ToggleBlur, window, cx| {
+            desk.toggle_blur(window);
             cx.notify();
         }))
         .on_action(cx.listener(|desk, _: &Approve, _, cx| {
