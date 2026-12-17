@@ -248,17 +248,9 @@ impl SettingsEnv {
             .map(PathBuf::from);
         let app_data = var("APPDATA")
             .or_else(|| var("XDG_CONFIG_HOME"))
-            .map(PathBuf::from)
-            .or_else(|| {
-                #[cfg(not(windows))]
-                {
-                    home.as_ref().map(|h| h.join(".config"))
-                }
-                #[cfg(windows)]
-                {
-                    None
-                }
-            });
+            .map(PathBuf::from);
+        #[cfg(not(windows))]
+        let app_data = app_data.or_else(|| home.as_ref().map(|h| h.join(".config")));
         Self {
             hrn_config: var("HRN_CONFIG").map(PathBuf::from),
             home,
