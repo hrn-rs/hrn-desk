@@ -5,6 +5,7 @@ use std::cell::Cell;
 use std::ops::Range;
 use std::rc::Rc;
 
+use gpui::prelude::*;
 use gpui::{
     App, Bounds, ClipboardEntry, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
     Entity, EventEmitter, FocusHandle, Focusable, GlobalElementId, InspectorElementId,
@@ -73,6 +74,7 @@ pub struct TextInput {
     multiline: bool,
     bounds: Option<Bounds<Pixels>>,
     scroll: ScrollHandle,
+    smooth: crate::scroll::SmoothScroll,
     /// Height of the wrapped content as last laid out.
     content_height: Rc<Cell<f32>>,
 }
@@ -177,6 +179,7 @@ impl TextInput {
             multiline,
             bounds: None,
             scroll: ScrollHandle::new(),
+            smooth: crate::scroll::SmoothScroll::panel(),
             content_height: Rc::new(Cell::new(LINE_H)),
         }
     }
@@ -203,6 +206,7 @@ impl TextInput {
         self.undo.clear();
         self.redo.clear();
         self.typing = false;
+        self.smooth.cancel();
         cx.emit(InputEvent::Changed);
         cx.notify();
     }
@@ -240,6 +244,7 @@ impl TextInput {
         self.caret = snapshot.caret;
         self.anchor = snapshot.anchor;
         self.typing = false;
+        self.smooth.cancel();
         cx.emit(InputEvent::Changed);
     }
 
@@ -316,6 +321,7 @@ impl TextInput {
             return;
         }
         let ks = &event.keystroke;
+        self.smooth.cancel();
         let m = ks.modifiers;
         let word = m.control;
         let has_selection = self.caret != self.anchor;
@@ -400,6 +406,15 @@ impl TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.multiline
+            && crate::scroll::apply_to_scroll_handle(
+                &mut self.smooth,
+                &self.scroll,
+                std::time::Instant::now(),
+            )
+        {
+            window.request_animation_frame();
+        }
         let focused = self.focus.is_focused(window);
         let caret_at = self.caret.min(self.text.len());
         let marked = self.marked.clone().unwrap_or_default();
@@ -523,6 +538,29 @@ impl Render for TextInput {
                             ),
                     ),
             )
+            .when(self.multiline, |d| {
+                d.child(crate::scroll::scroll_wheel_layer({
+                    let view = cx.entity().downgrade();
+                    move |event, _, cx| {
+                        view.update(cx, |input, cx| {
+                            if f32::from(input.scroll.max_offset().y) <= 0.5 {
+                                input.smooth.cancel();
+                                return false;
+                            }
+                            let handled = crate::scroll::handle_wheel_event(
+                                &mut input.smooth,
+                                event,
+                                std::time::Instant::now(),
+                            );
+                            if handled {
+                                cx.notify();
+                            }
+                            handled
+                        })
+                        .unwrap_or(false)
+                    }
+                }))
+            })
     }
 }
 
@@ -691,7 +729,7 @@ impl gpui::EntityInputHandler for TextInput {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use gpui::{AppContext as _, TestAppContext, VisualTestContext};
+    use gpui::{TestAppContext, VisualTestContext};
 
     #[test]
     fn height_grows_by_line_then_caps() {

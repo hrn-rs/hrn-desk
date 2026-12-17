@@ -742,7 +742,24 @@ impl Desk {
                     .min_h(px(0.))
                     .relative()
                     .child(self.fleet_list(fleet, cx))
-                    .children(self.fleet_thumb()),
+                    .children(self.fleet_thumb())
+                    .child(crate::scroll::scroll_wheel_layer({
+                        let view = cx.entity().downgrade();
+                        move |event, _, cx| {
+                            view.update(cx, |desk, cx| {
+                                let handled = crate::scroll::handle_wheel_event(
+                                    &mut desk.fleet_smooth,
+                                    event,
+                                    std::time::Instant::now(),
+                                );
+                                if handled {
+                                    cx.notify();
+                                }
+                                handled
+                            })
+                            .unwrap_or(false)
+                        }
+                    })),
             )
             .child(self.settings_entry())
     }
@@ -1348,6 +1365,8 @@ impl Render for Desk {
         self.schedule_tick(interval, cx);
 
         let stage_width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
+        let feed_inset = feed_bottom_inset(tray.is_some(), self.composer_extra(stage_width, cx));
+        self.tick_smooth_scroll(feed_inset, window);
         let in_settings = self.settings.is_some();
         let stage_body: AnyElement = match (&tab, mode) {
             _ if in_settings => self.settings_page(window, cx),
@@ -1397,21 +1416,35 @@ impl Render for Desk {
             }
             // The list runs under the glass composer; its bottom padding keeps the pinned end
             // of the feed clear of it.
-            (Some(_), _) => {
-                let inset = feed_bottom_inset(tray.is_some(), self.composer_extra(stage_width, cx));
-                div()
-                    .flex_1()
-                    .min_h(px(0.))
-                    .relative()
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
-                    .child(
-                        list(self.list.clone(), cx.processor(Self::render_row))
-                            .size_full()
-                            .pb(px(inset)),
-                    )
-                    .child(self.selection_layer(inset, cx))
-                    .into_any_element()
-            }
+            (Some(_), _) => div()
+                .flex_1()
+                .min_h(px(0.))
+                .relative()
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::sel_mouse_down))
+                .child(
+                    list(self.list.clone(), cx.processor(Self::render_row))
+                        .size_full()
+                        .pb(px(feed_inset)),
+                )
+                .child(self.selection_layer(feed_inset, cx))
+                .child(crate::scroll::scroll_wheel_layer({
+                    let view = cx.entity().downgrade();
+                    move |event, _, cx| {
+                        view.update(cx, |desk, cx| {
+                            let handled = crate::scroll::handle_wheel_event(
+                                &mut desk.feed_smooth,
+                                event,
+                                std::time::Instant::now(),
+                            );
+                            if handled {
+                                cx.notify();
+                            }
+                            handled
+                        })
+                        .unwrap_or(false)
+                    }
+                }))
+                .into_any_element(),
         };
 
         // With a tab on screen the empty stage is hidden, so the Start button rides above it.

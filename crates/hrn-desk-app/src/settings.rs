@@ -97,6 +97,7 @@ pub struct SettingsState {
     pub errors: Vec<(SettingsField, String)>,
     pub saving: bool,
     pub scroll: ScrollHandle,
+    pub smooth: crate::scroll::SmoothScroll,
     _subs: Vec<Subscription>,
 }
 
@@ -142,6 +143,7 @@ impl Desk {
     pub(crate) fn scroll_settings_to(&mut self, section: Section) {
         if let Some(state) = self.settings.as_mut() {
             if state.section != section {
+                state.smooth.cancel();
                 state.scroll.set_offset(gpui::point(px(0.), px(0.)));
             }
             state.section = section;
@@ -255,6 +257,7 @@ impl Desk {
             errors: Vec::new(),
             saving: false,
             scroll: ScrollHandle::new(),
+            smooth: crate::scroll::SmoothScroll::panel(),
             _subs: subs,
         });
         window.focus(&self.focus, cx);
@@ -441,6 +444,7 @@ impl Desk {
         self.open_settings(Section::General, window, cx);
         if let Some(state) = self.settings.as_mut() {
             state.scroll = old.scroll;
+            state.smooth.cancel();
         }
     }
 
@@ -552,13 +556,38 @@ impl Desk {
                             .flex_col()
                             .child(
                                 div()
-                                    .id("settings-body")
                                     .flex_1()
                                     .min_h(px(0.))
-                                    .overflow_y_scroll()
-                                    .track_scroll(scroll)
-                                    .pr(px(24.))
-                                    .child(page),
+                                    .relative()
+                                    .child(
+                                        div()
+                                            .id("settings-body")
+                                            .size_full()
+                                            .overflow_y_scroll()
+                                            .track_scroll(scroll)
+                                            .pr(px(24.))
+                                            .child(page),
+                                    )
+                                    .child(crate::scroll::scroll_wheel_layer({
+                                        let view = cx.entity().downgrade();
+                                        move |event, _, cx| {
+                                            view.update(cx, |desk, cx| {
+                                                let Some(state) = desk.settings.as_mut() else {
+                                                    return false;
+                                                };
+                                                let handled = crate::scroll::handle_wheel_event(
+                                                    &mut state.smooth,
+                                                    event,
+                                                    std::time::Instant::now(),
+                                                );
+                                                if handled {
+                                                    cx.notify();
+                                                }
+                                                handled
+                                            })
+                                            .unwrap_or(false)
+                                        }
+                                    })),
                             )
                             .child(footer),
                     ),

@@ -263,8 +263,10 @@ pub struct Desk {
     recent_tabs: Vec<String>,
     mux_stream: Option<StreamHandle>,
     pub(crate) list: ListState,
+    pub(crate) feed_smooth: crate::scroll::SmoothScroll,
     pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
+    pub(crate) fleet_smooth: crate::scroll::SmoothScroll,
     pub(crate) rows: Vec<RowKey>,
     pub(crate) turns: Arc<Vec<Arc<Turn>>>,
     list_tab: Option<String>,
@@ -531,8 +533,10 @@ impl Desk {
             recent_tabs: Vec::new(),
             mux_stream,
             list: ListState::new(0, ListAlignment::Bottom, px(600.)),
+            feed_smooth: crate::scroll::SmoothScroll::feed(),
             sel: crate::select::Shared::default(),
             fleet_scroll: ScrollHandle::new(),
+            fleet_smooth: crate::scroll::SmoothScroll::panel(),
             rows: Vec::new(),
             turns: Arc::default(),
             list_tab: None,
@@ -1061,6 +1065,7 @@ impl Desk {
             return;
         }
         let Some(tab) = self.selected_tab().cloned() else {
+            self.feed_smooth.cancel();
             self.list.reset(0);
             self.rows.clear();
             self.turns = Arc::default();
@@ -1076,12 +1081,39 @@ impl Desk {
         let keys = row_keys(&self.turns);
         if self.list_tab.as_deref() != Some(tab.id.as_str()) {
             self.clear_selection();
+            self.feed_smooth.cancel();
             self.list.reset(keys.len());
             self.list_tab = Some(tab.id.clone());
         } else if let Some((range, count)) = splice_for(&self.rows, &keys) {
             self.list.splice(range, count);
         }
         self.rows = keys;
+    }
+
+    /// Advances active Zen/Firefox MSD scroll springs using real wall-clock `dt` and keeps
+    /// requesting compositor frames while any axis is still gliding.
+    pub(crate) fn tick_smooth_scroll(&mut self, feed_inset: f32, window: &mut Window) {
+        let now = Instant::now();
+        let mut active = false;
+        if self.settings.is_none() {
+            active |= crate::scroll::apply_to_bottom_list(
+                &mut self.feed_smooth,
+                &self.list,
+                feed_inset,
+                now,
+            );
+        } else {
+            self.feed_smooth.cancel();
+        }
+        active |=
+            crate::scroll::apply_to_scroll_handle(&mut self.fleet_smooth, &self.fleet_scroll, now);
+        if let Some(settings) = self.settings.as_mut() {
+            active |=
+                crate::scroll::apply_to_scroll_handle(&mut settings.smooth, &settings.scroll, now);
+        }
+        if active {
+            window.request_animation_frame();
+        }
     }
 
     pub(crate) fn all_unfolded(&self) -> bool {
@@ -2853,5 +2885,350 @@ mod tests {
             "[bench] desk 15k single-event replay (batched + pump): turns={TURNS}, elapsed={:.1} ms",
             elapsed.as_secs_f64() * 1000.0
         );
+    }
+
+    #[gpui::test]
+    fn wheel_smooth_scrolls_feed_detaches_tail_and_touchpad_bypasses(cx: &mut TestAppContext) {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point};
+
+        let (desk, cx) = mock_desk(cx);
+        let tab_id = "tab_dir".to_owned();
+        // Populate enough turns so the feed overflows the test viewport comfortably.
+        desk.update(cx, |d, cx| {
+            d.select_tab(&tab_id, cx);
+            let mut seq = d.store.timelines.get(&tab_id).map_or(0, |t| t.last_seq);
+            let mut events = Vec::new();
+            for t in 0..24 {
+                let turn_id = format!("scroll_t{t}");
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_100_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s1".into()),
+                    sub_id: None,
+                    event: TabEvent::TurnStart {
+                        turn_id: turn_id.clone(),
+                        user_text: format!("Turn {t} prompt line"),
+                        client_msg_id: None,
+                    },
+                });
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_100_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s1".into()),
+                    sub_id: None,
+                    event: TabEvent::TextDelta {
+                        delta: format!("Response body {t}\n\nLine two for turn {t}."),
+                        block_id: None,
+                    },
+                });
+                seq += 1;
+                events.push(TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_100_000 + seq,
+                    turn_id: Some(turn_id.clone()),
+                    step_id: Some("s1".into()),
+                    sub_id: None,
+                    event: TabEvent::TurnDone {
+                        turn_id,
+                        model: None,
+                        text: String::new(),
+                        usage: None,
+                        context_window: None,
+                        context_used: None,
+                    },
+                });
+            }
+            d.store.apply_tab_events(&tab_id, &events);
+            d.sync_list();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (feed_pos, initial_count) = desk.read_with(cx, |d, _| {
+            let b = d.list.viewport_bounds();
+            assert!(
+                f32::from(b.size.height) > 0.0,
+                "feed list should be laid out"
+            );
+            let count = d.list.item_count();
+            assert_eq!(
+                d.list.logical_scroll_top().item_ix,
+                count,
+                "starts pinned at bottom"
+            );
+            (
+                point(
+                    b.origin.x + b.size.width / 2.0,
+                    b.origin.y + b.size.height / 2.0,
+                ),
+                count,
+            )
+        });
+
+        // 1. Mouse wheel UP (+3 lines): intercepted by our MSD layer (must NOT jump 60px immediately).
+        cx.simulate_event(ScrollEvent {
+            position: feed_pos,
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        desk.read_with(cx, |d, _| {
+            assert!(
+                d.feed_smooth.is_active(),
+                "wheel Lines delta must activate MSD spring"
+            );
+            assert!(
+                d.feed_smooth.remaining() < -50.0 && d.feed_smooth.remaining() >= -102.01,
+                "expected active upward MSD target near -102px, got {}",
+                d.feed_smooth.remaining()
+            );
+        });
+
+        // Step frames in time and confirm smooth upward detachment from the bottom.
+        let mut stepped = 0;
+        while stepped < 120 {
+            std::thread::sleep(Duration::from_millis(6));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            stepped += 1;
+            let active = desk.read_with(cx, |d, _| d.feed_smooth.is_active());
+            if !active {
+                break;
+            }
+        }
+        assert!(
+            stepped >= 2,
+            "expected smooth multi-frame glide, got {stepped}"
+        );
+        let detached_top = desk.read_with(cx, |d, _| {
+            assert!(!d.feed_smooth.is_active(), "spring should settle cleanly");
+            let top = d.list.logical_scroll_top();
+            assert!(
+                top.item_ix < initial_count,
+                "scrolling up must detach from bottom tail"
+            );
+            top
+        });
+
+        // 2. Streaming a new turn while detached must NOT yank the user back to bottom.
+        desk.update(cx, |d, cx| {
+            let seq = d.store.timelines[&tab_id].last_seq + 1;
+            d.store.apply_tab_events(
+                &tab_id,
+                &[TabEventEnvelope {
+                    tab_id: tab_id.clone(),
+                    seq,
+                    generation: 1,
+                    timestamp_ms: 1_700_000_200_000,
+                    turn_id: Some("stream_tail".into()),
+                    step_id: Some("s1".into()),
+                    sub_id: None,
+                    event: TabEvent::TurnStart {
+                        turn_id: "stream_tail".into(),
+                        user_text: "New streamed prompt".into(),
+                        client_msg_id: None,
+                    },
+                }],
+            );
+            d.sync_list();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        desk.read_with(cx, |d, _| {
+            assert_eq!(
+                d.list.logical_scroll_top().item_ix,
+                detached_top.item_ix,
+                "streaming new content must keep user's scrolled-up position"
+            );
+        });
+
+        // 3. Touchpad (ScrollDelta::Pixels) cancels any active wheel spring and moves 1:1 immediately.
+        cx.simulate_event(ScrollEvent {
+            position: feed_pos,
+            delta: ScrollDelta::Lines(point(0.0, 3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        desk.read_with(cx, |d, _| assert!(d.feed_smooth.is_active()));
+
+        let before_touchpad = desk.read_with(cx, |d, _| {
+            f32::from(d.list.scroll_px_offset_for_scrollbar().y)
+        });
+        // Negative Pixels delta scrolls DOWN (decreasing `scroll_px_offset_for_scrollbar().y` by 40px).
+        cx.simulate_event(ScrollEvent {
+            position: feed_pos,
+            delta: ScrollDelta::Pixels(point(px(0.0), px(-40.0))),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        desk.read_with(cx, |d, _| {
+            assert!(
+                !d.feed_smooth.is_active(),
+                "touchpad Pixels delta must cancel active wheel spring"
+            );
+            let after_touchpad = f32::from(d.list.scroll_px_offset_for_scrollbar().y);
+            assert!(
+                (after_touchpad - (before_touchpad - 40.0)).abs() < 1.0,
+                "touchpad scroll must apply immediately 1:1 ({before_touchpad} -> {after_touchpad})"
+            );
+        });
+
+        // 4. Scrolling back DOWN past the end re-pins to the bottom tail automatically.
+        for _ in 0..8 {
+            cx.simulate_event(ScrollEvent {
+                position: feed_pos,
+                delta: ScrollDelta::Lines(point(0.0, -3.0)),
+                modifiers: Modifiers::none(),
+                touch_phase: TouchPhase::Moved,
+                source: ScrollSource::Pointer,
+            });
+        }
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(6));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            if desk.read_with(cx, |d, _| !d.feed_smooth.is_active()) {
+                break;
+            }
+        }
+        desk.read_with(cx, |d, _| {
+            assert!(!d.feed_smooth.is_active(), "hitting bottom cancels spring");
+            assert_eq!(
+                d.list.logical_scroll_top().item_ix,
+                d.list.item_count(),
+                "scrolling down to the end must re-pin sticky-to-bottom"
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn wheel_smooth_scrolls_settings_and_fleet_panels_without_discrete_jump(
+        cx: &mut TestAppContext,
+    ) {
+        use gpui::{Modifiers, ScrollDelta, ScrollEvent, ScrollSource, TouchPhase, point, size};
+
+        let (desk, cx) = mock_desk(cx);
+        cx.simulate_resize(size(px(1024.), px(360.)));
+        desk.update_in(cx, |d, window, cx| {
+            d.open_settings(crate::settings::Section::General, window, cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let (settings_pos, max_y, fleet_pos, fleet_max_y) = desk.read_with(cx, |d, _| {
+            let s = d.settings.as_ref().expect("settings open");
+            let b = s.scroll.bounds();
+            let max_y = f32::from(s.scroll.max_offset().y);
+            assert!(
+                max_y > 20.0,
+                "expected General settings page to overflow vertically, got max_y={max_y}"
+            );
+            let fb = d.fleet_scroll.bounds();
+            let fleet_max_y = f32::from(d.fleet_scroll.max_offset().y);
+            assert!(
+                fleet_max_y > 20.0,
+                "expected Fleet rail to overflow vertically at 360px height, got {fleet_max_y}"
+            );
+            (
+                point(
+                    b.origin.x + b.size.width / 2.0,
+                    b.origin.y + b.size.height / 2.0,
+                ),
+                max_y,
+                point(
+                    fb.origin.x + fb.size.width / 2.0,
+                    fb.origin.y + fb.size.height / 2.0,
+                ),
+                fleet_max_y,
+            )
+        });
+
+        // 1. Settings: wheel DOWN (-3 lines) activates MSD spring without immediate 60px jump.
+        cx.simulate_event(ScrollEvent {
+            position: settings_pos,
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        desk.read_with(cx, |d, _| {
+            let s = d.settings.as_ref().unwrap();
+            assert!(s.smooth.is_active(), "settings wheel must activate spring");
+            let y0 = -f32::from(s.scroll.offset().y);
+            assert!(
+                y0 < 15.0,
+                "must not jump discretely on event delivery, got offset={y0}"
+            );
+        });
+
+        // 2. Fleet sidebar: wheel DOWN (-3 lines) activates fleet MSD spring simultaneously.
+        cx.simulate_event(ScrollEvent {
+            position: fleet_pos,
+            delta: ScrollDelta::Lines(point(0.0, -3.0)),
+            modifiers: Modifiers::none(),
+            touch_phase: TouchPhase::Moved,
+            source: ScrollSource::Pointer,
+        });
+        desk.read_with(cx, |d, _| {
+            assert!(
+                d.fleet_smooth.is_active(),
+                "fleet wheel must activate spring"
+            );
+        });
+
+        for _ in 0..120 {
+            std::thread::sleep(Duration::from_millis(6));
+            cx.update(|window, cx| {
+                window.simulate_next_frame(cx);
+            });
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            if desk.read_with(cx, |d, _| {
+                !d.settings.as_ref().unwrap().smooth.is_active() && !d.fleet_smooth.is_active()
+            }) {
+                break;
+            }
+        }
+        desk.read_with(cx, |d, _| {
+            let s = d.settings.as_ref().unwrap();
+            assert!(!s.smooth.is_active(), "settings spring should settle");
+            let expected = (3.0 * crate::scroll::PANEL_PX_PER_LINE).min(max_y);
+            let actual = -f32::from(s.scroll.offset().y);
+            assert!(
+                (actual - expected).abs() < 2.0,
+                "expected settings scroll ~{expected}, got {actual}"
+            );
+
+            assert!(!d.fleet_smooth.is_active(), "fleet spring should settle");
+            let expected_fleet = (3.0 * crate::scroll::PANEL_PX_PER_LINE).min(fleet_max_y);
+            let actual_fleet = -f32::from(d.fleet_scroll.offset().y);
+            assert!(
+                (actual_fleet - expected_fleet).abs() < 2.0,
+                "expected fleet scroll ~{expected_fleet}, got {actual_fleet}"
+            );
+        });
     }
 }
