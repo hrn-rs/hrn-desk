@@ -7,6 +7,7 @@ use gpui::{Div, ParentElement, Styled, div, px};
 use gpui::{TransformationMatrix, canvas};
 
 /// Maps every Segoe Fluent PUA codepoint used by the desk to its bundled SVG asset path.
+#[cfg(any(not(windows), test))]
 pub fn asset_for(glyph: &str) -> Option<&'static str> {
     Some(match glyph {
         "\u{E70D}" => "icons/chevron-down.svg",
