@@ -10,7 +10,9 @@ use gpui::{
 };
 
 use crate::select::{Scope, SegKey, Segment, copy_button, highlight_runs, selection_bg};
-use crate::theme::{MONO, SANS, W1, W2, W3, W4, W5, code_bg, ink, mono, tone};
+use crate::theme::{
+    W1, W2, W3, W4, W5, code_bg, ink, mono, mono_family, sans as sans_family, tone,
+};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct SpanStyle {
@@ -360,7 +362,7 @@ fn sans(weight: FontWeight, italic: bool) -> Font {
         } else {
             FontStyle::Normal
         },
-        ..font(SANS)
+        ..font(sans_family())
     }
 }
 
@@ -386,7 +388,7 @@ fn styled(
         let start = text.len();
         text.push_str(&span.text);
         let font = if span.style.code {
-            font(MONO)
+            font(mono_family())
         } else {
             sans(
                 if span.style.bold {

@@ -22,7 +22,7 @@ use crate::desk::{Backend, Desk, now_ms};
 use crate::input::{InputEvent, TextInput};
 use crate::settings::{SettingsState, button, error_line, group, info, note, row};
 use crate::theme::{
-    ICONS, W1, W2, W3, W4, W5, chip, fail, ink, mono, ok, on_accent, tone, warn, warn_ink,
+    W1, W2, W3, W4, W5, chip, fail, ink, mono, ok, on_accent, tone, warn, warn_ink,
 };
 use crate::widgets::{Segment, field_box, segmented, switch, tip};
 
@@ -1625,13 +1625,7 @@ fn check_row(
             d.border_color(tone(if enabled { 0.3 } else { 0.12 }))
         })
         .when(checked, |d| {
-            d.child(
-                div()
-                    .font_family(ICONS)
-                    .text_size(px(10.))
-                    .text_color(on_accent())
-                    .child("\u{E73E}"),
-            )
+            d.child(crate::icons::glyph("\u{E73E}", 10.).text_color(on_accent()))
         });
     div()
         .flex()
@@ -1763,13 +1757,7 @@ fn phone_app(cx: &mut Context<Desk>) -> Div {
                     cx.open_url(MOBILE_RELEASES);
                 }))
                 .child("Download Android app")
-                .child(
-                    div()
-                        .font_family(ICONS)
-                        .text_size(px(10.))
-                        .text_color(ink(W3))
-                        .child("\u{E8A7}"),
-                ),
+                .child(crate::icons::glyph("\u{E8A7}", 10.).text_color(ink(W3))),
         )
         .child(
             div()

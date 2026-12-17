@@ -1,6 +1,7 @@
 //! GPUI terminal: an entity that owns the model and the pane connection, and an element that
 //! paints the grid straight from the glyph atlas.
 
+use std::cell::Cell;
 use std::ops::Range;
 
 use alacritty_terminal::selection::SelectionType;
@@ -26,7 +27,26 @@ use crate::palette::{self, Lum};
 actions!(terminal, [Copy, Paste]);
 
 pub const KEY_CONTEXT: &str = "Terminal";
+#[cfg(target_os = "linux")]
+pub const FONT_FAMILY: &str = "JetBrains Mono";
+#[cfg(target_os = "macos")]
+pub const FONT_FAMILY: &str = "Menlo";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const FONT_FAMILY: &str = "Cascadia Mono";
+
+thread_local! {
+    static ACTIVE_FONT: Cell<&'static str> = const { Cell::new(FONT_FAMILY) };
+}
+
+/// Overrides the monospace font family used for terminal cells (called once at startup after
+/// resolving installed system fonts).
+pub fn set_font_family(family: &'static str) {
+    ACTIVE_FONT.with(|f| f.set(family));
+}
+
+pub fn font_family() -> &'static str {
+    ACTIVE_FONT.with(Cell::get)
+}
 const FONT_SIZE: f32 = 13.0;
 const LINE_HEIGHT: f32 = 1.32;
 const PAD: f32 = 10.0;
@@ -436,7 +456,7 @@ pub struct GridPaint {
 fn metrics(window: &Window) -> Metrics {
     let font_size = px(FONT_SIZE);
     let text = window.text_system();
-    let id = text.resolve_font(&font(FONT_FAMILY));
+    let id = text.resolve_font(&font(font_family()));
     let cell_w = text
         .advance(id, font_size, 'm')
         .map_or(px(FONT_SIZE * 0.6), |s| s.width);
@@ -448,7 +468,7 @@ fn metrics(window: &Window) -> Metrics {
 }
 
 fn run_for(cell: &CellView, len: usize) -> TextRun {
-    let mut f = font(FONT_FAMILY);
+    let mut f = font(font_family());
     if cell.bold {
         f.weight = FontWeight::BOLD;
     }
@@ -652,7 +672,7 @@ impl Element for TerminalGrid {
                 ));
                 let run = TextRun {
                     len: ime_text.len(),
-                    font: font(FONT_FAMILY),
+                    font: font(font_family()),
                     color: gray(palette::CURSOR, 1.),
                     background_color: None,
                     underline: Some(UnderlineStyle {

@@ -19,7 +19,7 @@ use hrn_desk_core::streams;
 use crate::desk::{Backend, Desk, ViewMode, now_ms};
 use crate::input::{InputEvent, TextInput};
 use crate::theme::{
-    ICONS, MONO, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, fail, glass, ink, mono, on_accent, scrim,
+    TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, fail, glass, ink, mono, mono_family, on_accent, scrim,
     tone,
 };
 
@@ -132,13 +132,7 @@ pub fn is_missing_route(error: &str) -> bool {
 }
 
 pub(crate) fn icon(glyph: &'static str, size: f32) -> Div {
-    div()
-        .font_family(ICONS)
-        .text_size(px(size))
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(glyph)
+    crate::icons::glyph(glyph, size)
 }
 
 /// Small square icon button that only brightens on hover.
@@ -1060,11 +1054,8 @@ impl Desk {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .w(px(10.))
-                            .font_family(ICONS)
-                            .text_size(px(7.5))
-                            .child(if open { "\u{E70D}" } else { "\u{E76C}" }),
+                        crate::icons::glyph(if open { "\u{E70D}" } else { "\u{E76C}" }, 7.5)
+                            .w(px(10.)),
                     )
                     .child("Advanced"),
             )
@@ -1335,7 +1326,7 @@ impl Desk {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .font_family(MONO)
+                                        .font_family(mono_family())
                                         .text_size(px(10.5))
                                         .text_color(ink(W5))
                                         .child(hint),

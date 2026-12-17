@@ -22,7 +22,7 @@ use hrn_desk_core::streams::CoreMsg;
 use crate::controls::GLYPH_CLOSE;
 use crate::desk::{Backend, DaemonStart, Desk};
 use crate::input::{InputEvent, TextInput};
-use crate::theme::{MONO, W1, W2, W3, W4, W5, chip, fail, ink, mono, on_accent, tone};
+use crate::theme::{W1, W2, W3, W4, W5, chip, fail, ink, mono, mono_family, on_accent, tone};
 use crate::widgets::{Segment, field_box, segmented, slider, switch};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1248,7 +1248,7 @@ pub(crate) fn info(label: &str, value: impl Into<SharedString>) -> Div {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .font_family(MONO)
+                .font_family(mono_family())
                 .text_size(px(12.))
                 .text_color(ink(if value.is_empty() { W5 } else { W2 }))
                 .child(if value.is_empty() {

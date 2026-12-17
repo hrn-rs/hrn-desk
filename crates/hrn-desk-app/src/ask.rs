@@ -13,7 +13,7 @@ use hrn_desk_core::streams;
 
 use crate::desk::{Backend, Desk, now_ms};
 use crate::input::{InputEvent, TextInput};
-use crate::theme::{ICONS, MONO, W1, W2, W3, W4, fail, ink, mono, on_accent, rim, tone};
+use crate::theme::{W1, W2, W3, W4, fail, ink, mono, mono_family, on_accent, rim, tone};
 use crate::widgets::field_box;
 
 pub struct AskDraft {
@@ -257,13 +257,7 @@ impl Desk {
                 .rounded(px(10.))
                 .border_1()
                 .border_color(tone(0.07))
-                .child(
-                    div()
-                        .font_family(ICONS)
-                        .text_size(px(11.))
-                        .text_color(ink(W4))
-                        .child(GLYPH_ASK),
-                )
+                .child(crate::icons::glyph(GLYPH_ASK, 11.).text_color(ink(W4)))
                 .child(
                     div()
                         .flex_1()
@@ -484,13 +478,8 @@ fn mark(on: bool, many: bool) -> Div {
         .border_color(tone(if on { 0.9 } else { 0.3 }));
     if many {
         frame.rounded(px(4.)).when(on, |d| {
-            d.bg(ink(W1)).child(
-                div()
-                    .font_family(ICONS)
-                    .text_size(px(9.))
-                    .text_color(on_accent())
-                    .child("\u{E73E}"),
-            )
+            d.bg(ink(W1))
+                .child(crate::icons::glyph("\u{E73E}", 9.).text_color(on_accent()))
         })
     } else {
         frame.rounded_full().when(on, |d| {
@@ -507,7 +496,7 @@ fn text_block(kind: AskTextKind, text: &str) -> Div {
             .text_color(ink(W1))
             .child(text.to_owned()),
         AskTextKind::Pre => div()
-            .font_family(MONO)
+            .font_family(mono_family())
             .text_size(px(12.))
             .text_color(ink(W2))
             .p(px(8.))

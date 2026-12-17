@@ -22,7 +22,7 @@ use crate::diff::{self, LineKind};
 use crate::markdown;
 use crate::select::{SegKey, Segment, copy_button};
 use crate::theme::{
-    ICONS, MONO, STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, code_bg, fail, ink, mono, ok, tone,
+    STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, code_bg, fail, ink, mono, mono_family, ok, tone,
 };
 
 /// Expansion key: (turn, step, item). Steps use `usize::MAX` for the prompt row.
@@ -323,12 +323,7 @@ pub fn bytes_label(n: u64) -> String {
 }
 
 fn icon(glyph: &'static str, size: f32, level: f32) -> Div {
-    div()
-        .font_family(ICONS)
-        .text_size(px(size))
-        .text_color(ink(level))
-        .flex_shrink_0()
-        .child(glyph)
+    crate::icons::glyph(glyph, size).text_color(ink(level))
 }
 
 fn hit(id: String) -> Stateful<Div> {
@@ -1297,7 +1292,7 @@ impl Desk {
                         div()
                             .flex_1()
                             .min_w(px(0.))
-                            .font_family(MONO)
+                            .font_family(mono_family())
                             .text_size(px(12.))
                             .text_color(ink(W4))
                             .truncate()
@@ -1742,7 +1737,7 @@ fn diff_line_runs(kind: LineKind, spans: Vec<(diff::Tok, String)>) -> (String, V
         if span.is_empty() {
             continue;
         }
-        let mut f = font(MONO);
+        let mut f = font(mono_family());
         if tok == diff::Tok::Keyword {
             f.weight = FontWeight::SEMIBOLD;
         }

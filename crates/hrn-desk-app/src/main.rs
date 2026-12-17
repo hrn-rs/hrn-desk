@@ -7,6 +7,7 @@ mod controls;
 mod desk;
 mod diff;
 mod feed;
+mod icons;
 mod input;
 mod markdown;
 mod palette;
@@ -188,6 +189,7 @@ fn main() {
     gpui_platform::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            theme::init_fonts(&cx.text_system().all_font_names());
             desk::bind_keys(cx);
             let bounds = match args.window {
                 Some((x, y, w, h)) => Bounds::new(gpui::point(px(x), px(y)), size(px(w), px(h))),

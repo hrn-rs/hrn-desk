@@ -18,8 +18,8 @@ use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::context_label;
 use crate::settings::Section;
 use crate::theme::{
-    BrandLayer, ICONS, MONO, RAIL_WIDTH, SANS, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4,
-    W5, ambient, base, brand, chip, fail, glass, ink, mono, on_accent, rail_fill, rim, scrim,
+    BrandLayer, RAIL_WIDTH, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient, base,
+    brand, chip, fail, glass, ink, mono, mono_family, on_accent, rail_fill, rim, sans, scrim,
     term_well, tone,
 };
 use crate::widgets::tip;
@@ -156,8 +156,6 @@ impl Desk {
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(ICONS)
-                .text_size(px(10.))
                 .text_color(ink(W3))
                 .hover(move |s| {
                     if close {
@@ -167,7 +165,7 @@ impl Desk {
                     }
                 })
                 .window_control_area(area)
-                .child(glyph)
+                .child(crate::icons::glyph(glyph, 10.))
         };
         let crumbs = self
             .selected_tab()
@@ -425,7 +423,7 @@ impl Desk {
                     .justify_end()
                     .child(
                         div()
-                            .font_family(MONO)
+                            .font_family(mono_family())
                             .text_size(px(9.5))
                             .text_color(ink(if selected { W4 } else { W5 }))
                             .group_hover(group.clone(), |s| s.opacity(0.))
@@ -624,12 +622,9 @@ impl Desk {
                         cx.notify();
                     }))
                     .child(
-                        div()
-                            .w(px(8.))
-                            .font_family(ICONS)
-                            .text_size(px(7.5))
-                            .text_color(ink(W5))
-                            .child(if open { "\u{E70D}" } else { "\u{E76C}" }),
+                        crate::icons::glyph(if open { "\u{E70D}" } else { "\u{E76C}" }, 7.5)
+                            .w(px(10.))
+                            .text_color(ink(W5)),
                     )
                     .child(
                         div()
@@ -646,7 +641,7 @@ impl Desk {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .font_family(MONO)
+                            .font_family(mono_family())
                             .text_size(px(10.))
                             .text_color(ink(W5))
                             .child(branch),
@@ -860,7 +855,7 @@ impl Desk {
                             .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                                 desk.stop_tab(&id, cx);
                             }))
-                            .child(div().font_family(ICONS).text_size(px(9.)).child(GLYPH_STOP))
+                            .child(crate::icons::glyph(GLYPH_STOP, 9.))
                             .child("Stop"),
                     )
                 },
@@ -935,7 +930,7 @@ impl Desk {
                 .rounded(px(11.))
                 .border_1()
                 .border_color(tone(0.07))
-                .font_family(MONO)
+                .font_family(mono_family())
                 .text_size(px(10.5))
                 .text_color(ink(level))
                 .child(text)
@@ -969,11 +964,11 @@ impl Desk {
                     desk.submit_composer(false, false, cx);
                 }))
                 .child(
-                    div()
-                        .font_family(ICONS)
-                        .text_size(px(12.))
-                        .text_color(if has_text { on_accent() } else { ink(W4) })
-                        .child("\u{E74A}"),
+                    crate::icons::glyph("\u{E74A}", 12.).text_color(if has_text {
+                        on_accent()
+                    } else {
+                        ink(W4)
+                    }),
                 )
         };
         div()
@@ -1101,7 +1096,7 @@ impl Desk {
                 )
                 .child(
                     div()
-                        .font_family(MONO)
+                        .font_family(mono_family())
                         .text_size(px(10.5))
                         .opacity(0.6)
                         .child(format!("[{key}]")),
@@ -1345,7 +1340,7 @@ impl Render for Desk {
                             .border_color(tone(0.06))
                             .bg(term_well())
                             .overflow_hidden()
-                            .font_family(MONO)
+                            .font_family(mono_family())
                             .child(term),
                     )
                     .child(mono(10.5, W5).pt(px(6.)).child(format!(
@@ -1410,7 +1405,7 @@ impl Render for Desk {
         root.size_full()
             .relative()
             .on_drop(crate::attach::on_drop_listener(cx))
-            .font_family(SANS)
+            .font_family(sans())
             // gpui 0.3 cannot tell whether the compositor blurs behind the window.
             .bg(base(true, self.prefs.tint))
             .text_color(ink(W1))

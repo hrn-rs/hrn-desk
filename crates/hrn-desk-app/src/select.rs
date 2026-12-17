@@ -14,7 +14,7 @@ use gpui::{
 };
 
 use crate::desk::Desk;
-use crate::theme::{ICONS, W1, W2, W4, ink, tone};
+use crate::theme::{W1, W2, W4, ink, tone};
 
 /// Where a piece of selectable text sits in the Transcript; the derived order is reading order.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -636,12 +636,10 @@ pub fn copy_button(id: impl Into<SharedString>, text: String) -> Stateful<Div> {
                 })
                 .detach();
         })
-        .child(
-            div()
-                .font_family(ICONS)
-                .text_size(px(11.))
-                .child(if copied { "\u{E73E}" } else { "\u{E8C8}" }),
-        )
+        .child(crate::icons::glyph(
+            if copied { "\u{E73E}" } else { "\u{E8C8}" },
+            11.,
+        ))
         .child(
             div()
                 .text_size(px(11.))

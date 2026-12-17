@@ -14,7 +14,7 @@ use hrn_desk_core::protocol::{
 use hrn_desk_core::streams;
 
 use crate::desk::{Backend, Desk, now_ms};
-use crate::theme::{ICONS, W2, W4, fail, ink, mono, tone};
+use crate::theme::{W2, W4, fail, ink, mono, tone};
 
 pub(crate) const DROP_EXTS: [&str; 5] = ["png", "jpg", "jpeg", "webp", "gif"];
 const THUMB: f32 = 44.;
@@ -497,13 +497,7 @@ impl Desk {
                             .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
                                 desk.remove_attachment(i, cx);
                             }))
-                            .child(
-                                div()
-                                    .font_family(ICONS)
-                                    .text_size(px(9.))
-                                    .text_color(ink(W4))
-                                    .child("\u{E711}"),
-                            ),
+                            .child(crate::icons::glyph("\u{E711}", 9.).text_color(ink(W4))),
                     ),
             );
         }

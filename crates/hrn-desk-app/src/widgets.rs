@@ -248,7 +248,7 @@ impl gpui::Render for Tip {
             .border_1()
             .border_color(tone(0.1))
             .bg(elevated())
-            .font_family(crate::theme::SANS)
+            .font_family(crate::theme::sans())
             .text_size(px(12.))
             .text_color(ink(W2))
             .child(self.0.clone())

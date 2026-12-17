@@ -16,9 +16,85 @@ pub const W3: f32 = 0.58;
 pub const W4: f32 = 0.42;
 pub const W5: f32 = 0.30;
 
+#[cfg(target_os = "linux")]
+pub const SANS: &str = "Inter";
+#[cfg(target_os = "macos")]
+pub const SANS: &str = ".SystemUIFont";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const SANS: &str = "Segoe UI Variable Text";
+
+#[cfg(target_os = "linux")]
+pub const MONO: &str = "JetBrains Mono";
+#[cfg(target_os = "macos")]
+pub const MONO: &str = "Menlo";
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 pub const MONO: &str = "Cascadia Mono";
+
+#[cfg(windows)]
 pub const ICONS: &str = "Segoe Fluent Icons";
+
+#[cfg(target_os = "linux")]
+const SANS_CANDIDATES: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Cantarell",
+    "IBM Plex Sans",
+    "Noto Sans",
+    "Ubuntu",
+    "DejaVu Sans",
+    "Liberation Sans",
+];
+
+#[cfg(target_os = "macos")]
+const SANS_CANDIDATES: &[&str] = &[".SystemUIFont", "Inter", "Helvetica Neue"];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const SANS_CANDIDATES: &[&str] = &["Segoe UI Variable Text", "Segoe UI"];
+
+#[cfg(target_os = "linux")]
+const MONO_CANDIDATES: &[&str] = &[
+    "JetBrains Mono",
+    "Adwaita Mono",
+    "Cascadia Mono",
+    "IBM Plex Mono",
+    "Fira Code",
+    "Source Code Pro",
+    "Noto Sans Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+];
+
+#[cfg(target_os = "macos")]
+const MONO_CANDIDATES: &[&str] = &["SF Mono", "JetBrains Mono", "Menlo"];
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+const MONO_CANDIDATES: &[&str] = &["Cascadia Mono", "Consolas"];
+
+/// Picks the first preferred family present in `available` (case-insensitive), else `fallback`.
+pub fn pick_font<'a>(available: &[String], candidates: &[&'a str], fallback: &'a str) -> &'a str {
+    candidates
+        .iter()
+        .copied()
+        .find(|cand| available.iter().any(|name| name.eq_ignore_ascii_case(cand)))
+        .unwrap_or(fallback)
+}
+
+/// Resolves the active UI and monospace font families against installed system fonts.
+pub fn init_fonts(available: &[String]) {
+    let sans = pick_font(available, SANS_CANDIDATES, SANS);
+    let mono = pick_font(available, MONO_CANDIDATES, MONO);
+    SANS_FAMILY.with(|f| f.set(sans));
+    MONO_FAMILY.with(|f| f.set(mono));
+    hrn_desk_term::view::set_font_family(mono);
+}
+
+pub fn sans() -> &'static str {
+    SANS_FAMILY.with(Cell::get)
+}
+
+pub fn mono_family() -> &'static str {
+    MONO_FAMILY.with(Cell::get)
+}
 
 pub const TITLEBAR_HEIGHT: f32 = 40.;
 pub const RAIL_WIDTH: f32 = 300.;
@@ -181,6 +257,8 @@ impl Palette {
 
 thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Dark) };
+    static SANS_FAMILY: Cell<&'static str> = const { Cell::new(SANS) };
+    static MONO_FAMILY: Cell<&'static str> = const { Cell::new(MONO) };
 }
 
 pub fn set_mode(mode: Mode) {
@@ -333,7 +411,7 @@ pub fn glass(blur: bool) -> Div {
 /// Small monospace label.
 pub fn mono(size: f32, level: f32) -> Div {
     div()
-        .font_family(MONO)
+        .font_family(mono_family())
         .text_size(px(size))
         .line_height(px((size * 1.55).round()))
         .text_color(ink(level))
@@ -445,6 +523,29 @@ mod tests {
         assert_eq!(light.rim_height, 1.);
         assert!(light.rim_height < dark.rim_height);
         assert!(0.9 * light.rim_gain < 0.35);
+    }
+
+    #[test]
+    fn pick_font_prefers_first_installed_candidate_and_falls_back() {
+        let candidates = &["Inter", "Adwaita Sans", "Noto Sans"];
+        let have = |names: &[&str]| names.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(
+            pick_font(&have(&["Noto Sans", "Inter"]), candidates, "Fallback"),
+            "Inter"
+        );
+        assert_eq!(
+            pick_font(
+                &have(&["Noto Sans", "adwaita sans"]),
+                candidates,
+                "Fallback"
+            ),
+            "Adwaita Sans"
+        );
+        assert_eq!(
+            pick_font(&have(&["DejaVu Serif"]), candidates, "Fallback"),
+            "Fallback"
+        );
+        assert_eq!(pick_font(&[], candidates, "Fallback"), "Fallback");
     }
 
     #[test]
