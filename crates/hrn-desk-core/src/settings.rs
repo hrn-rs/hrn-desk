@@ -219,6 +219,12 @@ pub fn check_model(raw: &str) -> Result<(), String> {
     if model.chars().any(|c| c.is_whitespace() || c.is_control()) {
         return Err("A model name has no spaces.".into());
     }
+    if model.starts_with('-') {
+        return Err(
+            "Flags like --dangerously-skip-permissions aren't models; use the Auto-approve toggle."
+                .into(),
+        );
+    }
     Ok(())
 }
 
@@ -490,16 +496,60 @@ impl ThemeChoice {
     }
 }
 
+/// Palette preset controlling panel separation, borders, and status accents.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SurfacePalette {
+    #[default]
+    Monochrome,
+    Slate,
+}
+
+impl SurfacePalette {
+    pub const ALL: [Self; 2] = [Self::Monochrome, Self::Slate];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Monochrome => "monochrome",
+            Self::Slate => "slate",
+        }
+    }
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Monochrome => "Monochrome",
+            Self::Slate => "Slate",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        Self::ALL
+            .into_iter()
+            .find(|p| p.as_str().eq_ignore_ascii_case(raw.trim()))
+    }
+}
+
+/// Default glass backdrop setting: off on Windows to avoid DWM Acrylic/Mica frame drops,
+/// on elsewhere where compositor blur is cheap.
+pub const fn default_glass() -> bool {
+    !cfg!(target_os = "windows")
+}
+
 /// hrn-desk's own preferences.
 #[derive(Clone, Debug, PartialEq)]
 pub struct DeskPrefs {
     pub theme: ThemeChoice,
+    /// Surface contrast / accent preset (`Monochrome` or `Slate`).
+    pub palette: SurfacePalette,
+    /// Enable translucent compositor glass backdrop (defaults to opaque on Windows for 60+ FPS).
+    pub glass: bool,
     /// Window base alpha over a blurring backdrop.
     pub tint: f32,
     /// Strength of the ambient gradient, which carries the look when nothing blurs (RDP).
     pub gradient: f32,
     /// UI typography scale factor (`0.85..=1.50`, step `0.05`).
     pub ui_scale: f32,
+    /// Default auto-approve (YOLO) flag pre-filled in New tab.
+    pub auto_approve: bool,
     /// Model a New tab starts with, per driver; the desk fills it in, the daemon never sees it.
     pub models: BTreeMap<AgentDriverKind, String>,
     /// Reasoning blocks start open.
@@ -515,9 +565,12 @@ impl Default for DeskPrefs {
     fn default() -> Self {
         Self {
             theme: ThemeChoice::default(),
+            palette: SurfacePalette::default(),
+            glass: default_glass(),
             tint: 0.82,
             gradient: 1.,
             ui_scale: 1.0,
+            auto_approve: false,
             models: BTreeMap::new(),
             full_reasoning: true,
             tool_cards: ToolCards::Expanded,
@@ -549,6 +602,21 @@ impl DeskPrefs {
         {
             prefs.theme = v;
         }
+        if let Some(v) = doc
+            .get("appearance")
+            .and_then(|t| t.get("palette"))
+            .and_then(Item::as_str)
+            .and_then(SurfacePalette::parse)
+        {
+            prefs.palette = v;
+        }
+        if let Some(v) = doc
+            .get("appearance")
+            .and_then(|t| t.get("glass"))
+            .and_then(Item::as_bool)
+        {
+            prefs.glass = v;
+        }
         if let Some(v) = num("appearance", "tint") {
             prefs.tint = clamp_to(v, TINT_RANGE);
         }
@@ -557,6 +625,13 @@ impl DeskPrefs {
         }
         if let Some(v) = num("appearance", "ui_scale") {
             prefs.ui_scale = snap_ui_scale(v);
+        }
+        if let Some(v) = doc
+            .get("tabs")
+            .and_then(|t| t.get("auto_approve"))
+            .and_then(Item::as_bool)
+        {
+            prefs.auto_approve = v;
         }
         let transcript = doc.get("transcript");
         if let Some(v) = transcript
@@ -605,9 +680,12 @@ impl DeskPrefs {
             let round = |v: f32| (f64::from(v) * 100.).round() / 100.;
             let appearance = table(doc, "appearance");
             set(appearance, "theme", self.theme.as_str());
+            set(appearance, "palette", self.palette.as_str());
+            set(appearance, "glass", self.glass);
             set(appearance, "tint", round(self.tint));
             set(appearance, "gradient", round(self.gradient));
             set(appearance, "ui_scale", round(snap_ui_scale(self.ui_scale)));
+            set(table(doc, "tabs"), "auto_approve", self.auto_approve);
             let transcript = table(doc, "transcript");
             set(transcript, "full_reasoning", self.full_reasoning);
             set(transcript, "tool_calls", self.tool_cards.as_str());
@@ -999,5 +1077,36 @@ mod tests {
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(text.contains("ui_scale = 1.25"), "{text}");
         assert_eq!(DeskPrefs::load(&path).unwrap().ui_scale, 1.25);
+    }
+
+    #[test]
+    fn check_model_rejects_cli_flags() {
+        let err = check_model("--dangerously-skip-permissions").unwrap_err();
+        assert!(err.contains("Auto-approve toggle"), "{err}");
+        assert!(check_model("  -m  ").is_err());
+        assert!(check_model("gemini-2.5-pro").is_ok());
+        assert!(check_model("").is_ok());
+    }
+
+    #[test]
+    fn palette_glass_and_auto_approve_persist() {
+        let dir = Scratch::new("palette-glass-yolo");
+        let path = dir.0.join("prefs.toml");
+        let defaults = DeskPrefs::default();
+        assert_eq!(defaults.palette, SurfacePalette::Monochrome);
+        assert_eq!(defaults.glass, !cfg!(target_os = "windows"));
+        assert!(!defaults.auto_approve);
+
+        let prefs = DeskPrefs {
+            palette: SurfacePalette::Slate,
+            glass: !defaults.glass,
+            auto_approve: true,
+            ..defaults
+        };
+        prefs.save(&path).unwrap();
+        let loaded = DeskPrefs::load(&path).unwrap();
+        assert_eq!(loaded.palette, SurfacePalette::Slate);
+        assert_eq!(loaded.glass, !DeskPrefs::default().glass);
+        assert!(loaded.auto_approve);
     }
 }

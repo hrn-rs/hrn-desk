@@ -14,9 +14,9 @@ use hrn_desk_core::Connection;
 use hrn_desk_core::autostart::{INSTALL_UNIX, INSTALL_WINDOWS, StartError};
 use hrn_desk_core::protocol::{AgentDriverKind, MuxConfigDto};
 use hrn_desk_core::settings::{
-    APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField, TINT_RANGE,
-    ThemeChoice, ToolCards, UI_SCALE_PRESETS, UI_SCALE_RANGE, approval_mode, check_model,
-    read_approval_mode, snap_ui_scale, write_approval_mode,
+    APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField,
+    SurfacePalette, TINT_RANGE, ThemeChoice, ToolCards, UI_SCALE_PRESETS, UI_SCALE_RANGE,
+    approval_mode, check_model, read_approval_mode, snap_ui_scale, write_approval_mode,
 };
 use hrn_desk_core::streams::CoreMsg;
 
@@ -755,6 +755,18 @@ impl Desk {
             models = models.child(div().flex().gap(px(16.)).children(cells));
         }
         tabs = tabs.child(models);
+        let auto_approve = self.prefs.auto_approve;
+        tabs = tabs.child(switch(
+            "set-auto-approve",
+            "Auto-approve tools (YOLO) by default for new tabs",
+            auto_approve,
+            move |desk, _, cx| {
+                desk.prefs.auto_approve = !auto_approve;
+                desk.save_prefs(cx);
+                cx.notify();
+            },
+            cx,
+        ));
 
         let mut orchestrators = group("Orchestrators").child(
             div()
@@ -886,6 +898,8 @@ impl Desk {
         let defaults = DeskPrefs::default();
         let changed = self.prefs.tint != defaults.tint
             || self.prefs.gradient != defaults.gradient
+            || self.prefs.palette != defaults.palette
+            || self.prefs.glass != defaults.glass
             || (self.prefs.ui_scale - defaults.ui_scale).abs() > 1e-3;
         let full_reasoning = self.prefs.full_reasoning;
         let transcript = group("Transcript")
@@ -931,6 +945,7 @@ impl Desk {
             "System follows the desktop color scheme.",
             "How much of the desktop shows through when the compositor blurs behind the window.",
         );
+        let glass_enabled = self.prefs.glass;
         let window = group("Window")
             .child(row("Theme", Some(theme_note)).child(segmented(
                 "set-theme",
@@ -945,6 +960,44 @@ impl Desk {
                 },
                 cx,
             )))
+            .child(
+                row(
+                    "Palette",
+                    Some("Slate adds distinct graphite panels, readable borders, and calm status accents."),
+                )
+                .child(segmented(
+                    "set-palette",
+                    SurfacePalette::ALL
+                        .iter()
+                        .map(|p| Segment::new(p.label(), *p == self.prefs.palette))
+                        .collect(),
+                    |desk, i, window, cx| {
+                        let next = SurfacePalette::ALL[i];
+                        desk.prefs.palette = next;
+                        crate::theme::set_palette(next);
+                        desk.save_prefs(cx);
+                        window.refresh();
+                    },
+                    cx,
+                )),
+            )
+            .child(
+                row(
+                    "Backdrop",
+                    Some("Opaque is default on Windows for crisp 60+ FPS; Glass enables blur."),
+                )
+                .child(segmented(
+                    "set-glass",
+                    vec![
+                        Segment::new("Opaque", !glass_enabled),
+                        Segment::new("Glass", glass_enabled),
+                    ],
+                    |desk, i, window, cx| {
+                        desk.set_glass(i == 1, window, cx);
+                    },
+                    cx,
+                )),
+            )
             .child(
                 row("Glass tint", Some(tint_note)).child(
                     div()
@@ -1039,6 +1092,9 @@ impl Desk {
                             cx.listener(|desk, _: &ClickEvent, window, cx| {
                                 desk.prefs.tint = DeskPrefs::default().tint;
                                 desk.prefs.gradient = DeskPrefs::default().gradient;
+                                desk.prefs.palette = DeskPrefs::default().palette;
+                                crate::theme::set_palette(desk.prefs.palette);
+                                desk.set_glass(DeskPrefs::default().glass, window, cx);
                                 desk.set_ui_scale(DeskPrefs::default().ui_scale, false, window, cx);
                             }),
                         ))

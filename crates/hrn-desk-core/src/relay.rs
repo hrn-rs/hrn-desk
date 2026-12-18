@@ -192,6 +192,8 @@ fn classify_stderr(stderr: &str, stdout: &str, status: Option<i32>) -> RelayErro
     if lower.contains("unrecognized subcommand 'relay'")
         || lower.contains("unknown subcommand 'relay'")
         || lower.contains("unrecognized subcommand 'edit'")
+        || lower.contains("404")
+        || (lower.contains("relay") && lower.contains("not found"))
     {
         return RelayError::Unsupported(detail.to_owned());
     }

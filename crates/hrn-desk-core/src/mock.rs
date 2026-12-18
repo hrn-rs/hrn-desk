@@ -554,6 +554,7 @@ mod tests {
                     role: TabRole::Session,
                     initial_prompt: Some("hi".into()),
                     transport: None,
+                    auto_approve: None,
                 }),
             );
         }

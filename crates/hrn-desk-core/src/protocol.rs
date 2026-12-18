@@ -1152,6 +1152,9 @@ pub struct CreateTabRequest {
     /// Omitted: the daemon picks the driver's default. Only the structured-events daemon reads it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub transport: Option<TabTransport>,
+    /// Optional auto-approve (YOLO) override for the spawned agent tab.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auto_approve: Option<bool>,
 }
 
 /// Body of `POST /v1/mux/tabs/{id}/restart`.

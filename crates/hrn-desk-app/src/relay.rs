@@ -393,6 +393,9 @@ impl Desk {
     /// Quiet monochrome titlebar pill showing pending relay draft count.
     pub(crate) fn relay_indicator(&self, cx: &mut Context<Self>) -> Option<Div> {
         let st = &self.relay.state;
+        if st.unsupported && !st.open {
+            return None;
+        }
         let pending = st.pending_count();
         let has_error = st.error.is_some() && !st.unsupported;
         let label = st.pill_label();

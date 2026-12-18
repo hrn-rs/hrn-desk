@@ -54,7 +54,8 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
     let mut opts = Options {
         mock: false,
         read_only: false,
-        blur: true,
+        blur: hrn_desk_core::settings::default_glass(),
+        blur_override: None,
         profile: None,
         smoke: None,
         select: None,
@@ -75,7 +76,14 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<Args, String> {
         match arg.as_str() {
             "--mock" => opts.mock = true,
             "--read-only" => opts.read_only = true,
-            "--no-blur" => opts.blur = false,
+            "--no-blur" => {
+                opts.blur = false;
+                opts.blur_override = Some(false);
+            }
+            "--blur" => {
+                opts.blur = true;
+                opts.blur_override = Some(true);
+            }
             "--theme" => {
                 let raw = value("--theme")?;
                 opts.theme =

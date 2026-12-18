@@ -2178,7 +2178,7 @@ impl Desk {
                             // gpui's line_clamp only budgets soft wraps, so a long multi-paragraph
                             // prompt kept every paragraph and stopped wrapping the late ones.
                             .when(long && !open, |d| {
-                                d.max_h(px(23. * COLLAPSED_PROMPT_LINES as f32))
+                                d.max_h(crate::theme::spx(23. * COLLAPSED_PROMPT_LINES as f32))
                                     .overflow_hidden()
                             })
                             .child(
@@ -2313,7 +2313,7 @@ impl Desk {
                     .text_size(crate::theme::spx(14.))
                     .line_height(crate::theme::spx(22.))
                     .text_color(ink(W2))
-                    .max_h(px(22. * 8.))
+                    .max_h(crate::theme::spx(22. * 8.))
                     .overflow_hidden()
                     .child(p.text.clone()),
             )

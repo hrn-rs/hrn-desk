@@ -367,17 +367,30 @@ impl Desk {
 
 /// Status dot: breathing while working, a ring when blocked, tinted on error.
 fn status_dot_for(status: TabStatus, priority: Priority) -> Div {
+    let slate = crate::theme::is_slate();
     let dot = div().size(px(6.)).rounded_full().flex_shrink_0();
     match (status, priority) {
         (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => {
-            dot.size(px(7.)).border_1().border_color(ink(W1))
+            if slate {
+                dot.size(px(7.)).bg(crate::theme::warn(0.95))
+            } else {
+                dot.size(px(7.)).border_1().border_color(ink(W1))
+            }
         }
         (TabStatus::Error, _) | (_, Priority::Error) => dot.bg(fail(0.9)),
-        (TabStatus::Working, _) => dot.bg(tone(0.88)),
+        (TabStatus::Working, _) => dot.bg(if slate {
+            crate::theme::accent(0.95)
+        } else {
+            tone(0.88)
+        }),
         (TabStatus::Starting, _) => dot.bg(tone(0.5)),
-        (_, Priority::Done) => dot.bg(tone(0.55)),
-        (TabStatus::Idle, _) => dot.bg(tone(0.2)),
-        _ => dot.border_1().border_color(tone(0.16)),
+        (_, Priority::Done) => dot.bg(if slate {
+            crate::theme::ok(0.85)
+        } else {
+            tone(0.55)
+        }),
+        (TabStatus::Idle, _) => dot.bg(tone(0.24)),
+        _ => dot.border_1().border_color(tone(0.18)),
     }
 }
 
@@ -390,6 +403,8 @@ pub(crate) struct RailKey {
     open_workspaces_gen: u64,
     settings_open: bool,
     theme_dark: bool,
+    palette_slate: bool,
+    ui_scale_bits: u32,
     fleet_viewport_bits: u32,
     fleet_max_offset_bits: u32,
     fleet_offset_bits: u32,
@@ -404,6 +419,8 @@ impl RailKey {
         open_workspaces_gen: u64,
         settings_open: bool,
         theme_dark: bool,
+        palette_slate: bool,
+        ui_scale_bits: u32,
         fleet_viewport_bits: u32,
         fleet_max_offset_bits: u32,
         fleet_offset_bits: u32,
@@ -414,6 +431,8 @@ impl RailKey {
             && self.open_workspaces_gen == open_workspaces_gen
             && self.settings_open == settings_open
             && self.theme_dark == theme_dark
+            && self.palette_slate == palette_slate
+            && self.ui_scale_bits == ui_scale_bits
             && self.fleet_viewport_bits == fleet_viewport_bits
             && self.fleet_max_offset_bits == fleet_max_offset_bits
             && self.fleet_offset_bits == fleet_offset_bits
@@ -502,10 +521,25 @@ impl RailPanel {
 
     fn tab_row(&self, row: &RailTabRow, id: SharedString) -> Stateful<Div> {
         let selected = row.selected;
+        let slate = crate::theme::is_slate();
         let state = match (row.status, row.priority) {
-            (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => Some(("needs you", ink(W1))),
+            (_, Priority::Waiting) | (TabStatus::WaitingInput, _) => Some((
+                "needs you",
+                if slate {
+                    crate::theme::warn_ink()
+                } else {
+                    ink(W1)
+                },
+            )),
             (TabStatus::Error, _) => Some(("error", fail(0.95))),
-            (TabStatus::Working, _) => Some(("working", ink(W3))),
+            (TabStatus::Working, _) => Some((
+                "working",
+                if slate {
+                    crate::theme::accent(0.95)
+                } else {
+                    ink(W3)
+                },
+            )),
             _ => None,
         };
         let tab_id = row.tab_id.clone();
@@ -532,9 +566,23 @@ impl RailPanel {
             .pr(px(8.))
             .rounded(px(8.))
             .border_1()
-            .border_color(if selected { tone(0.07) } else { tone(0.) })
-            .when(selected, |d| d.bg(tone(0.065)))
-            .when(!selected, |d| d.hover(|d| d.bg(tone(0.035))))
+            .border_color(if selected {
+                if slate {
+                    crate::theme::accent(0.32)
+                } else {
+                    tone(0.07)
+                }
+            } else {
+                tone(0.)
+            })
+            .when(selected, |d| {
+                d.bg(if slate {
+                    crate::theme::accent(0.14)
+                } else {
+                    tone(0.065)
+                })
+            })
+            .when(!selected, |d| d.hover(|d| d.bg(tone(0.045))))
             .cursor_pointer()
             .on_click(move |_: &ClickEvent, _, cx| {
                 let _ = desk_click.update(cx, |desk, cx| {
@@ -952,6 +1000,8 @@ impl Desk {
         let open_workspaces_gen = self.open_workspaces_gen;
         let settings_open = self.settings.is_some();
         let theme_dark = self.theme_mode(window) == crate::theme::Mode::Dark;
+        let palette_slate = self.prefs.palette == crate::theme::SurfacePalette::Slate;
+        let ui_scale_bits = crate::theme::ui_scale().to_bits();
         let fleet_viewport_bits = f32::from(self.fleet_scroll.bounds().size.height).to_bits();
         let fleet_max_offset_bits = f32::from(self.fleet_scroll.max_offset().y).to_bits();
         let fleet_offset_bits = f32::from(self.fleet_scroll.offset().y).to_bits();
@@ -961,6 +1011,8 @@ impl Desk {
             open_workspaces_gen,
             settings_open,
             theme_dark,
+            palette_slate,
+            ui_scale_bits,
             fleet_viewport_bits,
             fleet_max_offset_bits,
             fleet_offset_bits,
@@ -974,6 +1026,8 @@ impl Desk {
             open_workspaces_gen,
             settings_open,
             theme_dark,
+            palette_slate,
+            ui_scale_bits,
             fleet_viewport_bits,
             fleet_max_offset_bits,
             fleet_offset_bits,
@@ -1744,8 +1798,13 @@ impl Render for Desk {
                             .child(term),
                     )
                     .child(mono(11., W5).pt(px(6.)).child(format!(
-                        "pane {} \u{00B7} {label} \u{00B7} Ctrl+` back \u{00B7} Ctrl+Shift+C/V",
-                        t.pane_id
+                        "pane {} \u{00B7} {label} \u{00B7} Ctrl+` back \u{00B7} {}",
+                        t.pane_id,
+                        if cfg!(target_os = "macos") {
+                            "Cmd+C/V"
+                        } else {
+                            "Ctrl+Shift+C/V"
+                        }
                     )))
                     .into_any_element()
             }
@@ -1878,6 +1937,9 @@ impl Render for Desk {
                             .w(px(rail_width()))
                             .h_full()
                             .flex_shrink_0()
+                            .when(crate::theme::is_slate(), |d| {
+                                d.border_r_1().border_color(tone(0.1))
+                            })
                             .child(
                                 self.rail_panel
                                     .clone()

@@ -424,7 +424,8 @@ impl Desk {
         match &self.store.connection {
             hrn_desk_core::Connection::Offline(err)
             | hrn_desk_core::Connection::Reconnecting(err)
-                if self.selected_tab().is_none() || self.start_env.is_some() =>
+                if self.selected_tab().is_none()
+                    || matches!(self.daemon_start, crate::desk::DaemonStart::Failed(_)) =>
             {
                 Some(err.clone())
             }

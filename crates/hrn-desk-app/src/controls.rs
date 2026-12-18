@@ -94,6 +94,7 @@ pub struct ModalState {
     pub fields: Vec<Field>,
     pub driver: AgentDriverKind,
     pub transport: TransportChoice,
+    pub auto_approve: bool,
     /// The New tab "Advanced" disclosure is open.
     pub advanced: bool,
     /// Focus stop of the driver picker and of field-less dialogs.
@@ -436,6 +437,7 @@ impl Desk {
                         role: TabRole::Subdirector,
                         initial_prompt: None,
                         transport: None,
+                        auto_approve: None,
                     }),
                     cx,
                 );
@@ -791,11 +793,13 @@ impl Desk {
             Some(field) if !first_is_picker => window.focus(&field.input.focus_handle(cx), cx),
             _ => window.focus(&focus, cx),
         }
+        let auto_approve = self.prefs.auto_approve;
         self.modal = Some(ModalState {
             kind,
             fields,
             driver,
             transport: TransportChoice::Auto,
+            auto_approve,
             advanced: false,
             focus,
             error: None,
@@ -997,6 +1001,7 @@ impl Desk {
                     role: TabRole::Session,
                     initial_prompt: optional(&self.field_text(3, cx)),
                     transport,
+                    auto_approve: modal.auto_approve.then_some(true),
                 })
             }
             ModalKind::Rename(target) => {
@@ -1311,6 +1316,21 @@ impl Desk {
                             )
                         })
                         .children(fields)
+                        .when(matches!(modal.kind, ModalKind::NewTab { .. }), |d| {
+                            let yolo = modal.auto_approve;
+                            d.child(crate::widgets::switch(
+                                "modal-auto-approve",
+                                "Auto-approve tools (YOLO)",
+                                yolo,
+                                move |desk, _, cx| {
+                                    if let Some(m) = desk.modal.as_mut() {
+                                        m.auto_approve = !yolo;
+                                    }
+                                    cx.notify();
+                                },
+                                cx,
+                            ))
+                        })
                         .when(
                             matches!(modal.kind, ModalKind::NewTab { .. })
                                 && self.offers_transport(),

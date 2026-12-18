@@ -324,7 +324,7 @@ impl TextInput {
         self.smooth.cancel();
         let m = ks.modifiers;
         let accel = m.control || (cfg!(target_os = "macos") && m.platform);
-        let word = accel;
+        let word = m.control || (cfg!(target_os = "macos") && m.alt);
         let has_selection = self.caret != self.anchor;
         let mut handled = true;
         match ks.key.as_str() {
@@ -469,7 +469,9 @@ impl Render for TextInput {
         let layout = text.layout().clone();
         let scroll = self.scroll.clone();
         let content_height = self.content_height.clone();
-        let max_h = LINE_H * self.max_lines() as f32;
+        let line_h = f32::from(crate::theme::spx(LINE_H));
+        let caret_h = f32::from(crate::theme::spx(CARET_H));
+        let max_h = crate::theme::spx(LINE_H * self.max_lines() as f32);
 
         div()
             .id("text-input")
@@ -492,7 +494,7 @@ impl Render for TextInput {
                 div()
                     .id("text-input-scroll")
                     .w_full()
-                    .max_h(px(max_h))
+                    .max_h(max_h)
                     .overflow_y_scroll()
                     .track_scroll(&self.scroll)
                     .child(
@@ -515,18 +517,18 @@ impl Render for TextInput {
                                         let current = -f32::from(scroll.offset().y);
                                         if focused && viewport > 0. {
                                             let wanted =
-                                                reveal(current, viewport, top, top + LINE_H);
+                                                reveal(current, viewport, top, top + line_h);
                                             if (wanted - current).abs() >= 0.5 {
                                                 scroll.set_offset(point(px(0.), px(-wanted)));
                                                 window.request_animation_frame();
                                             }
                                         }
-                                        at + point(px(0.), px((LINE_H - CARET_H) / 2.))
+                                        at + point(px(0.), px((line_h - caret_h) / 2.))
                                     },
                                     move |_, at, window, _| {
                                         if focused {
                                             window.paint_quad(fill(
-                                                Bounds::new(at, size(px(1.5), px(CARET_H))),
+                                                Bounds::new(at, size(px(1.5), px(caret_h))),
                                                 ink(W1),
                                             ));
                                         }

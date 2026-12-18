@@ -218,7 +218,14 @@ pub fn interrupt_op(tab: &TabDto, caps: &DaemonCaps) -> Option<MuxOp> {
     }
     tab.has_pty().then(|| MuxOp::PaneInput {
         pane_id: tab.pane_id.clone(),
-        bytes: vec![0x03],
+        bytes: vec![if matches!(
+            tab.driver,
+            AgentDriverKind::Hrn | AgentDriverKind::Agy
+        ) {
+            0x1b
+        } else {
+            0x03
+        }],
     })
 }
 
@@ -265,6 +272,7 @@ mod tests {
             role: TabRole::Session,
             initial_prompt: None,
             transport: None,
+            auto_approve: None,
         });
         let req = op.request().unwrap();
         assert_eq!((req.method, req.path.as_str()), ("POST", "/v1/mux/tabs"));
@@ -296,6 +304,7 @@ mod tests {
             transport: TransportChoice::Structured
                 .transport(AgentDriverKind::Hrn)
                 .unwrap(),
+            auto_approve: None,
         });
         assert_eq!(
             op.request().unwrap().body.unwrap()["transport"],

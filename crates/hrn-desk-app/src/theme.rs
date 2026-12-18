@@ -8,7 +8,7 @@ use gpui::{
     BoxShadow, Div, Hsla, ParentElement, Rgba, Styled, div, hsla, linear_color_stop,
     linear_gradient, point, px,
 };
-pub use hrn_desk_core::settings::Mode;
+pub use hrn_desk_core::settings::{Mode, SurfacePalette};
 
 pub const W1: f32 = 0.96;
 pub const W2: f32 = 0.78;
@@ -233,10 +233,85 @@ impl Palette {
         mark_accent: hex(0x5560C8, 1.),
     };
 
+    pub const SLATE_DARK: Self = Self {
+        mode: Mode::Dark,
+        surface: hex(0x141820, 1.),
+        tint_boost: 0.,
+        panel: hex(0x1B212C, 0.94),
+        elevated: hex(0x212936, 0.98),
+        glass_tint: hex(0x1B212C, 0.72),
+        glass_saturation: 0.22,
+        glass_highlight: 0.45,
+        tone: hex(0xDCE6F5, 1.),
+        rim_gain: 1.,
+        rim_height: 2.,
+        ink: [0.95, 0.81, 0.64, 0.49, 0.36],
+        ink_hue: 215. / 360.,
+        ink_sat: 0.14,
+        on_accent: hex(0x0B1018, 1.),
+        ok: hex(0x6EC995, 1.),
+        err: hex(0xE27D87, 1.),
+        warn: hex(0xE5B454, 1.),
+        warn_ink: hex(0xF0CA7A, 1.),
+        code_bg: hex(0x0D1017, 0.62),
+        term_well: hex(0x0F131A, 0.82),
+        scrim: hex(0x080B10, 0.50),
+        shadow: hex(0x05070B, 0.48),
+        ambient: hex(0x1E2738, 0.58),
+        glow_a: hex(0x2F528A, 0.22),
+        glow_b: hex(0x3B465E, 0.18),
+        mark_bus: hex(0xC9D8F2, 0.30),
+        mark_bright: hex(0xEEF3FB, 1.),
+        mark_accent: hex(0x6CA6F8, 1.),
+    };
+
+    pub const SLATE_LIGHT: Self = Self {
+        mode: Mode::Light,
+        surface: hex(0xEDF1F6, 1.),
+        tint_boost: 0.06,
+        panel: hex(0xF6F8FC, 0.94),
+        elevated: hex(0xFFFFFF, 1.),
+        glass_tint: hex(0xFFFFFF, 0.78),
+        glass_saturation: 0.5,
+        glass_highlight: 0.72,
+        tone: hex(0x162235, 1.),
+        rim_gain: 0.42,
+        rim_height: 1.,
+        // High-contrast cool slate inks on #EDF1F6
+        ink: [0.10, 0.23, 0.37, 0.49, 0.62],
+        ink_hue: 218. / 360.,
+        ink_sat: 0.18,
+        on_accent: hex(0xFFFFFF, 1.),
+        ok: hex(0x1F7546, 1.),
+        err: hex(0xB82A36, 1.),
+        warn: hex(0x945E12, 1.),
+        warn_ink: hex(0x73490D, 1.),
+        code_bg: hex(0x162235, 0.055),
+        term_well: hex(0xFFFFFF, 0.85),
+        scrim: hex(0x141C2B, 0.24),
+        shadow: hex(0x141C2B, 0.14),
+        ambient: hex(0xD8E2F2, 0.65),
+        glow_a: hex(0xBFD0EE, 0.42),
+        glow_b: hex(0xD5DCE6, 0.38),
+        mark_bus: hex(0x28416B, 0.30),
+        mark_bright: hex(0x141C2B, 1.),
+        mark_accent: hex(0x2E65B8, 1.),
+    };
+
+    #[cfg(test)]
     pub const fn of(mode: Mode) -> &'static Self {
         match mode {
             Mode::Dark => &Self::DARK,
             Mode::Light => &Self::LIGHT,
+        }
+    }
+
+    pub const fn get(mode: Mode, surface: SurfacePalette) -> &'static Self {
+        match (mode, surface) {
+            (Mode::Dark, SurfacePalette::Monochrome) => &Self::DARK,
+            (Mode::Light, SurfacePalette::Monochrome) => &Self::LIGHT,
+            (Mode::Dark, SurfacePalette::Slate) => &Self::SLATE_DARK,
+            (Mode::Light, SurfacePalette::Slate) => &Self::SLATE_LIGHT,
         }
     }
 
@@ -260,6 +335,7 @@ impl Palette {
 
 thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Dark) };
+    static SURFACE_PALETTE: Cell<SurfacePalette> = const { Cell::new(SurfacePalette::Monochrome) };
     static SANS_FAMILY: Cell<&'static str> = const { Cell::new(SANS) };
     static MONO_FAMILY: Cell<&'static str> = const { Cell::new(MONO) };
     static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
@@ -268,6 +344,14 @@ thread_local! {
 pub fn set_mode(mode: Mode) {
     MODE.with(|m| m.set(mode));
     hrn_desk_term::palette::set_light(mode == Mode::Light);
+}
+
+pub fn set_palette(surface: SurfacePalette) {
+    SURFACE_PALETTE.with(|p| p.set(surface));
+}
+
+pub fn is_slate() -> bool {
+    SURFACE_PALETTE.with(Cell::get) == SurfacePalette::Slate
 }
 
 pub fn set_ui_scale(scale: f32) {
@@ -291,7 +375,7 @@ pub fn rail_width() -> f32 {
 }
 
 pub fn palette() -> &'static Palette {
-    Palette::of(MODE.with(Cell::get))
+    Palette::get(MODE.with(Cell::get), SURFACE_PALETTE.with(Cell::get))
 }
 
 /// Text at brightness `level`, W1 primary through W5 faint.
@@ -590,5 +674,22 @@ mod tests {
         assert!(contrast(p.err.hsla(), bg) > 4.5);
         assert!(contrast(p.ok.hsla(), bg) > 4.5);
         assert!(contrast(p.warn_ink.hsla(), bg) > 4.5);
+    }
+
+    #[test]
+    fn slate_palettes_keep_readable_contrast_and_distinct_panels() {
+        for mode in [Mode::Dark, Mode::Light] {
+            let p = Palette::get(mode, SurfacePalette::Slate);
+            let bg = p.surface.hsla();
+            assert_ne!(p.surface, p.panel);
+            assert_ne!(p.panel, p.elevated);
+            assert!(contrast(p.ink(W1), bg) > 12.);
+            assert!(contrast(p.ink(W2), bg) > 7.);
+            assert!(contrast(p.ink(W3), bg) > 4.5);
+            assert!(contrast(p.err.hsla(), bg) > 4.5);
+            assert!(contrast(p.ok.hsla(), bg) > 4.5);
+            assert!(contrast(p.warn_ink.hsla(), bg) > 4.5);
+            assert!(contrast(p.mark_accent.hsla(), bg) > 4.0);
+        }
     }
 }

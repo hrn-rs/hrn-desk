@@ -208,6 +208,8 @@ pub struct Options {
     pub mock: bool,
     pub read_only: bool,
     pub blur: bool,
+    /// Explicit CLI override (`--blur` / `--no-blur`); `None` honours `prefs.glass`.
+    pub blur_override: Option<bool>,
     pub profile: Option<String>,
     pub smoke: Option<Smoke>,
     /// Tab id or a case-insensitive title fragment to open first.
@@ -505,6 +507,7 @@ impl Desk {
     pub(crate) fn apply_theme(&mut self, window: &mut Window) {
         let mode = self.theme_mode(window);
         crate::theme::set_mode(mode);
+        crate::theme::set_palette(self.prefs.palette);
         let scale = hrn_desk_core::settings::snap_ui_scale(self.prefs.ui_scale);
         crate::theme::set_ui_scale(scale);
         window.set_rem_size(px(16.0 * scale));
@@ -538,8 +541,30 @@ impl Desk {
         self.blur
     }
 
+    pub(crate) fn set_glass(
+        &mut self,
+        enabled: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.blur = enabled;
+        self.prefs.glass = enabled;
+        window.set_background_appearance(if enabled {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
+        self.save_prefs(cx);
+        window.refresh();
+        cx.notify();
+    }
+
     pub(crate) fn toggle_blur(&mut self, window: &mut Window) {
         self.blur = !self.blur;
+        self.prefs.glass = self.blur;
+        if let Some(path) = self.prefs_path.as_ref() {
+            let _ = self.prefs.save(path);
+        }
         window.set_background_appearance(if self.blur {
             gpui::WindowBackgroundAppearance::Blurred
         } else {
@@ -642,8 +667,14 @@ impl Desk {
         let fleet_scroll = ScrollHandle::new();
         let desk_weak = cx.entity().downgrade();
         let rail_panel = cx.new(|_| crate::render::RailPanel::new(desk_weak, fleet_scroll.clone()));
+        let blur = opts.blur_override.unwrap_or(prefs.glass);
+        window.set_background_appearance(if blur {
+            gpui::WindowBackgroundAppearance::Blurred
+        } else {
+            gpui::WindowBackgroundAppearance::Opaque
+        });
         let mut desk = Self {
-            blur: opts.blur,
+            blur,
             opts,
             backend,
             store,
@@ -2866,6 +2897,7 @@ mod tests {
             mock: true,
             read_only: false,
             blur: false,
+            blur_override: Some(false),
             profile: None,
             smoke: None,
             select: None,
