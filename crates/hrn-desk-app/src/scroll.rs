@@ -28,6 +28,13 @@ pub const PANEL_PX_PER_LINE: f32 = 28.0;
 /// Upper bound on queued target distance so free-spinning wheels stay controllable.
 const MAX_REMAINING_PX: f32 = 6000.0;
 
+/// Rows measured past each edge of the feed viewport (`ListState` overdraw).
+pub const FEED_OVERDRAW_PX: f32 = 300.0;
+
+/// Longest feed move in one frame. Unmeasured rows count as zero height, so a step past the
+/// overdraw would skip over them and land at the wrong end of the list.
+const MAX_FEED_STEP_PX: f32 = FEED_OVERDRAW_PX - 20.0;
+
 /// Upper clamp on wall-clock frame delta so wakes after a pause never teleport.
 const MAX_DT_SECS: f32 = 0.05;
 
@@ -147,6 +154,29 @@ impl SmoothScroll {
         let max_v = self.omega * self.remaining.abs();
         self.velocity = self.velocity.clamp(-max_v, max_v);
         true
+    }
+
+    /// Queues one keyboard step (`+` down, `-` up). Held keys queue at most two steps, so the
+    /// feed stops soon after release.
+    pub fn push_step(&mut self, step_down: f32, now: Instant) -> bool {
+        let queued = if self.remaining * step_down > 0.0 {
+            self.remaining
+        } else {
+            0.0
+        };
+        let limit = step_down.abs() * 2.0;
+        self.retarget((queued + step_down).clamp(-limit, limit), now)
+    }
+
+    /// [`Self::step`] moving at most `max` pixels; the rest stays queued.
+    fn step_within(&mut self, max: f32, now: Instant) -> f32 {
+        let delta = self.step(now);
+        let capped = delta.clamp(-max, max);
+        if capped != delta {
+            self.remaining += delta - capped;
+            self.last_tick = Some(now);
+        }
+        capped
     }
 
     /// Advances the spring to `now` and returns the signed pixel step (`+` down, `-` up).
@@ -295,7 +325,7 @@ pub fn apply_to_bottom_list(
         return false;
     }
 
-    let step_down = smooth.step(now);
+    let step_down = smooth.step_within(MAX_FEED_STEP_PX, now);
     if step_down == 0.0 {
         return smooth.is_active();
     }
@@ -331,6 +361,34 @@ pub fn apply_to_bottom_list(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn held_keys_queue_two_steps_and_reversal_drops_the_queue() {
+        let now = Instant::now();
+        let mut s = SmoothScroll::feed();
+        for _ in 0..10 {
+            s.push_step(-500.0, now);
+        }
+        assert_eq!(s.remaining(), -1000.0);
+        s.push_step(500.0, now);
+        assert_eq!(s.remaining(), 500.0);
+    }
+
+    #[test]
+    fn capped_steps_still_cover_the_whole_distance() {
+        let mut now = Instant::now();
+        let mut s = SmoothScroll::feed();
+        s.push_pixels(5000.0, now);
+        let mut moved = 0.0;
+        for _ in 0..200 {
+            now += std::time::Duration::from_millis(50);
+            let step = s.step_within(280.0, now);
+            assert!(step <= 280.0);
+            moved += step;
+        }
+        assert!(!s.is_active());
+        assert!((moved - 5000.0).abs() < 0.5, "moved {moved}");
+    }
 
     fn run_at_hz(hz: u32, impulse_lines: f32) -> (f32, f32, usize, f32) {
         let now = Instant::now();

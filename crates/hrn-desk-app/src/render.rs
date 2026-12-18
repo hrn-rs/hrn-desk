@@ -1766,31 +1766,35 @@ impl Render for Desk {
                         .unwrap_or(false)
                     }
                 }))
-                .when(self.is_feed_scrolled_up(), |d| {
+                .when(self.latest_button(window), |d| {
+                    let unseen = self.feed_unseen;
                     d.child(
                         div()
-                            .id("jump-latest")
-                            .occlude()
+                            .block_mouse_except_scroll()
                             .absolute()
                             .right(px(28.))
                             .bottom(px(feed_inset + 8.))
                             .child(
                                 glass(self.blur)
-                                    .id("jump-latest-btn")
-                                    .px(px(10.))
-                                    .h(px(28.))
+                                    .id("jump-latest")
+                                    .debug_selector(|| "jump-latest".into())
+                                    .h(px(30.))
+                                    .min_w(px(30.))
+                                    .when(unseen, |b| b.px(px(11.)))
                                     .rounded_full()
                                     .flex()
                                     .items_center()
-                                    .gap(px(5.))
+                                    .justify_center()
+                                    .gap(px(6.))
                                     .cursor_pointer()
-                                    .text_color(ink(W2))
-                                    .hover(|s| s.bg(tone(0.10)).text_color(ink(W1)))
+                                    .text_color(ink(W3))
+                                    .hover(|s| s.border_color(tone(0.22)).text_color(ink(W1)))
+                                    .tooltip(tip("Scroll to bottom \u{00B7} Ctrl+End"))
                                     .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
                                         desk.jump_to_latest(cx);
                                     }))
-                                    .child(crate::icons::glyph(GLYPH_CHEVRON_DOWN, 10.))
-                                    .child(mono(10.5, W2).child("Latest")),
+                                    .child(crate::icons::glyph(GLYPH_CHEVRON_DOWN, 11.))
+                                    .when(unseen, |b| b.child(mono(10.5, W2).child("New"))),
                             ),
                     )
                 })

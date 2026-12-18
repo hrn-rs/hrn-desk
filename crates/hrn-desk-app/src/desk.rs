@@ -47,6 +47,11 @@ actions!(
         PrevReply,
         NextReply,
         JumpLatest,
+        ScrollStepUp,
+        ScrollStepDown,
+        ScrollPageUp,
+        ScrollPageDown,
+        ScrollTop,
         ToggleTerminal,
         Dismiss,
         ToggleBlur,
@@ -127,6 +132,12 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("alt-down", NextMessage, Some(FEED_NAV)),
         KeyBinding::new("alt-shift-up", PrevReply, Some(FEED_NAV)),
         KeyBinding::new("alt-shift-down", NextReply, Some(FEED_NAV)),
+        KeyBinding::new("ctrl-up", ScrollStepUp, Some(FEED_NAV)),
+        KeyBinding::new("ctrl-down", ScrollStepDown, Some(FEED_NAV)),
+        KeyBinding::new("pageup", ScrollPageUp, Some(FEED_NAV)),
+        KeyBinding::new("pagedown", ScrollPageDown, Some(FEED_NAV)),
+        KeyBinding::new("ctrl-home", ScrollTop, Some(FEED_NAV)),
+        KeyBinding::new("ctrl-end", JumpLatest, Some(FEED_NAV)),
         KeyBinding::new("[", PrevMessage, Some(NAV)),
         KeyBinding::new("]", NextMessage, Some(NAV)),
         KeyBinding::new("f2", RenameTab, Some(NAV)),
@@ -289,6 +300,12 @@ const JUMP_TOP_MARGIN_PX: f32 = 16.0;
 const JUMP_MAX_GLIDE_ROWS: usize = 16;
 const JUMP_GLIDE_TIMEOUT: Duration = Duration::from_millis(380);
 
+/// Ctrl+Up / Ctrl+Down and PageUp / PageDown travel, as a share of the feed above the composer.
+const SCROLL_STEP: f32 = 0.65;
+const SCROLL_PAGE: f32 = 0.9;
+/// The scroll-to-bottom button stays hidden this close to the end.
+const LATEST_BUTTON_GAP_PX: f32 = 48.0;
+
 pub struct Desk {
     pub(crate) opts: Options,
     pub(crate) backend: Backend,
@@ -308,6 +325,8 @@ pub struct Desk {
     pub(crate) jump_focus: Option<usize>,
     pub(crate) jump_flash: Option<(usize, Instant)>,
     pub(crate) last_feed_inset: f32,
+    /// The feed changed below the viewport while scrolled up.
+    pub(crate) feed_unseen: bool,
     pub(crate) sel: crate::select::Shared,
     pub(crate) fleet_scroll: ScrollHandle,
     pub(crate) fleet_smooth: crate::scroll::SmoothScroll,
@@ -590,12 +609,17 @@ impl Desk {
             tab_streams: HashMap::new(),
             recent_tabs: Vec::new(),
             mux_stream,
-            list: ListState::new(0, ListAlignment::Bottom, px(300.)),
+            list: ListState::new(
+                0,
+                ListAlignment::Bottom,
+                px(crate::scroll::FEED_OVERDRAW_PX),
+            ),
             feed_smooth: crate::scroll::SmoothScroll::feed(),
             jump_target: None,
             jump_focus: None,
             jump_flash: None,
             last_feed_inset: 142.,
+            feed_unseen: false,
             sel: crate::select::Shared::default(),
             fleet_scroll,
             fleet_smooth: crate::scroll::SmoothScroll::panel(),
@@ -1212,6 +1236,7 @@ impl Desk {
             self.jump_target = None;
             self.jump_focus = None;
             self.jump_flash = None;
+            self.feed_unseen = false;
             self.list.reset(rows.len());
             self.list_tab = Some(tab.id.clone());
         } else if let Some((range, count)) = splice_feed_rows(&self.rows, &rows) {
@@ -1232,6 +1257,12 @@ impl Desk {
             if let Some(target) = self.jump_target {
                 self.jump_target =
                     adjust(target.row_ix).map(|row_ix| JumpTarget { row_ix, ..target });
+            }
+            if !same_source
+                && self.is_feed_scrolled_up()
+                && range.end > self.list.logical_scroll_top().item_ix
+            {
+                self.feed_unseen = true;
             }
             self.list.splice(range, count);
         }
@@ -1258,6 +1289,77 @@ impl Desk {
     pub(crate) fn is_feed_scrolled_up(&self) -> bool {
         let count = self.list.item_count();
         count > 0 && self.list.logical_scroll_top().item_ix < count
+    }
+
+    /// Whether to show the scroll-to-bottom button this frame. Call only while the feed is
+    /// being rendered.
+    pub(crate) fn latest_button(&mut self, window: &Window) -> bool {
+        if !self.is_feed_scrolled_up() {
+            self.feed_unseen = false;
+            return false;
+        }
+        let viewport = self.list.viewport_bounds();
+        if let Some(last) = self.list.bounds_for_item(self.list.item_count() - 1) {
+            let gap = f32::from(last.bottom() - viewport.bottom()) + self.last_feed_inset;
+            let show = gap > LATEST_BUTTON_GAP_PX;
+            self.feed_unseen &= show;
+            return show;
+        }
+        // The last row has no height yet: estimate from the measured ones, and look again once
+        // this frame's layout has measured it.
+        let end = f32::from(self.list.max_offset_for_scrollbar().y) + self.last_feed_inset;
+        let top = -f32::from(self.list.scroll_px_offset_for_scrollbar().y);
+        let show = end - top > LATEST_BUTTON_GAP_PX;
+        if !show {
+            window.request_animation_frame();
+        }
+        show
+    }
+
+    fn feed_on_screen(&self) -> bool {
+        self.settings.is_none()
+            && self
+                .selected_tab()
+                .is_some_and(|t| self.view_mode(t) == ViewMode::Feed)
+    }
+
+    /// Runs a feed scroll key, or lets it through to the focused input when no feed is shown.
+    fn feed_key(
+        &mut self,
+        cx: &mut Context<Self>,
+        run: impl FnOnce(&mut Self, &mut Context<Self>),
+    ) {
+        if self.feed_on_screen() {
+            run(self, cx);
+        } else {
+            cx.propagate();
+        }
+    }
+
+    /// Glides by `share` of the visible feed height (`+` down, `-` up).
+    fn scroll_feed_by(&mut self, share: f32, cx: &mut Context<Self>) {
+        let viewport_h = f32::from(self.list.viewport_bounds().size.height);
+        let visible = (viewport_h - self.last_feed_inset).max(viewport_h * 0.25);
+        if visible <= 0.0 {
+            return;
+        }
+        if self.jump_target.take().is_some() {
+            self.feed_smooth.cancel();
+        }
+        self.jump_focus = None;
+        self.feed_smooth.push_step(visible * share, Instant::now());
+        cx.notify();
+    }
+
+    fn scroll_feed_to_top(&mut self, cx: &mut Context<Self>) {
+        self.jump_target = None;
+        self.jump_focus = None;
+        self.feed_smooth.cancel();
+        self.list.scroll_to(ListOffset {
+            item_ix: 0,
+            offset_in_item: px(0.),
+        });
+        cx.notify();
     }
 
     /// `(current_1based, total, can_prev, can_next)` for the compact message jump pill in the
@@ -1394,26 +1496,12 @@ impl Desk {
         cx.notify();
     }
 
-    /// Smoothly returns to the latest message at the bottom and re-engages sticky tail follow.
+    /// Snaps to the end of the feed and follows new output again.
     pub fn jump_to_latest(&mut self, cx: &mut Context<Self>) {
         self.jump_target = None;
         self.jump_focus = None;
-        let count = self.list.item_count();
-        let top = self.list.logical_scroll_top();
-        if count == 0 || top.item_ix >= count {
-            self.feed_smooth.cancel();
-            return;
-        }
-        let now = Instant::now();
-        let max_y = f32::from(self.list.max_offset_for_scrollbar().y) + self.last_feed_inset;
-        let cur_y = (-f32::from(self.list.scroll_px_offset_for_scrollbar().y)).max(0.0);
-        let dist = (max_y - cur_y).max(0.0);
-        if dist <= 2400.0 && count.saturating_sub(top.item_ix) <= 20 {
-            self.feed_smooth.retarget(dist + 80.0, now);
-        } else {
-            self.feed_smooth.cancel();
-            self.list.scroll_to_end();
-        }
+        self.feed_smooth.cancel();
+        self.list.scroll_to_end();
         cx.notify();
     }
 
@@ -2359,7 +2447,7 @@ impl Desk {
                 PaletteAction::JumpMessage(JumpFilter::AgentReplies, JumpDir::Next),
             ));
             if self.is_feed_scrolled_up() {
-                items.push(cmd("Jump to latest", "bottom", PaletteAction::JumpLatest));
+                items.push(cmd("Jump to latest", "Ctrl+End", PaletteAction::JumpLatest));
             }
         }
         items.push(cmd("Settings", "Ctrl+,", PaletteAction::Settings));
@@ -2599,7 +2687,24 @@ impl Desk {
         .on_action(cx.listener(|desk, _: &NextReply, _, cx| {
             desk.jump_message(JumpFilter::AgentReplies, JumpDir::Next, cx);
         }))
-        .on_action(cx.listener(|desk, _: &JumpLatest, _, cx| desk.jump_to_latest(cx)))
+        .on_action(cx.listener(|desk, _: &JumpLatest, _, cx| {
+            desk.feed_key(cx, Self::jump_to_latest);
+        }))
+        .on_action(cx.listener(|desk, _: &ScrollTop, _, cx| {
+            desk.feed_key(cx, Self::scroll_feed_to_top);
+        }))
+        .on_action(cx.listener(|desk, _: &ScrollStepUp, _, cx| {
+            desk.feed_key(cx, |d, cx| d.scroll_feed_by(-SCROLL_STEP, cx));
+        }))
+        .on_action(cx.listener(|desk, _: &ScrollStepDown, _, cx| {
+            desk.feed_key(cx, |d, cx| d.scroll_feed_by(SCROLL_STEP, cx));
+        }))
+        .on_action(cx.listener(|desk, _: &ScrollPageUp, _, cx| {
+            desk.feed_key(cx, |d, cx| d.scroll_feed_by(-SCROLL_PAGE, cx));
+        }))
+        .on_action(cx.listener(|desk, _: &ScrollPageDown, _, cx| {
+            desk.feed_key(cx, |d, cx| d.scroll_feed_by(SCROLL_PAGE, cx));
+        }))
         .on_action(
             cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
         )
@@ -3816,7 +3921,7 @@ mod tests {
             assert!(palette.iter().any(|i| i.label == "Jump to latest"));
         });
 
-        // 4. Jump to latest smoothly returns and re-pins to bottom tail.
+        // 4. Jump to latest returns and re-pins to bottom tail.
         desk.update(cx, |d, cx| d.jump_to_latest(cx));
         for _ in 0..120 {
             std::thread::sleep(Duration::from_millis(5));
@@ -4198,5 +4303,258 @@ mod tests {
                     .any(|s| s.text.contains("Final summary block 23"))
             );
         });
+    }
+
+    /// Draws frames until the feed spring settles.
+    fn settle_feed(desk: &Entity<Desk>, cx: &mut VisualTestContext) {
+        for _ in 0..200 {
+            std::thread::sleep(Duration::from_millis(5));
+            cx.update(|window, cx| window.simulate_next_frame(cx));
+            cx.refresh().unwrap();
+            cx.run_until_parked();
+            if desk.read_with(cx, |d, _| !d.feed_smooth.is_active()) {
+                break;
+            }
+        }
+        // The button reads the previous frame's layout.
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+    }
+
+    /// Adds turns `from..to` to `tab`, each with a reply long enough to span several rows.
+    fn push_long_turns(
+        desk: &Entity<Desk>,
+        tab: &str,
+        turns: std::ops::Range<usize>,
+        cx: &mut VisualTestContext,
+    ) {
+        desk.update(cx, |d, cx| {
+            for t in turns {
+                let turn_id = format!("long_{t}");
+                let body = (0..12).fold(String::new(), |s, p| {
+                    s + &format!("Paragraph {p} of answer {t}.\n\n")
+                });
+                for event in [
+                    TabEvent::TurnStart {
+                        turn_id: turn_id.clone(),
+                        user_text: format!("Question {t}"),
+                        client_msg_id: None,
+                    },
+                    TabEvent::TextDelta {
+                        delta: body,
+                        block_id: None,
+                    },
+                    TabEvent::TurnDone {
+                        turn_id: turn_id.clone(),
+                        model: None,
+                        text: String::new(),
+                        usage: None,
+                        context_window: None,
+                        context_used: None,
+                    },
+                ] {
+                    let seq = d.store.timelines.get(tab).map_or(0, |t| t.last_seq) + 1;
+                    let envelope = TabEventEnvelope {
+                        tab_id: tab.to_owned(),
+                        seq,
+                        generation: 1,
+                        timestamp_ms: 1_700_000_600_000 + seq,
+                        turn_id: Some(turn_id.clone()),
+                        step_id: Some("s1".into()),
+                        sub_id: None,
+                        event,
+                    };
+                    d.store.apply_tab_events(tab, &[envelope]);
+                }
+            }
+            d.sync_list();
+            cx.notify();
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+    }
+
+    #[gpui::test]
+    fn feed_scroll_keys_and_the_scroll_to_bottom_button(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        cx.simulate_resize(gpui::size(px(1100.), px(800.)));
+        desk.update(cx, |d, cx| d.select_tab("tab_dir", cx));
+        push_long_turns(&desk, "tab_dir", 0..30, cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.composer.update(cx, |i, cx| i.set_text("draft", cx));
+            window.focus(&d.composer.focus_handle(cx), cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let pinned =
+            |cx: &mut VisualTestContext| desk.read_with(cx, |d, _| !d.is_feed_scrolled_up());
+        let visible = desk.read_with(cx, |d, _| {
+            f32::from(d.list.viewport_bounds().size.height) - d.last_feed_inset
+        });
+        assert!(pinned(cx));
+        assert!(
+            cx.debug_bounds("jump-latest").is_none(),
+            "hidden at the end"
+        );
+
+        // Every key scrolls by its share while the composer keeps focus and text.
+        cx.simulate_keystrokes("pageup");
+        settle_feed(&desk, cx);
+        cx.simulate_keystrokes("pageup");
+        settle_feed(&desk, cx);
+        assert!(!pinned(cx));
+        for (key, share) in [
+            ("ctrl-down", SCROLL_STEP),
+            ("ctrl-up", -SCROLL_STEP),
+            ("pageup", -SCROLL_PAGE),
+            ("pagedown", SCROLL_PAGE),
+        ] {
+            // A row that stays measured across the move.
+            let (row, y0) = desk.read_with(cx, |d, _| {
+                let skip = if share > 0.0 { visible * 0.95 } else { 0.0 };
+                let top = d.list.logical_scroll_top().item_ix;
+                (top..d.rows.len())
+                    .filter_map(|ix| Some((ix, f32::from(d.list.bounds_for_item(ix)?.origin.y))))
+                    .find(|(_, y)| *y >= f32::from(d.list.viewport_bounds().top()) + skip)
+                    .expect("a row to track")
+            });
+            cx.simulate_keystrokes(key);
+            settle_feed(&desk, cx);
+            let y1 = desk.read_with(cx, |d, _| {
+                f32::from(
+                    d.list
+                        .bounds_for_item(row)
+                        .expect("still measured")
+                        .origin
+                        .y,
+                )
+            });
+            assert!(
+                (y0 - y1 - visible * share).abs() < 1.5,
+                "{key}: moved {}, wanted {}",
+                y0 - y1,
+                visible * share
+            );
+        }
+        desk.read_with(cx, |d, cx| assert_eq!(d.composer.read(cx).text(), "draft"));
+
+        // Plain arrows and Home stay with the composer.
+        let before = desk.read_with(cx, |d, _| d.list.logical_scroll_top());
+        cx.simulate_keystrokes("up down home");
+        cx.simulate_input("x");
+        settle_feed(&desk, cx);
+        desk.read_with(cx, |d, cx| {
+            let now = d.list.logical_scroll_top();
+            assert_eq!(
+                (now.item_ix, now.offset_in_item),
+                (before.item_ix, before.offset_in_item)
+            );
+            assert_eq!(d.composer.read(cx).text(), "xdraft");
+        });
+
+        // New output while scrolled up keeps the position and marks the button.
+        assert!(cx.debug_bounds("jump-latest").is_some());
+        assert!(!desk.read_with(cx, |d, _| d.feed_unseen));
+        push_long_turns(&desk, "tab_dir", 30..31, cx);
+        desk.read_with(cx, |d, _| {
+            assert_eq!(d.list.logical_scroll_top().item_ix, before.item_ix);
+            assert!(d.feed_unseen);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        // One click lands at the end without a glide, and new output is followed again.
+        let button = cx.debug_bounds("jump-latest").expect("button shown");
+        desk.read_with(cx, |d, _| {
+            let feed = d.list.viewport_bounds();
+            assert!(button.bottom() <= feed.bottom() - px(d.last_feed_inset));
+        });
+        cx.simulate_click(button.center(), gpui::Modifiers::none());
+        assert!(pinned(cx));
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert!(cx.debug_bounds("jump-latest").is_none());
+        desk.update_in(cx, |d, window, cx| {
+            assert!(!d.feed_smooth.is_active() && !d.feed_unseen);
+            assert!(d.composer.focus_handle(cx).is_focused(window));
+        });
+        push_long_turns(&desk, "tab_dir", 31..33, cx);
+        assert!(pinned(cx), "follows new output");
+
+        // A nudge off the end does not flash the button.
+        desk.update(cx, |d, cx| {
+            let end = f32::from(d.list.max_offset_for_scrollbar().y) + d.last_feed_inset;
+            d.list
+                .set_offset_from_scrollbar(gpui::point(px(0.), px(20. - end)));
+            cx.notify();
+        });
+        settle_feed(&desk, cx);
+        assert!(!pinned(cx));
+        assert!(cx.debug_bounds("jump-latest").is_none());
+
+        cx.simulate_keystrokes("ctrl-home");
+        settle_feed(&desk, cx);
+        desk.read_with(cx, |d, _| {
+            let top = d.list.logical_scroll_top();
+            assert_eq!((top.item_ix, top.offset_in_item), (0, px(0.)));
+        });
+        // A width change drops every height: holding PageDown must not skip to the end.
+        cx.simulate_resize(gpui::size(px(1000.), px(800.)));
+        cx.simulate_keystrokes("pagedown pagedown pagedown");
+        settle_feed(&desk, cx);
+        desk.read_with(cx, |d, _| {
+            let top = d.list.logical_scroll_top().item_ix;
+            assert!(top > 0 && top < d.list.item_count() / 2, "landed on {top}");
+        });
+        cx.simulate_keystrokes("ctrl-end");
+        assert!(pinned(cx));
+    }
+
+    #[gpui::test]
+    fn feed_scroll_keys_stay_out_of_the_terminal_view(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            d.select_tab("tab_ops_pty", cx);
+            d.set_view_mode("tab_ops_pty", ViewMode::Terminal, cx);
+            d.composer.update(cx, |i, cx| i.set_text("draft", cx));
+            window.focus(&d.composer.focus_handle(cx), cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+
+        let bound = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| {
+                let stack = window.context_stack();
+                let keymap = cx.key_bindings();
+                "ctrl-up ctrl-down pageup pagedown ctrl-home ctrl-end"
+                    .split(' ')
+                    .filter(|k| {
+                        let key = gpui::Keystroke::parse(k).unwrap();
+                        !keymap
+                            .borrow()
+                            .bindings_for_input(&[key], &stack)
+                            .0
+                            .is_empty()
+                    })
+                    .count()
+            })
+        };
+        assert_eq!(bound(cx), 6);
+
+        cx.simulate_keystrokes("ctrl-up pageup ctrl-home");
+        cx.simulate_input("x");
+        desk.update_in(cx, |d, window, cx| {
+            assert!(!d.is_feed_scrolled_up() && !d.feed_smooth.is_active());
+            assert_eq!(
+                d.composer.read(cx).text(),
+                "xdraft",
+                "Ctrl+Home moved the caret"
+            );
+            window.focus(&d.terminals["tab_ops_pty"].focus_handle(cx), cx);
+        });
+        cx.refresh().unwrap();
+        cx.run_until_parked();
+        assert_eq!(bound(cx), 0, "the terminal keeps its keys");
     }
 }

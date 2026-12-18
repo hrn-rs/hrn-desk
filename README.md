@@ -192,6 +192,9 @@ tint and the base stays translucent.
 | Ctrl+T / Ctrl+Shift+N | new tab / new workspace |
 | j / k, Up / Down | next / previous tab |
 | Alt+1..9 | jump to workspace |
+| Ctrl+Up / Ctrl+Down | scroll the feed by about two thirds of a screen |
+| PageUp / PageDown | scroll the feed by a page |
+| Ctrl+Home / Ctrl+End | top of the feed / bottom, following new output |
 | Ctrl+` | toggle terminal for PTY tabs |
 | Enter / i | focus composer; Enter sends, Ctrl+Enter sends to the parent, Shift+Enter newline |
 | Y / A / N | approve once / always / deny |
