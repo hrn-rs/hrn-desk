@@ -55,7 +55,7 @@ pub fn glyph(codepoint: &'static str, size: f32) -> Div {
     {
         div()
             .font_family(crate::theme::ICONS)
-            .text_size(px(size))
+            .text_size(crate::theme::spx(size))
             .flex()
             .items_center()
             .justify_center()

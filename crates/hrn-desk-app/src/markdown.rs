@@ -670,8 +670,8 @@ pub fn render_block_range(
                 col = col.child(
                     div()
                         .pt(px(if bi == 0 { 0. } else { 6. }))
-                        .text_size(px(size))
-                        .line_height(px((size * 1.4f32).round()))
+                        .text_size(crate::theme::spx(size))
+                        .line_height(crate::theme::spx((size * 1.4f32).round()))
                         .child(render_spans(
                             bid(""),
                             spans,
@@ -685,8 +685,8 @@ pub fn render_block_range(
             Block::Para(spans) => {
                 col = col.child(
                     div()
-                        .text_size(px(BODY_SIZE))
-                        .line_height(px(BODY_LINE))
+                        .text_size(crate::theme::spx(BODY_SIZE))
+                        .line_height(crate::theme::spx(BODY_LINE))
                         .child(render_spans(
                             bid(""),
                             spans,
@@ -734,8 +734,8 @@ pub fn render_block_range(
                                 div()
                                     .flex_1()
                                     .min_w(px(0.))
-                                    .text_size(px(BODY_SIZE))
-                                    .line_height(px(BODY_LINE))
+                                    .text_size(crate::theme::spx(BODY_SIZE))
+                                    .line_height(crate::theme::spx(BODY_LINE))
                                     .child(render_spans(
                                         bid(""),
                                         spans,
@@ -754,8 +754,8 @@ pub fn render_block_range(
                         .pl(px(14.))
                         .border_l_2()
                         .border_color(tone(0.16))
-                        .text_size(px(BODY_SIZE))
-                        .line_height(px(BODY_LINE))
+                        .text_size(crate::theme::spx(BODY_SIZE))
+                        .line_height(crate::theme::spx(BODY_LINE))
                         .child(render_spans(
                             bid(""),
                             spans,
@@ -801,8 +801,8 @@ fn table(id: &ElementId, rows: &[Vec<Vec<Span>>], scope: &Scope, key: SegKey) ->
                     .min_w(px(0.))
                     .px(px(12.))
                     .py(px(6.))
-                    .text_size(px(13.))
-                    .line_height(px(20.))
+                    .text_size(crate::theme::spx(13.))
+                    .line_height(crate::theme::spx(20.))
                     .child(render_spans(
                         ElementId::Name(SharedString::from(format!("{id}-t{ri}-{ci}"))),
                         spans,

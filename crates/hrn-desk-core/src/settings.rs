@@ -436,6 +436,25 @@ pub enum ThemeChoice {
     System,
 }
 
+pub const UI_SCALE_RANGE: (f32, f32) = (0.85, 1.50);
+pub const UI_SCALE_STEP: f32 = 0.05;
+pub const UI_SCALE_PRESETS: [(f32, &str); 4] = [
+    (0.90, "Compact"),
+    (1.00, "Default"),
+    (1.15, "Comfortable"),
+    (1.30, "Large"),
+];
+
+/// Clamp `v` to [`UI_SCALE_RANGE`] and snap to the nearest [`UI_SCALE_STEP`] (5%).
+pub fn snap_ui_scale(v: f32) -> f32 {
+    if !v.is_finite() {
+        return 1.0;
+    }
+    let clamped = v.clamp(UI_SCALE_RANGE.0, UI_SCALE_RANGE.1);
+    let steps = (clamped / UI_SCALE_STEP).round();
+    ((steps * UI_SCALE_STEP) * 100.0).round() / 100.0
+}
+
 impl ThemeChoice {
     pub const ALL: [Self; 3] = [Self::Dark, Self::Light, Self::System];
 
@@ -479,6 +498,8 @@ pub struct DeskPrefs {
     pub tint: f32,
     /// Strength of the ambient gradient, which carries the look when nothing blurs (RDP).
     pub gradient: f32,
+    /// UI typography scale factor (`0.85..=1.50`, step `0.05`).
+    pub ui_scale: f32,
     /// Model a New tab starts with, per driver; the desk fills it in, the daemon never sees it.
     pub models: BTreeMap<AgentDriverKind, String>,
     /// Reasoning blocks start open.
@@ -496,6 +517,7 @@ impl Default for DeskPrefs {
             theme: ThemeChoice::default(),
             tint: 0.82,
             gradient: 1.,
+            ui_scale: 1.0,
             models: BTreeMap::new(),
             full_reasoning: true,
             tool_cards: ToolCards::Expanded,
@@ -532,6 +554,9 @@ impl DeskPrefs {
         }
         if let Some(v) = num("appearance", "gradient") {
             prefs.gradient = clamp_to(v, GRADIENT_RANGE);
+        }
+        if let Some(v) = num("appearance", "ui_scale") {
+            prefs.ui_scale = snap_ui_scale(v);
         }
         let transcript = doc.get("transcript");
         if let Some(v) = transcript
@@ -582,6 +607,7 @@ impl DeskPrefs {
             set(appearance, "theme", self.theme.as_str());
             set(appearance, "tint", round(self.tint));
             set(appearance, "gradient", round(self.gradient));
+            set(appearance, "ui_scale", round(snap_ui_scale(self.ui_scale)));
             let transcript = table(doc, "transcript");
             set(transcript, "full_reasoning", self.full_reasoning);
             set(transcript, "tool_calls", self.tool_cards.as_str());
@@ -952,5 +978,26 @@ mod tests {
             sandbox.hrn_config_path().unwrap(),
             Path::new("T:/s").join("config.toml")
         );
+    }
+
+    #[test]
+    fn ui_scale_snaps_clamps_and_persists() {
+        assert_eq!(snap_ui_scale(0.5), 0.85);
+        assert_eq!(snap_ui_scale(2.0), 1.50);
+        assert_eq!(snap_ui_scale(1.13), 1.15);
+        assert_eq!(snap_ui_scale(1.12), 1.10);
+        assert_eq!(snap_ui_scale(f32::NAN), 1.0);
+
+        let dir = Scratch::new("ui-scale");
+        let path = dir.0.join("prefs.toml");
+        assert_eq!(DeskPrefs::load(&path).unwrap().ui_scale, 1.0);
+        let prefs = DeskPrefs {
+            ui_scale: 1.24,
+            ..DeskPrefs::default()
+        };
+        prefs.save(&path).unwrap();
+        let text = std::fs::read_to_string(&path).unwrap();
+        assert!(text.contains("ui_scale = 1.25"), "{text}");
+        assert_eq!(DeskPrefs::load(&path).unwrap().ui_scale, 1.25);
     }
 }

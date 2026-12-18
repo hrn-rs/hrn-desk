@@ -686,7 +686,7 @@ fn note_text(text: String) -> Div {
     div()
         .w_full()
         .min_w(px(0.))
-        .text_size(px(12.))
+        .text_size(crate::theme::spx(12.))
         .text_color(ink(W3))
         .child(text)
 }
@@ -704,7 +704,7 @@ fn panel(title: String) -> Div {
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_size(px(13.)).text_color(ink(W2)).child(title))
+        .child(div().text_size(crate::theme::spx(13.)).text_color(ink(W2)).child(title))
 }
 
 fn release_button(id: &'static str, url: SharedString, cx: &mut Context<Desk>) -> impl IntoElement {

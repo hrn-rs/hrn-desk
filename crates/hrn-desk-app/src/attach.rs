@@ -478,7 +478,7 @@ impl Desk {
                             .child(
                                 div()
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(crate::theme::spx(12.))
                                     .text_color(ink(W2))
                                     .child(a.name.clone()),
                             )
@@ -512,7 +512,7 @@ impl Desk {
                     d.child(
                         div()
                             .px(px(4.))
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::spx(11.5))
                             .text_color(fail(0.95))
                             .child(e),
                     )

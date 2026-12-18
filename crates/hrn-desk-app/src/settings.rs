@@ -15,7 +15,8 @@ use hrn_desk_core::autostart::{INSTALL_UNIX, INSTALL_WINDOWS, StartError};
 use hrn_desk_core::protocol::{AgentDriverKind, MuxConfigDto};
 use hrn_desk_core::settings::{
     APPROVAL_MODES, DeskPrefs, GRADIENT_RANGE, MuxSettings, NotifySound, SettingsField, TINT_RANGE,
-    ThemeChoice, ToolCards, approval_mode, check_model, read_approval_mode, write_approval_mode,
+    ThemeChoice, ToolCards, UI_SCALE_PRESETS, UI_SCALE_RANGE, approval_mode, check_model,
+    read_approval_mode, snap_ui_scale, write_approval_mode,
 };
 use hrn_desk_core::streams::CoreMsg;
 
@@ -479,7 +480,7 @@ impl Desk {
                     .flex()
                     .items_center()
                     .rounded(px(8.))
-                    .text_size(px(13.))
+                    .text_size(crate::theme::spx(13.))
                     .text_color(ink(if active { W1 } else { W3 }))
                     .when(active, |d| d.bg(tone(0.065)))
                     .when(!active, |d| {
@@ -516,13 +517,13 @@ impl Desk {
                     .flex_shrink_0()
                     .child(
                         div()
-                            .text_size(px(16.))
+                            .text_size(crate::theme::spx(16.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(W1))
                             .child("Settings"),
                     )
                     .child(div().flex_1())
-                    .child(mono(10.5, W5).child("Esc"))
+                    .child(mono(11., W5).child("Esc"))
                     .child(
                         crate::controls::icon_button("settings-close", GLYPH_CLOSE)
                             .size(px(26.))
@@ -626,7 +627,7 @@ impl Desk {
                     .flex_col()
                     .gap(px(2.))
                     .when(lines.is_empty(), |d| {
-                        d.child(mono(10.5, W5).child("No unsaved changes"))
+                        d.child(mono(11., W5).child("No unsaved changes"))
                     })
                     .children(lines.into_iter().map(note)),
             )
@@ -733,7 +734,7 @@ impl Desk {
                                 div()
                                     .w(px(52.))
                                     .flex_shrink_0()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::theme::spx(12.5))
                                     .text_color(ink(W3))
                                     .child(driver.label()),
                             )
@@ -757,7 +758,7 @@ impl Desk {
 
         let mut orchestrators = group("Orchestrators").child(
             div()
-                .text_size(px(11.5))
+                .text_size(crate::theme::spx(11.5))
                 .text_color(ink(W4))
                 .child("Driver and model for the Director and for each workspace's Sub-director."),
         );
@@ -800,7 +801,7 @@ impl Desk {
                                 div()
                                     .w(px(92.))
                                     .flex_shrink_0()
-                                    .text_size(px(13.))
+                                    .text_size(crate::theme::spx(13.))
                                     .text_color(ink(W2))
                                     .child(label),
                             )
@@ -883,7 +884,9 @@ impl Desk {
         let span = |v: f32, (lo, hi): (f32, f32)| ((v - lo) / (hi - lo)).clamp(0., 1.);
         let from = |f: f32, (lo, hi): (f32, f32)| lo + f * (hi - lo);
         let defaults = DeskPrefs::default();
-        let changed = self.prefs.tint != defaults.tint || self.prefs.gradient != defaults.gradient;
+        let changed = self.prefs.tint != defaults.tint
+            || self.prefs.gradient != defaults.gradient
+            || (self.prefs.ui_scale - defaults.ui_scale).abs() > 1e-3;
         let full_reasoning = self.prefs.full_reasoning;
         let transcript = group("Transcript")
             .child(switch(
@@ -979,6 +982,52 @@ impl Desk {
                 ),
             )
             .child(
+                row(
+                    "UI Scale",
+                    Some("Scale fonts and labels across the window (Ctrl+= / Ctrl+- / Ctrl+0)."),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .gap(px(10.))
+                        .child(segmented(
+                            "set-ui-scale-preset",
+                            UI_SCALE_PRESETS
+                                .iter()
+                                .map(|(s, label)| {
+                                    Segment::new(
+                                        format!("{label} {:.0}%", s * 100.),
+                                        (self.prefs.ui_scale - *s).abs() < 0.005,
+                                    )
+                                })
+                                .collect(),
+                            |desk, i, window, cx| {
+                                desk.set_ui_scale(UI_SCALE_PRESETS[i].0, false, window, cx);
+                            },
+                            cx,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .gap(px(14.))
+                                .child(div().flex_1().child(slider(
+                                    "set-ui-scale",
+                                    span(self.prefs.ui_scale, UI_SCALE_RANGE),
+                                    move |desk, f, _| {
+                                        let next = snap_ui_scale(from(f, UI_SCALE_RANGE));
+                                        desk.prefs.ui_scale = next;
+                                        crate::theme::set_ui_scale(next);
+                                    },
+                                    |desk, cx| desk.save_prefs(cx),
+                                    cx,
+                                )))
+                                .child(value_label(format!("{:.0}%", self.prefs.ui_scale * 100.))),
+                        ),
+                ),
+            )
+            .child(
                 div()
                     .flex()
                     .items_center()
@@ -987,10 +1036,10 @@ impl Desk {
                     .child(div().flex_1())
                     .when(changed, |d| {
                         d.child(button("appearance-reset", "Reset", false, true).on_click(
-                            cx.listener(|desk, _: &ClickEvent, _, cx| {
+                            cx.listener(|desk, _: &ClickEvent, window, cx| {
                                 desk.prefs.tint = DeskPrefs::default().tint;
                                 desk.prefs.gradient = DeskPrefs::default().gradient;
-                                desk.save_prefs(cx);
+                                desk.set_ui_scale(DeskPrefs::default().ui_scale, false, window, cx);
                             }),
                         ))
                     }),
@@ -1041,7 +1090,7 @@ impl Desk {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_size(px(11.5)).text_color(ink(W4)).child(os))
+                        .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(os))
                         .child(
                             div()
                                 .flex()
@@ -1077,7 +1126,7 @@ impl Desk {
                 };
                 panel
                     .child(
-                        div().text_size(px(12.5)).text_color(ink(W2)).child(
+                        div().text_size(crate::theme::spx(12.5)).text_color(ink(W2)).child(
                             "hrn is not installed. Run one of these, then start the daemon:",
                         ),
                     )
@@ -1085,9 +1134,33 @@ impl Desk {
                     .child(line("Linux / macOS", INSTALL_UNIX, cx))
                     .child(div().flex().child(start("Start hrn daemon", true, cx)))
             }
-            DaemonStart::Failed(err) => panel
-                .child(div().flex().child(start("Start hrn daemon", true, cx)))
-                .child(error_line(err.to_string())),
+            DaemonStart::Failed(err) => {
+                let err_text = err.to_string();
+                let copy_text = err_text.clone();
+                panel
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.))
+                            .child(start("Start hrn daemon", true, cx))
+                            .child(
+                                button(
+                                    ElementId::Name(format!("{place}-copy-daemon-error").into()),
+                                    "Copy error",
+                                    false,
+                                    true,
+                                )
+                                .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_text.clone(),
+                                    ));
+                                    desk.show_toast("Copied error".into(), cx);
+                                })),
+                            ),
+                    )
+                    .child(error_line(err_text))
+            }
             DaemonStart::Idle => {
                 panel.child(div().flex().child(start("Start hrn daemon", true, cx)))
             }
@@ -1217,7 +1290,7 @@ fn section_block(section: Section, body: Div) -> Div {
         .gap(px(18.))
         .child(
             div()
-                .text_size(px(14.))
+                .text_size(crate::theme::spx(14.))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(ink(W1))
                 .child(section.label()),
@@ -1228,7 +1301,7 @@ fn section_block(section: Section, body: Div) -> Div {
 pub(crate) fn group(title: &str) -> Div {
     div().flex().flex_col().gap(px(14.)).child(
         div()
-            .text_size(px(10.))
+            .text_size(crate::theme::spx(11.5))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(ink(W5))
             .child(title.to_uppercase()),
@@ -1243,14 +1316,14 @@ pub(crate) fn row(label: &str, hint: Option<&str>) -> Div {
             .gap(px(2.))
             .child(
                 div()
-                    .text_size(px(13.))
+                    .text_size(crate::theme::spx(13.))
                     .text_color(ink(W2))
                     .child(label.to_owned()),
             )
             .when_some(hint, |d, h| {
                 d.child(
                     div()
-                        .text_size(px(11.5))
+                        .text_size(crate::theme::spx(11.5))
                         .text_color(ink(W4))
                         .child(h.to_owned()),
                 )
@@ -1269,7 +1342,7 @@ pub(crate) fn info(label: &str, value: impl Into<SharedString>) -> Div {
             div()
                 .w(px(128.))
                 .flex_shrink_0()
-                .text_size(px(12.5))
+                .text_size(crate::theme::spx(12.5))
                 .text_color(ink(W4))
                 .child(label.to_owned()),
         )
@@ -1278,7 +1351,7 @@ pub(crate) fn info(label: &str, value: impl Into<SharedString>) -> Div {
                 .flex_1()
                 .min_w(px(0.))
                 .font_family(mono_family())
-                .text_size(px(12.))
+                .text_size(crate::theme::spx(12.))
                 .text_color(ink(if value.is_empty() { W5 } else { W2 }))
                 .child(if value.is_empty() {
                     "\u{2014}".into()
@@ -1293,11 +1366,11 @@ fn value_label(text: String) -> Div {
 }
 
 pub(crate) fn note(text: &'static str) -> Div {
-    div().text_size(px(12.)).text_color(ink(W3)).child(text)
+    div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text)
 }
 
 pub(crate) fn error_line(text: String) -> Div {
-    div().text_size(px(12.)).text_color(fail(0.95)).child(text)
+    div().text_size(crate::theme::spx(12.)).text_color(fail(0.95)).child(text)
 }
 
 pub(crate) fn button(
@@ -1313,7 +1386,7 @@ pub(crate) fn button(
         .flex()
         .items_center()
         .rounded(px(8.))
-        .text_size(px(12.5))
+        .text_size(crate::theme::spx(12.5))
         .font_weight(FontWeight::MEDIUM)
         .when(primary && enabled, |d| {
             d.bg(ink(W1))

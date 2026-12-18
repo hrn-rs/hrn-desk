@@ -21,8 +21,8 @@ use crate::desk::{Desk, ROOT_CONTEXT, ViewMode, now_ms};
 use crate::feed::{JumpDir, JumpFilter, context_label};
 use crate::settings::Section;
 use crate::theme::{
-    BrandLayer, RAIL_WIDTH, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient, base,
-    brand, chip, fail, glass, ink, mono, mono_family, on_accent, rail_fill, rim, sans, scrim,
+    BrandLayer, STAGE_MAX_WIDTH, TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, ambient, base, brand, chip,
+    fail, glass, ink, mono, mono_family, on_accent, rail_fill, rail_width, rim, sans, scrim,
     term_well, tone,
 };
 use crate::widgets::tip;
@@ -74,7 +74,7 @@ fn short(text: &str, max: usize) -> String {
 
 fn section_label(text: &str) -> Div {
     div()
-        .text_size(px(10.))
+        .text_size(crate::theme::spx(11.5))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(ink(W5))
         .child(text.to_uppercase())
@@ -275,7 +275,7 @@ impl Desk {
             .items_center()
             .child(
                 div()
-                    .w(px(RAIL_WIDTH))
+                    .w(px(rail_width()))
                     .h_full()
                     .flex()
                     .items_center()
@@ -283,7 +283,7 @@ impl Desk {
                     .pl(px(18.))
                     .window_control_area(WindowControlArea::Drag)
                     .child(brand_mark())
-                    .child(div().text_size(px(13.)).text_color(ink(W1)).child("hrn"))
+                    .child(div().text_size(crate::theme::spx(13.)).text_color(ink(W1)).child("hrn"))
                     .child(mono(11., W5).child("desk")),
             )
             .child(
@@ -554,7 +554,7 @@ impl RailPanel {
                     .flex_1()
                     .min_w(px(0.))
                     .truncate()
-                    .text_size(px(13.))
+                    .text_size(crate::theme::spx(13.))
                     .when(row.lead, |d| d.font_weight(FontWeight::MEDIUM))
                     .text_color(ink(if selected {
                         W1
@@ -569,7 +569,7 @@ impl RailPanel {
                 d.child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(11.))
+                        .text_size(crate::theme::spx(11.))
                         .text_color(color)
                         .child(word),
                 )
@@ -586,7 +586,7 @@ impl RailPanel {
                     .child(
                         div()
                             .font_family(mono_family())
-                            .text_size(px(9.5))
+                            .text_size(crate::theme::spx(11.))
                             .text_color(ink(if selected { W4 } else { W5 }))
                             .group_hover(group.clone(), |s| s.opacity(0.))
                             .child(row.badge),
@@ -634,8 +634,8 @@ impl RailPanel {
                 window.dispatch_action(Box::new(crate::desk::OpenSettings), cx);
             })
             .child(icon(GLYPH_SETTINGS, 13.))
-            .child(div().flex_1().text_size(px(12.5)).child("Settings"))
-            .child(mono(10., W5).child("Ctrl+,"))
+            .child(div().flex_1().text_size(crate::theme::spx(12.5)).child("Settings"))
+            .child(mono(11., W5).child("Ctrl+,"))
     }
 
     fn fleet_list(&self, fleet: Div) -> impl IntoElement {
@@ -713,7 +713,7 @@ impl Render for RailPanel {
                 .h(px(22.))
                 .child(section_label("Inbox"))
                 .when(snap.inbox_total > 0, |d| {
-                    d.child(mono(10., W3).child(snap.inbox_total.to_string()))
+                    d.child(mono(11., W3).child(snap.inbox_total.to_string()))
                 }),
         );
         for (bucket, (label, rows)) in snap.inbox.iter().enumerate() {
@@ -725,7 +725,7 @@ impl Render for RailPanel {
                     .px(px(10.))
                     .pt(px(6.))
                     .pb(px(2.))
-                    .text_size(px(11.))
+                    .text_size(crate::theme::spx(11.))
                     .text_color(ink(W4))
                     .child(*label),
             );
@@ -740,7 +740,7 @@ impl Render for RailPanel {
                     .h(px(24.))
                     .flex()
                     .items_center()
-                    .text_size(px(12.))
+                    .text_size(crate::theme::spx(12.))
                     .text_color(ink(W5))
                     .child("All clear"),
             );
@@ -755,7 +755,7 @@ impl Render for RailPanel {
                 continue;
             }
             let indicator = if group.active_count == 0 {
-                mono(10., W5)
+                mono(11., W5)
                     .child(group.total_tabs.to_string())
                     .into_any_element()
             } else {
@@ -772,7 +772,7 @@ impl Render for RailPanel {
                     .items_center()
                     .gap(px(6.))
                     .child(dot)
-                    .child(mono(10., W2).child(group.active_count.to_string()))
+                    .child(mono(11., W2).child(group.active_count.to_string()))
                     .into_any_element()
             };
             let hover_group: SharedString = format!("ws-{gi}").into();
@@ -863,7 +863,7 @@ impl Render for RailPanel {
                             .flex_shrink_0()
                             .max_w(px(150.))
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(crate::theme::spx(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(W2))
                             .child(group.name.clone()),
@@ -874,7 +874,7 @@ impl Render for RailPanel {
                             .min_w(px(0.))
                             .truncate()
                             .font_family(mono_family())
-                            .text_size(px(10.))
+                            .text_size(crate::theme::spx(11.5))
                             .text_color(ink(W5))
                             .child(group.branch.clone()),
                     )
@@ -904,7 +904,7 @@ impl Render for RailPanel {
 
         let desk_wheel = self.desk.clone();
         div()
-            .w(px(RAIL_WIDTH))
+            .w(px(rail_width()))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -1101,7 +1101,7 @@ impl Desk {
                 .px(px(10.))
                 .py(px(3.))
                 .rounded(px(6.))
-                .text_size(px(11.5))
+                .text_size(crate::theme::spx(11.5))
                 .text_color(ink(if active { W1 } else { W4 }))
                 .when(active, |d| d.bg(tone(0.09)))
                 .hover(|d| d.text_color(ink(W1)))
@@ -1127,7 +1127,7 @@ impl Desk {
             .flex_shrink_0()
             .child(
                 div()
-                    .text_size(px(16.))
+                    .text_size(crate::theme::spx(16.))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink(W1))
                     .truncate()
@@ -1227,7 +1227,7 @@ impl Desk {
                             .h(px(26.))
                             .px(px(10.))
                             .rounded(px(7.))
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::spx(11.5))
                             .text_color(ink(W3))
                             .cursor_pointer()
                             .hover(|d| d.bg(tone(0.06)).text_color(ink(W1)))
@@ -1308,7 +1308,7 @@ impl Desk {
                 .border_1()
                 .border_color(tone(0.07))
                 .font_family(mono_family())
-                .text_size(px(10.5))
+                .text_size(crate::theme::spx(10.5))
                 .text_color(ink(level))
                 .child(text)
         };
@@ -1368,7 +1368,7 @@ impl Desk {
                     .child(
                         div()
                             .px(px(18.))
-                            .text_size(px(14.))
+                            .text_size(crate::theme::spx(14.))
                             .child(self.composer.clone()),
                     )
                     .child(
@@ -1467,14 +1467,14 @@ impl Desk {
                 })
                 .child(
                     div()
-                        .text_size(px(12.5))
+                        .text_size(crate::theme::spx(12.5))
                         .font_weight(FontWeight::MEDIUM)
                         .child(label),
                 )
                 .child(
                     div()
                         .font_family(mono_family())
-                        .text_size(px(10.5))
+                        .text_size(crate::theme::spx(10.5))
                         .opacity(0.6)
                         .child(format!("[{key}]")),
                 )
@@ -1528,7 +1528,7 @@ impl Desk {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(crate::theme::spx(13.))
                                             .text_color(ink(W2))
                                             .truncate()
                                             .child(request.summary.clone()),
@@ -1593,7 +1593,7 @@ impl Desk {
                     .child(mono(10., W5).w(px(70.)).child(item.kind))
                     .child(
                         div()
-                            .text_size(px(13.))
+                            .text_size(crate::theme::spx(13.))
                             .text_color(ink(if i == selected { W1 } else { W2 }))
                             .truncate()
                             .child(item.label),
@@ -1638,7 +1638,7 @@ impl Desk {
                                 .child(
                                     div()
                                         .flex_1()
-                                        .text_size(px(14.))
+                                        .text_size(crate::theme::spx(14.))
                                         .child(palette.input.clone()),
                                 ),
                         )
@@ -1678,7 +1678,7 @@ impl Render for Desk {
         };
         self.schedule_tick(interval, cx);
 
-        let stage_width = f32::from(window.viewport_size().width) - RAIL_WIDTH;
+        let stage_width = f32::from(window.viewport_size().width) - rail_width();
         let feed_inset = feed_bottom_inset(tray.is_some(), self.composer_extra(stage_width, cx));
         self.tick_smooth_scroll(feed_inset, window);
         self.sync_rail_panel(window, cx);
@@ -1699,6 +1699,26 @@ impl Render for Desk {
                     }
                     _ => "no tabs yet".to_owned(),
                 }))
+                .when_some(
+                    match (&self.daemon_start, &self.store.connection) {
+                        (crate::desk::DaemonStart::Failed(_), _) => None,
+                        (_, Connection::Offline(err) | Connection::Reconnecting(err)) => {
+                            Some(err.clone())
+                        }
+                        _ => None,
+                    },
+                    |d, err_full| {
+                        d.child(
+                            crate::settings::button("stage-copy-conn-err", "Copy error", false, true)
+                                .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(
+                                        err_full.clone(),
+                                    ));
+                                    desk.show_toast("Copied error".into(), cx);
+                                })),
+                        )
+                    },
+                )
                 .children(self.daemon_start_panel("stage", cx).map(|p| p.w(px(620.))))
                 .into_any_element(),
             (Some(t), Some(ViewMode::Terminal)) if self.terminals.contains_key(&t.id) => {
@@ -1723,7 +1743,7 @@ impl Render for Desk {
                             .font_family(mono_family())
                             .child(term),
                     )
-                    .child(mono(10.5, W5).pt(px(6.)).child(format!(
+                    .child(mono(11., W5).pt(px(6.)).child(format!(
                         "pane {} \u{00B7} {label} \u{00B7} Ctrl+` back \u{00B7} Ctrl+Shift+C/V",
                         t.pane_id
                     )))
@@ -1855,7 +1875,7 @@ impl Render for Desk {
                     .child(
                         div()
                             .id(("rail-host", self.rail_cache_gen))
-                            .w(px(RAIL_WIDTH))
+                            .w(px(rail_width()))
                             .h_full()
                             .flex_shrink_0()
                             .child(

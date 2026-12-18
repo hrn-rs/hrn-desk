@@ -1691,8 +1691,8 @@ impl Desk {
                     .pb(px(2.))
                     .border_l_2()
                     .border_color(tone(0.07))
-                    .text_size(px(13.))
-                    .line_height(px(21.))
+                    .text_size(crate::theme::spx(13.))
+                    .line_height(crate::theme::spx(21.))
                     .text_color(ink(W4))
                     .child(
                         self.sel_scope()
@@ -1798,7 +1798,7 @@ impl Desk {
                     .px(px(14.))
                     .when(is_first, |d| d.pt(px(2.)))
                     .when(is_last, |d| d.pb(px(6.)))
-                    .child(mono(11.5, W2).line_height(px(18.)).child(text));
+                    .child(mono(11.5, W2).line_height(crate::theme::spx(18.)).child(text));
                 wrap_tool_chunk(body, nested)
             }
             FeedRowKind::ToolOutputChunk {
@@ -2055,7 +2055,7 @@ impl Desk {
                         .px(px(2.))
                         .child(
                             div()
-                                .text_size(px(12.))
+                                .text_size(crate::theme::spx(12.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(ink(W2))
                                 .child("You"),
@@ -2103,7 +2103,7 @@ impl Desk {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::theme::spx(12.5))
                                     .text_color(ink(W3))
                                     .child(summary),
                             )
@@ -2113,8 +2113,8 @@ impl Desk {
                         d.child(
                             div()
                                 .ml(px(34.))
-                                .text_size(px(12.5))
-                                .line_height(px(19.))
+                                .text_size(crate::theme::spx(12.5))
+                                .line_height(crate::theme::spx(19.))
                                 .text_color(ink(W3))
                                 .child(rest.trim().to_owned()),
                         )
@@ -2137,7 +2137,7 @@ impl Desk {
                     .px(px(2.))
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(crate::theme::spx(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(W2))
                             .child("You"),
@@ -2172,8 +2172,8 @@ impl Desk {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(14.5))
-                            .line_height(px(23.))
+                            .text_size(crate::theme::spx(14.5))
+                            .line_height(crate::theme::spx(23.))
                             .text_color(ink(W1))
                             // gpui's line_clamp only budgets soft wraps, so a long multi-paragraph
                             // prompt kept every paragraph and stopped wrapping the late ones.
@@ -2190,7 +2190,7 @@ impl Desk {
                     .when(long, |d| {
                         d.child(
                             hit(format!("prompt-more-{ti}"))
-                                .text_size(px(11.5))
+                                .text_size(crate::theme::spx(11.5))
                                 .text_color(ink(W4))
                                 .cursor_pointer()
                                 .hover(|d| d.text_color(ink(W1)))
@@ -2236,7 +2236,7 @@ impl Desk {
                 .flex()
                 .items_center()
                 .rounded(px(6.))
-                .text_size(px(11.5))
+                .text_size(crate::theme::spx(11.5))
                 .text_color(ink(if strong { W1 } else { W3 }))
                 .when(strong, |d| d.bg(tone(0.08)))
                 .cursor_pointer()
@@ -2292,7 +2292,7 @@ impl Desk {
                     )
                     .child(
                         div()
-                            .text_size(px(12.))
+                            .text_size(crate::theme::spx(12.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if failed { fail(0.95) } else { ink(level) })
                             .child(word),
@@ -2310,8 +2310,8 @@ impl Desk {
                     .border_1()
                     .border_color(if failed { fail(0.3) } else { tone(0.1) })
                     .bg(tone(0.025))
-                    .text_size(px(14.))
-                    .line_height(px(22.))
+                    .text_size(crate::theme::spx(14.))
+                    .line_height(crate::theme::spx(22.))
                     .text_color(ink(W2))
                     .max_h(px(22. * 8.))
                     .overflow_hidden()
@@ -2336,7 +2336,7 @@ impl Desk {
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::spx(12.5))
                     .text_color(ink(W2).opacity(0.6 + 0.4 * pulse))
                     .child("Working"),
             )
@@ -2432,7 +2432,7 @@ impl Desk {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(12.5))
+                                    .text_size(crate::theme::spx(12.5))
                                     .text_color(ink(W3))
                                     .child(request.summary.clone()),
                             )
@@ -2466,7 +2466,7 @@ impl Desk {
                             .child(icon("\u{E9D5}", 11., W3))
                             .child(
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(crate::theme::spx(12.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ink(W2))
                                     .child("Plan"),
@@ -2494,8 +2494,8 @@ impl Desk {
                                     div()
                                         .flex_1()
                                         .min_w(px(0.))
-                                        .text_size(px(13.))
-                                        .line_height(px(20.))
+                                        .text_size(crate::theme::spx(13.))
+                                        .line_height(crate::theme::spx(20.))
                                         .text_color(ink(if task.status == TodoStatus::InProgress {
                                             W1
                                         } else {
@@ -2538,7 +2538,7 @@ impl Desk {
                             .flex_1()
                             .min_w(px(0.))
                             .truncate()
-                            .text_size(px(12.5))
+                            .text_size(crate::theme::spx(12.5))
                             .text_color(ink(W3))
                             .child(summary.clone().unwrap_or_default()),
                     )
@@ -2569,7 +2569,7 @@ impl Desk {
                                     .flex_1()
                                     .min_w(px(0.))
                                     .truncate()
-                                    .text_size(px(12.))
+                                    .text_size(crate::theme::spx(12.))
                                     .text_color(ink(W4))
                                     .child(first_line(text, 180)),
                             ),
@@ -2639,7 +2639,7 @@ impl Desk {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(12.))
+                    .text_size(crate::theme::spx(12.))
                     .text_color(ink(W3))
                     .child(label),
             )
@@ -2652,7 +2652,7 @@ impl Desk {
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(12.))
+                        .text_size(crate::theme::spx(12.))
                         .text_color(ink(W5))
                         .child(preview),
                 )
@@ -2682,8 +2682,8 @@ impl Desk {
                         .py(px(2.))
                         .border_l_2()
                         .border_color(tone(0.07))
-                        .text_size(px(13.))
-                        .line_height(px(21.))
+                        .text_size(crate::theme::spx(13.))
+                        .line_height(crate::theme::spx(21.))
                         .text_color(ink(W4))
                         .child(
                             self.sel_scope()
@@ -2749,7 +2749,7 @@ impl Desk {
             .child(
                 div()
                     .flex_shrink_0()
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::spx(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink(W2))
                     .child(label),
@@ -2759,7 +2759,7 @@ impl Desk {
                     .flex_1()
                     .min_w(px(0.))
                     .font_family(mono_family())
-                    .text_size(px(12.))
+                    .text_size(crate::theme::spx(12.))
                     .text_color(ink(W4))
                     .truncate()
                     .child(meta.subject.clone()),
@@ -2835,7 +2835,7 @@ impl Desk {
             .when_some(more, |d, label| {
                 d.child(
                     hit(format!("tool-more-{ti}-{si}-{ii}"))
-                        .text_size(px(11.5))
+                        .text_size(crate::theme::spx(11.5))
                         .text_color(ink(W4))
                         .cursor_pointer()
                         .hover(|d| d.text_color(ink(W1)))
@@ -3030,7 +3030,7 @@ impl Desk {
                                     .gap(px(2.))
                                     .child(
                                         mono(11.5, W2)
-                                            .line_height(px(18.))
+                                            .line_height(crate::theme::spx(18.))
                                             .child(format!("{prompt} {command_shown}")),
                                     )
                                     .when(hidden_cmd > 0, |d| {
@@ -3143,7 +3143,7 @@ impl Desk {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(12.5))
+                            .text_size(crate::theme::spx(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(ink(W2))
                             .child(format!("{} tool calls", run.len())),
@@ -3195,7 +3195,7 @@ impl Desk {
             .child(icon("\u{E70F}", 11.5, W3).w(px(14.)))
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::spx(12.5))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(ink(W2))
                     .child("Edit"),
@@ -3243,7 +3243,7 @@ impl Desk {
             .cursor_pointer()
             .hover(|d| d.bg(tone(0.03)))
             .on_click(self.toggler(key, cx))
-            .child(div().text_size(px(11.5)).text_color(ink(W4)).child(label))
+            .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(label))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -3595,8 +3595,8 @@ fn diagnostic(message: &str, error: bool) -> Div {
             div()
                 .flex_1()
                 .min_w(px(0.))
-                .text_size(px(12.5))
-                .line_height(px(19.))
+                .text_size(crate::theme::spx(12.5))
+                .line_height(crate::theme::spx(19.))
                 .text_color(ink(W2))
                 .child(first_line(message, 400)),
         )

@@ -66,6 +66,9 @@ actions!(
         OpenSettings,
         FoldAll,
         CopySelection,
+        ZoomIn,
+        ZoomOut,
+        ZoomReset,
         Ws1,
         Ws2,
         Ws3,
@@ -147,6 +150,23 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("up", PrevTab, Some(NAV)),
         KeyBinding::new("escape", Dismiss, Some(NAV)),
         KeyBinding::new("ctrl-c", CopySelection, Some(NAV)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-c", CopySelection, Some(NAV)),
+        KeyBinding::new("ctrl-=", ZoomIn, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-+", ZoomIn, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-shift-=", ZoomIn, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl--", ZoomOut, Some(ROOT_CONTEXT)),
+        KeyBinding::new("ctrl-0", ZoomReset, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-=", ZoomIn, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-+", ZoomIn, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-shift-=", ZoomIn, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd--", ZoomOut, Some(ROOT_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        KeyBinding::new("cmd-0", ZoomReset, Some(ROOT_CONTEXT)),
         KeyBinding::new("b", ToggleBlur, Some(NAV)),
         KeyBinding::new("y", Approve, Some(NAV)),
         KeyBinding::new("a", ApproveAlways, Some(NAV)),
@@ -485,6 +505,31 @@ impl Desk {
     pub(crate) fn apply_theme(&mut self, window: &mut Window) {
         let mode = self.theme_mode(window);
         crate::theme::set_mode(mode);
+        let scale = hrn_desk_core::settings::snap_ui_scale(self.prefs.ui_scale);
+        crate::theme::set_ui_scale(scale);
+        window.set_rem_size(px(16.0 * scale));
+    }
+
+    pub(crate) fn set_ui_scale(
+        &mut self,
+        scale: f32,
+        notify_toast: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let next = hrn_desk_core::settings::snap_ui_scale(scale);
+        self.prefs.ui_scale = next;
+        self.apply_theme(window);
+        self.save_prefs(cx);
+        if notify_toast {
+            self.show_toast(format!("UI scale {:.0}%", next * 100.), cx);
+        }
+        window.refresh();
+        cx.notify();
+    }
+
+    pub(crate) fn zoom_step(&mut self, delta: f32, window: &mut Window, cx: &mut Context<Self>) {
+        self.set_ui_scale(self.prefs.ui_scale + delta, true, window, cx);
     }
 
     pub(crate) fn backdrop_blurs(&self) -> bool {
@@ -2767,6 +2812,15 @@ impl Desk {
         }))
         .on_action(cx.listener(|desk, _: &FoldAll, _, cx| desk.fold_all(cx)))
         .on_action(cx.listener(|desk, _: &CopySelection, _, cx| desk.copy_selection(cx)))
+        .on_action(cx.listener(|desk, _: &ZoomIn, window, cx| {
+            desk.zoom_step(hrn_desk_core::settings::UI_SCALE_STEP, window, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &ZoomOut, window, cx| {
+            desk.zoom_step(-hrn_desk_core::settings::UI_SCALE_STEP, window, cx);
+        }))
+        .on_action(cx.listener(|desk, _: &ZoomReset, window, cx| {
+            desk.set_ui_scale(1.0, true, window, cx);
+        }))
         .on_action(cx.listener(|desk, _: &OpenSettings, window, cx| {
             if desk.settings.is_some() {
                 desk.close_settings(window, cx);
@@ -2974,6 +3028,72 @@ mod tests {
         assert!(copied.ends_with("before apply:\n\n- network:"), "{copied}");
         cx.simulate_keystrokes("escape");
         assert!(desk.read_with(cx, |d, _| d.sel.borrow().selection.is_none()));
+    }
+
+    #[gpui::test]
+    fn ctrl_c_copies_daemon_error_and_respects_composer_text(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| {
+            window.focus(&d.focus, cx);
+            d.daemon_start = DaemonStart::Failed(hrn_desk_core::autostart::StartError::Exited {
+                code: 1,
+                log: "missing [roles] table with a `default` model alias".into(),
+            });
+            d.sel.borrow_mut().selection = None;
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        assert!(
+            copied.contains("missing [roles] table with a `default` model alias"),
+            "unexpected clipboard text: {copied}"
+        );
+
+        // When composer is focused with text, Ctrl+C copies composer text instead of the error.
+        desk.update(cx, |d, cx| {
+            d.composer.update(cx, |inp, cx| inp.set_text("hello composer", cx));
+        });
+        cx.update(|window, cx| {
+            let fh = desk.read(cx).composer.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("hello composer")
+        );
+
+        // Connection::Offline with no selected tab also copies full error text.
+        desk.update(cx, |d, _| {
+            d.daemon_start = DaemonStart::Idle;
+            d.selected = None;
+            d.store.connection = Connection::Offline("connect refused on 127.0.0.1:41999".into());
+        });
+        cx.update(|window, cx| {
+            let fh = desk.read(cx).focus.clone();
+            window.focus(&fh, cx);
+        });
+        cx.simulate_keystrokes("ctrl-c");
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|c| c.text()).as_deref(),
+            Some("connect refused on 127.0.0.1:41999")
+        );
+    }
+
+    #[gpui::test]
+    fn ui_scale_shortcuts_zoom_reset_and_update_theme_scale(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update_in(cx, |d, window, cx| window.focus(&d.focus, cx));
+        assert_eq!(desk.read_with(cx, |d, _| d.prefs.ui_scale), 1.0);
+        cx.simulate_keystrokes("ctrl-=");
+        assert!((desk.read_with(cx, |d, _| d.prefs.ui_scale) - 1.05).abs() < 1e-4);
+        assert!((crate::theme::ui_scale() - 1.05).abs() < 1e-4);
+        cx.simulate_keystrokes("ctrl-=");
+        assert!((desk.read_with(cx, |d, _| d.prefs.ui_scale) - 1.10).abs() < 1e-4);
+        cx.simulate_keystrokes("ctrl--");
+        assert!((desk.read_with(cx, |d, _| d.prefs.ui_scale) - 1.05).abs() < 1e-4);
+        cx.simulate_keystrokes("ctrl-0");
+        assert!((desk.read_with(cx, |d, _| d.prefs.ui_scale) - 1.00).abs() < 1e-4);
+        assert!((crate::theme::ui_scale() - 1.00).abs() < 1e-4);
     }
 
     fn open_asks(desk: &Entity<Desk>, tab: &str, cx: &mut VisualTestContext) -> usize {

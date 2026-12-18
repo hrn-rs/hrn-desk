@@ -262,11 +262,32 @@ thread_local! {
     static MODE: Cell<Mode> = const { Cell::new(Mode::Dark) };
     static SANS_FAMILY: Cell<&'static str> = const { Cell::new(SANS) };
     static MONO_FAMILY: Cell<&'static str> = const { Cell::new(MONO) };
+    static UI_SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
 
 pub fn set_mode(mode: Mode) {
     MODE.with(|m| m.set(mode));
     hrn_desk_term::palette::set_light(mode == Mode::Light);
+}
+
+pub fn set_ui_scale(scale: f32) {
+    let snapped = hrn_desk_core::settings::snap_ui_scale(scale);
+    UI_SCALE.with(|s| s.set(snapped));
+    hrn_desk_term::view::set_font_scale(snapped);
+}
+
+pub fn ui_scale() -> f32 {
+    UI_SCALE.with(Cell::get)
+}
+
+/// Scales a base pixel size by the active UI scale factor.
+pub fn spx(base: f32) -> gpui::Pixels {
+    px((base * ui_scale()).max(1.))
+}
+
+/// Effective left rail width, growing gently when UI scale exceeds 100% so labels don't crush.
+pub fn rail_width() -> f32 {
+    (RAIL_WIDTH * ui_scale().max(1.0)).round()
 }
 
 pub fn palette() -> &'static Palette {
@@ -422,13 +443,13 @@ pub fn glass(blur: bool) -> Div {
 pub fn mono(size: f32, level: f32) -> Div {
     div()
         .font_family(mono_family())
-        .text_size(px(size))
-        .line_height(px((size * 1.55).round()))
+        .text_size(spx(size))
+        .line_height(spx((size * 1.55).round()))
         .text_color(ink(level))
 }
 
 pub fn chip(level: f32) -> Div {
-    mono(10.5, level)
+    mono(11., level)
         .px(px(6.))
         .py(px(1.))
         .rounded(px(5.))

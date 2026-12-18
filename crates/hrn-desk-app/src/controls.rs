@@ -639,7 +639,7 @@ impl Desk {
                 .flex()
                 .items_center()
                 .rounded(px(6.))
-                .text_size(px(12.5))
+                .text_size(crate::theme::spx(12.5))
                 .text_color(if item.danger {
                     fail(0.95)
                 } else {
@@ -1046,7 +1046,7 @@ impl Desk {
                     .gap(px(6.))
                     .h(px(20.))
                     .cursor_pointer()
-                    .text_size(px(11.5))
+                    .text_size(crate::theme::spx(11.5))
                     .text_color(ink(W4))
                     .hover(|d| d.text_color(ink(W2)))
                     .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
@@ -1069,7 +1069,7 @@ impl Desk {
                         .gap(px(6.))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(crate::theme::spx(11.5))
                                 .text_color(ink(W4))
                                 .child("Transport"),
                         )
@@ -1090,7 +1090,7 @@ impl Desk {
                             },
                             cx,
                         ))
-                        .child(div().text_size(px(11.5)).text_color(ink(W4)).child(hint)),
+                        .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(hint)),
                 )
             })
     }
@@ -1124,7 +1124,7 @@ impl Desk {
                     .justify_center()
                     .gap(px(6.))
                     .rounded(px(6.))
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::spx(12.5))
                     .text_color(ink(if active {
                         W1
                     } else if available {
@@ -1143,7 +1143,7 @@ impl Desk {
                         cx.notify();
                     }))
                     .child(driver.label())
-                    .child(mono(9.5, W5).child((i + 1).to_string()))
+                    .child(mono(11., W5).child((i + 1).to_string()))
             });
         div()
             .id("driver-picker")
@@ -1203,7 +1203,7 @@ impl Desk {
                     .gap(px(6.))
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(crate::theme::spx(11.5))
                             .text_color(ink(W4))
                             .child(field.label),
                     )
@@ -1215,7 +1215,7 @@ impl Desk {
                             .border_1()
                             .border_color(tone(if focused { 0.24 } else { 0.08 }))
                             .bg(tone(0.03))
-                            .text_size(px(13.))
+                            .text_size(crate::theme::spx(13.))
                             .child(field.input.clone()),
                     )
             })
@@ -1228,7 +1228,7 @@ impl Desk {
                 .flex()
                 .items_center()
                 .rounded(px(8.))
-                .text_size(px(12.5))
+                .text_size(crate::theme::spx(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .cursor_pointer()
                 .when(primary && !danger, |d| {
@@ -1281,7 +1281,7 @@ impl Desk {
                                 .gap(px(4.))
                                 .child(
                                     div()
-                                        .text_size(px(15.))
+                                        .text_size(crate::theme::spx(15.))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(ink(W1))
                                         .child(title),
@@ -1289,7 +1289,7 @@ impl Desk {
                                 .when(!subtitle.is_empty(), |d| {
                                     d.child(
                                         div()
-                                            .text_size(px(12.5))
+                                            .text_size(crate::theme::spx(12.5))
                                             .text_color(ink(W3))
                                             .child(subtitle),
                                     )
@@ -1303,7 +1303,7 @@ impl Desk {
                                     .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
+                                            .text_size(crate::theme::spx(11.5))
                                             .text_color(ink(W4))
                                             .child("Driver"),
                                     )
@@ -1317,7 +1317,7 @@ impl Desk {
                             |d| d.child(self.advanced_block(modal, cx)),
                         )
                         .when_some(modal.error.clone(), |d, err| {
-                            d.child(div().text_size(px(12.)).text_color(fail(0.95)).child(err))
+                            d.child(div().text_size(crate::theme::spx(12.)).text_color(fail(0.95)).child(err))
                         })
                         .child(
                             div()
@@ -1329,7 +1329,7 @@ impl Desk {
                                     div()
                                         .flex_1()
                                         .font_family(mono_family())
-                                        .text_size(px(10.5))
+                                        .text_size(crate::theme::spx(10.5))
                                         .text_color(ink(W5))
                                         .child(hint),
                                 )

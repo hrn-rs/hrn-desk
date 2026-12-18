@@ -36,12 +36,27 @@ pub const FONT_FAMILY: &str = "Cascadia Mono";
 
 thread_local! {
     static ACTIVE_FONT: Cell<&'static str> = const { Cell::new(FONT_FAMILY) };
+    static FONT_SCALE: Cell<f32> = const { Cell::new(1.0) };
 }
 
 /// Overrides the monospace font family used for terminal cells (called once at startup after
 /// resolving installed system fonts).
 pub fn set_font_family(family: &'static str) {
     ACTIVE_FONT.with(|f| f.set(family));
+}
+
+/// Scales terminal cell font size (matching the app's UI scale).
+pub fn set_font_scale(scale: f32) {
+    let clamped = if scale.is_finite() {
+        scale.clamp(0.85, 1.50)
+    } else {
+        1.0
+    };
+    FONT_SCALE.with(|s| s.set(clamped));
+}
+
+pub fn font_scale() -> f32 {
+    FONT_SCALE.with(Cell::get)
 }
 
 pub fn font_family() -> &'static str {
@@ -55,6 +70,10 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         gpui::KeyBinding::new("ctrl-shift-c", Copy, Some(KEY_CONTEXT)),
         gpui::KeyBinding::new("ctrl-shift-v", Paste, Some(KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        gpui::KeyBinding::new("cmd-c", Copy, Some(KEY_CONTEXT)),
+        #[cfg(target_os = "macos")]
+        gpui::KeyBinding::new("cmd-v", Paste, Some(KEY_CONTEXT)),
     ]);
 }
 
@@ -454,15 +473,16 @@ pub struct GridPaint {
 }
 
 fn metrics(window: &Window) -> Metrics {
-    let font_size = px(FONT_SIZE);
+    let base_px = (FONT_SIZE * font_scale()).max(1.0);
+    let font_size = px(base_px);
     let text = window.text_system();
     let id = text.resolve_font(&font(font_family()));
     let cell_w = text
         .advance(id, font_size, 'm')
-        .map_or(px(FONT_SIZE * 0.6), |s| s.width);
+        .map_or(px(base_px * 0.6), |s| s.width);
     Metrics {
         cell_w,
-        line_h: px((FONT_SIZE * LINE_HEIGHT).round()),
+        line_h: px((base_px * LINE_HEIGHT).round()),
         font_size,
     }
 }

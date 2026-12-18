@@ -55,7 +55,7 @@ pub fn segmented(
             .items_center()
             .justify_center()
             .rounded(px(6.))
-            .text_size(px(12.5))
+            .text_size(crate::theme::spx(12.5))
             .truncate()
             .text_color(ink(match (seg.active, seg.enabled) {
                 (true, _) => W1,
@@ -112,7 +112,7 @@ pub fn switch(
         .child(
             div()
                 .flex_1()
-                .text_size(px(13.))
+                .text_size(crate::theme::spx(13.))
                 .text_color(ink(W2))
                 .child(label.into()),
         )
@@ -228,7 +228,7 @@ pub fn field_box(focused: bool) -> Div {
         .border_1()
         .border_color(tone(if focused { 0.24 } else { 0.08 }))
         .bg(tone(0.03))
-        .text_size(px(13.))
+        .text_size(crate::theme::spx(13.))
 }
 
 /// Hover text for a stateful element: `.tooltip(tip("..."))`.
@@ -249,7 +249,7 @@ impl gpui::Render for Tip {
             .border_color(tone(0.1))
             .bg(elevated())
             .font_family(crate::theme::sans())
-            .text_size(px(12.))
+            .text_size(crate::theme::spx(12.))
             .text_color(ink(W2))
             .child(self.0.clone())
     }

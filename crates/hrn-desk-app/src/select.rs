@@ -417,9 +417,27 @@ impl Desk {
         Some(extract(&segments, &sel)).filter(|t| !t.is_empty())
     }
 
+    pub(crate) fn copyable_daemon_error(&self) -> Option<String> {
+        if let crate::desk::DaemonStart::Failed(err) = &self.daemon_start {
+            return Some(err.to_string());
+        }
+        match &self.store.connection {
+            hrn_desk_core::Connection::Offline(err)
+            | hrn_desk_core::Connection::Reconnecting(err)
+                if self.selected_tab().is_none() || self.start_env.is_some() =>
+            {
+                Some(err.clone())
+            }
+            _ => None,
+        }
+    }
+
     pub(crate) fn copy_selection(&mut self, cx: &mut Context<Self>) {
         if let Some(text) = self.selected_text() {
             cx.write_to_clipboard(ClipboardItem::new_string(text));
+        } else if let Some(err) = self.copyable_daemon_error() {
+            cx.write_to_clipboard(ClipboardItem::new_string(err));
+            self.show_toast("Copied error".into(), cx);
         }
     }
 
@@ -659,7 +677,7 @@ pub fn copy_button_lazy(
         ))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(crate::theme::spx(11.))
                 .child(if copied { "Copied" } else { "Copy" }),
         )
 }

@@ -323,7 +323,8 @@ impl TextInput {
         let ks = &event.keystroke;
         self.smooth.cancel();
         let m = ks.modifiers;
-        let word = m.control;
+        let accel = m.control || (cfg!(target_os = "macos") && m.platform);
+        let word = accel;
         let has_selection = self.caret != self.anchor;
         let mut handled = true;
         match ks.key.as_str() {
@@ -374,12 +375,12 @@ impl TextInput {
             }
             "home" => self.move_to(0, m.shift),
             "end" => self.move_to(self.text.len(), m.shift),
-            "a" if m.control => {
+            "a" if accel => {
                 self.anchor = 0;
                 self.move_to(self.text.len(), true);
             }
-            // With nothing selected Ctrl+C copies the whole text.
-            "c" if m.control && !self.text.is_empty() => {
+            // With nothing selected Ctrl+C / Cmd+C copies the whole text.
+            "c" if accel && !self.text.is_empty() => {
                 let copied = if has_selection {
                     self.selected_text()
                 } else {
@@ -387,14 +388,14 @@ impl TextInput {
                 };
                 cx.write_to_clipboard(ClipboardItem::new_string(copied.to_owned()));
             }
-            "x" if m.control && has_selection => {
+            "x" if accel && has_selection => {
                 cx.write_to_clipboard(ClipboardItem::new_string(self.selected_text().to_owned()));
                 self.insert("", cx);
             }
-            "v" if m.control => self.paste(cx),
-            "z" if m.control && m.shift => self.redo(cx),
-            "z" if m.control => self.undo(cx),
-            "y" if m.control => self.redo(cx),
+            "v" if accel => self.paste(cx),
+            "z" if accel && m.shift => self.redo(cx),
+            "z" if accel => self.undo(cx),
+            "y" if accel => self.redo(cx),
             _ => handled = false,
         }
         if handled {
@@ -498,7 +499,7 @@ impl Render for TextInput {
                         div()
                             .relative()
                             .w_full()
-                            .line_height(px(LINE_H))
+                            .line_height(crate::theme::spx(LINE_H))
                             .text_color(ink(W1))
                             .child(text)
                             .child(
@@ -756,7 +757,7 @@ mod tests {
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(240.)).text_size(px(14.)).child(self.0.clone())
+            div().w(px(240.)).text_size(crate::theme::spx(14.)).child(self.0.clone())
         }
     }
 

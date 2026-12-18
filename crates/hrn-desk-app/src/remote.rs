@@ -1139,12 +1139,12 @@ impl Desk {
                         .gap(px(4.))
                         .child(
                             div()
-                                .text_size(px(13.5))
+                                .text_size(crate::theme::spx(13.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ink(W1))
                                 .child("Reach this computer from anywhere"),
                         )
-                        .child(div().text_size(px(12.)).text_color(ink(W3)).child(
+                        .child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(
                             "Phones connect through a relay that you run. hrn has no shared public relay.",
                         )),
                 )
@@ -1303,7 +1303,7 @@ impl Desk {
                                     .flex()
                                     .flex_col()
                                     .gap(px(3.))
-                                    .child(div().text_size(px(13.)).text_color(ink(W1)).child(
+                                    .child(div().text_size(crate::theme::spx(13.)).text_color(ink(W1)).child(
                                         if e2ee {
                                             "Scan with the hrn app or your phone camera"
                                         } else {
@@ -1311,20 +1311,20 @@ impl Desk {
                                         },
                                     ))
                                     .when(e2ee, |d| {
-                                        d.child(div().text_size(px(12.)).text_color(ink(W3)).child(
+                                        d.child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(
                                             "Encrypted between your phone and this computer.",
                                         ))
                                     })
                                     .when(e2ee && plain_lan, |d| {
                                         d.child(
                                             div()
-                                                .text_size(px(12.))
+                                                .text_size(crate::theme::spx(12.))
                                                 .text_color(ink(W3))
                                                 .child("On shared Wi-Fi, use the hrn app."),
                                         )
                                     }),
                             )
-                            .child(div().text_size(px(12.)).text_color(ink(W3)).child(meta))
+                            .child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(meta))
                             .child(
                                 mono(11., W3)
                                     .px(px(10.))
@@ -1360,7 +1360,7 @@ impl Desk {
                             )
                             .children(state_line.map(|(text, warning)| {
                                 div()
-                                    .text_size(px(12.))
+                                    .text_size(crate::theme::spx(12.))
                                     .text_color(if warning { warn_ink() } else { ink(W4) })
                                     .child(text)
                             }))
@@ -1400,7 +1400,7 @@ impl Desk {
                     .gap(px(10.))
                     .child(
                         div()
-                            .text_size(px(14.))
+                            .text_size(crate::theme::spx(14.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(W1))
                             .child(format!("{} wants to connect", req.label)),
@@ -1409,7 +1409,7 @@ impl Desk {
             )
             .child(
                 div()
-                    .text_size(px(12.5))
+                    .text_size(crate::theme::spx(12.5))
                     .text_color(ink(W3))
                     .child("Check that the phone shows the same code:"),
             )
@@ -1433,7 +1433,7 @@ impl Desk {
                             .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| desk.decide(false, cx))),
                     ),
             )
-            .child(div().text_size(px(11.5)).text_color(ink(W4)).child(format!(
+            .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(format!(
                 "If the codes differ, choose Deny. Without an answer the phone is turned away in {}:{:02}.",
                 left / 60,
                 left % 60
@@ -1475,7 +1475,7 @@ impl Desk {
                             },
                             cx,
                         ))
-                        .child(div().text_size(px(11.5)).text_color(ink(W4)).child(
+                        .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(
                             "Phones paired before this update keep working only while this is on. New phones don't need it.",
                         )),
                 )
@@ -1569,7 +1569,7 @@ fn device_row(d: &DeviceInfo, now: u64, read_only: bool, cx: &mut Context<Desk>)
                         .gap(px(8.))
                         .child(
                             div()
-                                .text_size(px(13.))
+                                .text_size(crate::theme::spx(13.))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(ink(W1))
                                 .child(d.name.clone()),
@@ -1585,7 +1585,7 @@ fn device_row(d: &DeviceInfo, now: u64, read_only: bool, cx: &mut Context<Desk>)
                 .child(mono(11., W4).child(format!("{seen}{place}")))
                 .children(
                     device_note(d)
-                        .map(|text| div().text_size(px(11.5)).text_color(ink(W4)).child(text)),
+                        .map(|text| div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(text)),
                 ),
         )
         .child(
@@ -1650,7 +1650,7 @@ fn check_row(
                 .child(boxed)
                 .child(
                     div()
-                        .text_size(px(13.))
+                        .text_size(crate::theme::spx(13.))
                         .text_color(ink(if enabled { W2 } else { W4 }))
                         .child(label),
                 ),
@@ -1676,7 +1676,7 @@ fn relay_state(relay: &hrn_desk_core::remote::RelayStatusDto) -> Div {
         .items_center()
         .gap(px(6.))
         .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(div().text_size(px(12.)).text_color(ink(W3)).child(text))
+        .child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text))
 }
 
 fn warning_box(text: &'static str) -> Div {
@@ -1690,7 +1690,7 @@ fn warning_box(text: &'static str) -> Div {
         .bg(warn(0.08))
         .border_1()
         .border_color(warn(0.3))
-        .child(div().text_size(px(12.)).text_color(warn_ink()).child(text))
+        .child(div().text_size(crate::theme::spx(12.)).text_color(warn_ink()).child(text))
 }
 
 fn outcome_box(outcome: &Outcome) -> Div {
@@ -1702,13 +1702,13 @@ fn outcome_box(outcome: &Outcome) -> Div {
         .border_1()
         .when(warning, |d| d.bg(warn(0.08)).border_color(warn(0.3)))
         .when(!warning, |d| d.bg(tone(0.04)).border_color(tone(0.08)))
-        .text_size(px(12.))
+        .text_size(crate::theme::spx(12.))
         .text_color(if warning { warn_ink() } else { ink(W2) })
         .child(outcome.text())
 }
 
 fn step_text(text: &'static str) -> Div {
-    div().text_size(px(12.)).text_color(ink(W3)).child(text)
+    div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text)
 }
 
 fn command_line(id: &'static str, text: &'static str, cx: &mut Context<Desk>) -> Div {
@@ -1750,7 +1750,7 @@ fn phone_app(cx: &mut Context<Desk>) -> Div {
                 .gap(px(6.))
                 .min_h(px(28.))
                 .cursor_pointer()
-                .text_size(px(12.5))
+                .text_size(crate::theme::spx(12.5))
                 .text_color(ink(W1))
                 .hover(|s| s.underline())
                 .on_click(cx.listener(|_, _: &ClickEvent, _, cx| {
@@ -1761,7 +1761,7 @@ fn phone_app(cx: &mut Context<Desk>) -> Div {
         )
         .child(
             div()
-                .text_size(px(12.))
+                .text_size(crate::theme::spx(12.))
                 .text_color(ink(W4))
                 .child("iPhone: open the link in Safari, Share, Add to Home Screen"),
         )

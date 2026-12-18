@@ -479,7 +479,7 @@ impl Desk {
                     .gap(px(8.))
                     .child(
                         div()
-                            .text_size(px(10.))
+                            .text_size(crate::theme::spx(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(ink(W4))
                             .child("RELAY DRAFTS"),
@@ -554,7 +554,7 @@ impl Desk {
                 } else {
                     "No pending drafts"
                 }))
-                .child(mono(10., W5).child("Assisted-mode relay replies appear here."))
+                .child(mono(11., W5).child("Assisted-mode relay replies appear here."))
                 .into_any_element()
         } else {
             let mut list = div()
@@ -742,7 +742,7 @@ impl Desk {
             }
         } else {
             div()
-                .text_size(px(12.))
+                .text_size(crate::theme::spx(12.))
                 .text_color(ink(W2))
                 .child(preview_text(&draft.answer, PREVIEW_MAX_CHARS))
         };
@@ -765,7 +765,7 @@ impl Desk {
                     .child(mono(10.5, W3).truncate().child(route_line))
                     .when(draft.redacted, |d| {
                         d.child(
-                            mono(9.5, W4)
+                            mono(11., W4)
                                 .flex_shrink_0()
                                 .px(px(5.))
                                 .py(px(1.))
@@ -777,7 +777,7 @@ impl Desk {
                     }),
             )
             .when(!meta_line.is_empty(), |d| {
-                d.child(mono(9.5, W5).truncate().child(meta_line))
+                d.child(mono(11., W5).truncate().child(meta_line))
             })
             .child(content)
             .child(actions)

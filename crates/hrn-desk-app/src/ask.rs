@@ -263,7 +263,7 @@ impl Desk {
                         .flex_1()
                         .min_w(px(0.))
                         .truncate()
-                        .text_size(px(12.5))
+                        .text_size(crate::theme::spx(12.5))
                         .text_color(ink(W3))
                         .child(
                             if question.is_empty() {
@@ -305,7 +305,7 @@ impl Desk {
         match &draft.form {
             None => {
                 body = body.child(
-                    div().text_size(px(13.)).text_color(ink(W2)).child(
+                    div().text_size(crate::theme::spx(13.)).text_color(ink(W2)).child(
                         if question.is_empty() {
                             "The agent asked a question."
                         } else {
@@ -371,7 +371,7 @@ impl Desk {
                                                 .child(mark(on, many))
                                                 .child(
                                                     div()
-                                                        .text_size(px(13.))
+                                                        .text_size(crate::theme::spx(13.))
                                                         .text_color(ink(if on { W1 } else { W2 }))
                                                         .child(
                                                             if matches!(field.kind, AskKind::Flag)
@@ -394,7 +394,7 @@ impl Desk {
                                 div()
                                     .flex()
                                     .gap(px(6.))
-                                    .text_size(px(13.))
+                                    .text_size(crate::theme::spx(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(ink(W1))
                                     .child(field.question.clone())
@@ -418,7 +418,7 @@ impl Desk {
         if let Some(err) = &draft.error {
             body = body.child(
                 div()
-                    .text_size(px(12.))
+                    .text_size(crate::theme::spx(12.))
                     .text_color(fail(0.95))
                     .child(err.clone()),
             );
@@ -447,7 +447,7 @@ impl Desk {
                     ))),
             )
         } else {
-            body.child(div().text_size(px(12.)).text_color(ink(W3)).child(
+            body.child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(
                 "This daemon can't take answers from hrn-desk: answer in the tab's terminal.",
             ))
         };
@@ -489,7 +489,7 @@ fn mark(on: bool, many: bool) -> Div {
 }
 
 fn text_block(kind: AskTextKind, text: &str) -> Div {
-    let el = div().text_size(px(13.)).text_color(ink(W2));
+    let el = div().text_size(crate::theme::spx(13.)).text_color(ink(W2));
     match kind {
         AskTextKind::Heading | AskTextKind::Legend => el
             .font_weight(FontWeight::MEDIUM)
@@ -497,7 +497,7 @@ fn text_block(kind: AskTextKind, text: &str) -> Div {
             .child(text.to_owned()),
         AskTextKind::Pre => div()
             .font_family(mono_family())
-            .text_size(px(12.))
+            .text_size(crate::theme::spx(12.))
             .text_color(ink(W2))
             .p(px(8.))
             .rounded(px(6.))
@@ -534,7 +534,7 @@ fn button(id: &'static str, label: &'static str, primary: bool) -> gpui::Statefu
         .flex()
         .items_center()
         .rounded(px(8.))
-        .text_size(px(12.5))
+        .text_size(crate::theme::spx(12.5))
         .font_weight(FontWeight::MEDIUM)
         .cursor_pointer()
         .when(primary, |d| {
