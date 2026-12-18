@@ -11,6 +11,7 @@ mod icons;
 mod input;
 mod markdown;
 mod palette;
+mod relay;
 mod remote;
 mod render;
 mod scroll;

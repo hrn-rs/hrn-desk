@@ -328,6 +328,7 @@ impl Desk {
                                     }))
                                     .child("Ctrl K"),
                             )
+                            .children(self.relay_indicator(cx))
                             .children(self.update_indicator(cx))
                             .children(self.remote_indicator(cx))
                             .child(conn),
@@ -1885,6 +1886,7 @@ impl Render for Desk {
                     ),
             )
             .children(self.palette_layer(cx))
+            .children(self.relay_layer(cx))
             .children(self.menu_layer(window, cx))
             .children(self.modal_layer(window, cx))
             .when_some(self.toast.clone(), |d, (text, _)| {

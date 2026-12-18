@@ -11,6 +11,7 @@ pub mod ops;
 pub mod pane_ws;
 pub mod protocol;
 pub mod queue;
+pub mod relay;
 pub mod remote;
 pub mod settings;
 pub mod store;

@@ -378,6 +378,7 @@ pub struct Desk {
     pub(crate) settings: Option<SettingsState>,
     pub(crate) hrn_binary: Option<HrnBinary>,
     pub(crate) remote: crate::remote::RemoteView,
+    pub(crate) relay: crate::relay::RelayView,
     pub(crate) updates: crate::updates::UpdateView,
     /// Where a desk-started daemon writes its run file; `None` when this desk may not start one.
     pub(crate) start_env: Option<DiscoveryEnv>,
@@ -664,6 +665,7 @@ impl Desk {
             settings: None,
             hrn_binary: None,
             remote: crate::remote::RemoteView::default(),
+            relay: crate::relay::RelayView::default(),
             updates: crate::updates::UpdateView::default(),
             start_env,
             daemon_start: DaemonStart::Idle,
@@ -692,6 +694,7 @@ impl Desk {
         }
         if desk.opts.smoke.is_none() {
             desk.init_updates(cx);
+            desk.init_relay(cx);
         }
         if let Some(smoke) = desk.opts.smoke.clone() {
             desk.smoke.scroll_px = env_var("HRN_DESK_SMOKE_SCROLL")
@@ -2709,7 +2712,10 @@ impl Desk {
             cx.listener(|desk, _: &ToggleTerminal, window, cx| desk.toggle_terminal(window, cx)),
         )
         .on_action(cx.listener(|desk, _: &Dismiss, window, cx| {
-            let layered = desk.modal.is_some() || desk.menu.is_some() || desk.palette.is_some();
+            let layered = desk.modal.is_some()
+                || desk.menu.is_some()
+                || desk.palette.is_some()
+                || desk.relay.state.open;
             if !layered && desk.clear_selection() {
                 cx.notify();
                 return;
@@ -2717,6 +2723,7 @@ impl Desk {
             desk.modal = None;
             desk.menu = None;
             desk.palette = None;
+            desk.close_relay_inbox();
             desk.toast = None;
             if !layered {
                 desk.close_settings(window, cx);
