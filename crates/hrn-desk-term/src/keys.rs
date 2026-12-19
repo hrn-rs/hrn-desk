@@ -160,6 +160,11 @@ mod tests {
         assert_eq!(encode_key("c", CTRL, false).unwrap(), [3]);
         assert_eq!(encode_key("[", CTRL, false).unwrap(), [0x1b]);
         assert_eq!(encode_key("enter", NONE, false).unwrap(), b"\r");
+        let shift = Mods {
+            shift: true,
+            ..NONE
+        };
+        assert_eq!(encode_key("enter", shift, false).unwrap(), b"\r");
         assert_eq!(encode_key("backspace", NONE, false).unwrap(), [0x7f]);
         assert_eq!(encode_key("f5", NONE, false).unwrap(), b"\x1b[15~");
         assert_eq!(encode_key("f2", NONE, false).unwrap(), b"\x1bOQ");

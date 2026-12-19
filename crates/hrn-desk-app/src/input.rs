@@ -80,6 +80,11 @@ pub struct TextInput {
     smooth: crate::scroll::SmoothScroll,
     /// Height of the wrapped content as last laid out.
     content_height: Rc<Cell<f32>>,
+    /// Guards against stuck `shift` modifiers on Linux Wayland/Niri (e.g. after `Alt+Shift` /
+    /// `Ctrl+Shift` layout toggles or `wl_keyboard::Leave` focus loss).
+    shift_stuck: bool,
+    prev_shift: bool,
+    activation_sub: Option<gpui::Subscription>,
 }
 
 struct Snapshot {
@@ -184,6 +189,9 @@ impl TextInput {
             scroll: ScrollHandle::new(),
             smooth: crate::scroll::SmoothScroll::panel(),
             content_height: Rc::new(Cell::new(LINE_H)),
+            shift_stuck: false,
+            prev_shift: false,
+            activation_sub: None,
         }
     }
 
@@ -336,19 +344,60 @@ impl TextInput {
         }
     }
 
-    fn on_key_down(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn on_modifiers_changed(
+        &mut self,
+        event: &gpui::ModifiersChangedEvent,
+        _: &mut Window,
+        _: &mut Context<Self>,
+    ) {
+        let m = event.modifiers;
+        if !m.shift {
+            self.shift_stuck = false;
+            self.prev_shift = false;
+        } else if m.alt || m.control {
+            // Layout-switch chords (Alt+Shift / Ctrl+Shift) can leave Shift latched in XKB/Wayland.
+            self.shift_stuck = true;
+            self.prev_shift = true;
+        } else {
+            // Only a fresh standalone false -> true transition clears a stuck Shift latch;
+            // releasing Alt/Ctrl while Shift remains held/latched keeps the guard armed.
+            if !self.prev_shift {
+                self.shift_stuck = false;
+            }
+            self.prev_shift = true;
+        }
+    }
+
+    fn on_key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if self.marked.is_some() {
             return;
         }
         let ks = &event.keystroke;
         self.smooth.cancel();
         let m = ks.modifiers;
+        if !m.shift {
+            self.shift_stuck = false;
+            self.prev_shift = false;
+        } else if !m.control
+            && !m.alt
+            && !m.platform
+            && !window.capslock().on
+            && ks
+                .key_char
+                .as_deref()
+                .is_some_and(|s| s.chars().any(char::is_lowercase))
+        {
+            // Physically impossible unless Shift is stuck/latched in the compositor or backend.
+            self.shift_stuck = true;
+            self.prev_shift = true;
+        }
         let accel = m.control || (cfg!(target_os = "macos") && m.platform);
         let word = m.control || (cfg!(target_os = "macos") && m.alt);
         let has_selection = self.caret != self.anchor;
+        let effective_shift = m.shift && !self.shift_stuck && !m.control && !m.alt;
         let mut handled = true;
         match ks.key.as_str() {
-            "enter" if m.shift && self.multiline => self.insert("\n", cx),
+            "enter" if effective_shift && self.multiline => self.insert("\n", cx),
             "enter" => cx.emit(InputEvent::Submit {
                 to_parent: m.control,
                 steer: m.alt,
@@ -427,6 +476,15 @@ impl TextInput {
 
 impl Render for TextInput {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.activation_sub.is_none() {
+            self.activation_sub = Some(cx.observe_window_activation(window, |this, window, _| {
+                if !window.is_window_active() {
+                    // GPUI's Wayland backend does not clear modifier state on wl_keyboard::Leave.
+                    this.shift_stuck = true;
+                    this.prev_shift = false;
+                }
+            }));
+        }
         if self.multiline
             && crate::scroll::apply_to_scroll_handle(
                 &mut self.smooth,
@@ -501,6 +559,7 @@ impl Render for TextInput {
                 "PaletteInput"
             })
             .track_focus(&self.focus)
+            .on_modifiers_changed(cx.listener(Self::on_modifiers_changed))
             .on_key_down(cx.listener(Self::on_key_down))
             .on_mouse_down(
                 MouseButton::Left,
@@ -696,10 +755,19 @@ impl gpui::EntityInputHandler for TextInput {
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.marked = None;
+        let was_marked = self.marked.take().is_some();
+        if !was_marked
+            && (self.prev_shift || window.modifiers().shift)
+            && !window.capslock().on
+            && text.chars().any(char::is_lowercase)
+        {
+            // Physically impossible unless Shift is stuck/latched in the compositor or backend.
+            self.shift_stuck = true;
+            self.prev_shift = true;
+        }
         let text: String = text
             .chars()
             .filter(|c| !c.is_control() || (*c == '\n' && self.multiline))
@@ -962,6 +1030,95 @@ mod tests {
         assert_eq!(state(&input, cx).0, "a beta ");
         cx.simulate_keystrokes("ctrl-right shift-end backspace");
         assert_eq!(state(&input, cx).0, "a beta");
+    }
+
+    #[gpui::test]
+    fn enter_submits_when_shift_stuck_from_layout_chord_or_lowercase_typing(
+        cx: &mut TestAppContext,
+    ) {
+        let (input, cx) = composer(cx);
+        let submits = std::rc::Rc::new(std::cell::Cell::new(0usize));
+        let sink = submits.clone();
+        cx.update(|_, app| {
+            app.subscribe(&input, move |_, event: &InputEvent, _| {
+                if matches!(event, InputEvent::Submit { .. }) {
+                    sink.set(sink.get() + 1);
+                }
+            })
+            .detach();
+        });
+
+        // Genuine Shift+Enter inserts a newline.
+        cx.simulate_input("a");
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(state(&input, cx).0, "a\n");
+        assert_eq!(submits.get(), 0);
+
+        // Alt+Shift chord releasing Alt first while Shift stays latched: Enter must submit.
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            alt: true,
+            shift: true,
+            ..gpui::Modifiers::none()
+        });
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            shift: true,
+            ..gpui::Modifiers::none()
+        });
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("shift-enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert_eq!(submits.get(), 1, "stuck Shift after Alt+Shift must submit");
+        assert_eq!(state(&input, cx).0, "a\n");
+
+        // Releasing Shift clears the guard so a subsequent genuine Shift+Enter works again.
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        cx.simulate_keystrokes("shift-enter");
+        assert_eq!(state(&input, cx).0, "a\n\n");
+        assert_eq!(submits.get(), 1);
+
+        // Typing lowercase text while Shift is reported down (and CapsLock off) implies stuck Shift.
+        cx.simulate_modifiers_change(gpui::Modifiers {
+            shift: true,
+            ..gpui::Modifiers::none()
+        });
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke {
+                modifiers: gpui::Modifiers {
+                    shift: true,
+                    ..gpui::Modifiers::none()
+                },
+                key: "п".to_owned(),
+                key_char: Some("п".to_owned()),
+            },
+            is_held: false,
+            prefer_character_input: true,
+        });
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("shift-enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert_eq!(
+            submits.get(),
+            2,
+            "stuck Shift detected via lowercase input must submit"
+        );
+        assert_eq!(state(&input, cx).0, "a\n\n");
+
+        // Ctrl+Shift+Enter submits to parent rather than inserting a newline.
+        cx.simulate_modifiers_change(gpui::Modifiers::none());
+        cx.simulate_event(KeyDownEvent {
+            keystroke: gpui::Keystroke::parse("ctrl-shift-enter").unwrap(),
+            is_held: false,
+            prefer_character_input: false,
+        });
+        assert_eq!(
+            submits.get(),
+            3,
+            "Ctrl+Shift+Enter must submit, not newline"
+        );
     }
 }
 
