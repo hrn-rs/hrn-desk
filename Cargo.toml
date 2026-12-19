@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/hrn-desk-core", "crates/hrn-desk-term", "crates/hrn-desk-app"]
 
 [workspace.package]
-version = "0.1.8"
+version = "0.1.9"
 edition = "2024"
 license = "MIT"
 rust-version = "1.97"
