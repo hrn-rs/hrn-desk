@@ -10,6 +10,7 @@ mod feed;
 mod icons;
 mod input;
 mod markdown;
+mod notice;
 mod palette;
 mod relay;
 mod remote;

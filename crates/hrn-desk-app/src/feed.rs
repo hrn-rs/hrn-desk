@@ -26,9 +26,13 @@ use hrn_desk_core::{Turn, TurnState};
 use crate::desk::Desk;
 use crate::diff::{self, LineKind};
 use crate::markdown;
+use crate::notice::{
+    EventUpdate, NoticeKind, NoticeTone, SystemNotice, is_system_notice, parse_system_notice,
+};
 use crate::select::{SegKey, Segment, copy_button_lazy};
 use crate::theme::{
     STAGE_MAX_WIDTH, W1, W2, W3, W4, W5, accent, code_bg, fail, ink, mono, mono_family, ok, tone,
+    warn, warn_ink,
 };
 
 /// Which feed rows count as jump stops.
@@ -77,7 +81,7 @@ pub fn message_stops(rows: &[RowKey], turns: &[Arc<Turn>], filter: JumpFilter) -
                     return None;
                 }
                 let text = turn.user_text.trim();
-                let has_user_msg = (!text.is_empty() && system_prompt(text).is_none())
+                let has_user_msg = (!text.is_empty() && !is_system_notice(text))
                     || !turn.images.is_empty()
                     || !turn.files.is_empty();
                 has_user_msg.then_some(ix)
@@ -323,7 +327,7 @@ pub(crate) fn feed_message_stops(
                 }
                 let turn = turns.get(row.turn)?;
                 let text = turn.user_text.trim();
-                let has_user_msg = (!text.is_empty() && system_prompt(text).is_none())
+                let has_user_msg = (!text.is_empty() && !is_system_notice(text))
                     || !turn.images.is_empty()
                     || !turn.files.is_empty();
                 has_user_msg.then_some(ix)
@@ -941,11 +945,18 @@ impl Desk {
                 prompt_open.hash(&mut h);
                 h.finish()
             };
+            let is_notice = is_system_notice(turn.user_text.trim());
             out.push(FeedRow {
                 turn: ti,
                 step: PROMPT,
                 kind: FeedRowKind::Prompt,
-                top_pad: if out.is_empty() { 16 } else { 34 },
+                top_pad: if out.is_empty() {
+                    16
+                } else if is_notice {
+                    12
+                } else {
+                    34
+                },
                 version: prompt_ver,
             });
 
@@ -2086,48 +2097,9 @@ impl Desk {
                 .child(div().flex_1().h(px(1.)).bg(tone(0.06)));
         }
 
-        if let Some((kind, glyph, summary, rest)) = system_prompt(text) {
+        if let Some(notice) = parse_system_notice(text) {
             let open = self.is_open(key, false);
-            return div().child(
-                hit(format!("notify-{ti}"))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .cursor_pointer()
-                    .on_click(self.toggler(key, cx))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(10.))
-                            .h(px(26.))
-                            .px(px(10.))
-                            .rounded(px(8.))
-                            .hover(|d| d.bg(tone(0.035)))
-                            .child(icon(glyph, 11., W4))
-                            .child(mono(11., W4).flex_shrink_0().child(kind))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w(px(0.))
-                                    .truncate()
-                                    .text_size(crate::theme::spx(12.5))
-                                    .text_color(ink(W3))
-                                    .child(summary),
-                            )
-                            .child(mono(10.5, W5).flex_shrink_0().child(when)),
-                    )
-                    .when(open, |d| {
-                        d.child(
-                            div()
-                                .ml(px(34.))
-                                .text_size(crate::theme::spx(12.5))
-                                .line_height(crate::theme::spx(19.))
-                                .text_color(ink(W3))
-                                .child(rest.trim().to_owned()),
-                        )
-                    }),
-            );
+            return self.system_notice_strip(ti, key, &notice, &when, open, cx);
         }
 
         let long =
@@ -3491,7 +3463,7 @@ impl Desk {
         };
         let mut out = Vec::new();
         let text = turn.user_text.trim();
-        if !text.is_empty() && system_prompt(text).is_none() {
+        if !text.is_empty() && !is_system_notice(text) {
             let long = text.len() > COLLAPSED_PROMPT_CHARS
                 || text.lines().count() > COLLAPSED_PROMPT_LINES;
             let open = self.is_open((ti, PROMPT, 0), false);
@@ -3556,26 +3528,252 @@ fn collapsed_prompt(text: &str) -> String {
     }
 }
 
-/// Prompts the harness injects for the agent: delegation notices and background task results.
-fn system_prompt(text: &str) -> Option<(&'static str, &'static str, String, &str)> {
-    if let Some(rest) = text.strip_prefix("[hrn-notify]") {
-        let line = rest.lines().nth(1).unwrap_or(rest).trim_start_matches("- ");
-        return Some(("notify", "\u{EA8F}", first_line(line, 200), rest));
+impl Desk {
+    /// Renders a daemon-injected wakeup notice (`[hrn-event ...]`, `[hrn-notify]`,
+    /// `<task-notification>`) as a compact, muted, full-width collapsible event strip —
+    /// no "You" header and no user bubble framing.
+    fn system_notice_strip(
+        &self,
+        ti: usize,
+        key: Key,
+        notice: &SystemNotice,
+        when: &str,
+        open: bool,
+        cx: &mut Context<Self>,
+    ) -> Div {
+        let overall_tone = notice.overall_tone();
+        let preview = notice.display_preview();
+        let count_label = notice.count_label();
+
+        let mut row = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .min_h(px(28.))
+            .px(px(10.))
+            .py(px(4.))
+            .rounded(px(8.))
+            .bg(tone(if open { 0.03 } else { 0.018 }))
+            .hover(|d| d.bg(tone(0.038)))
+            .child(notice_dot(overall_tone));
+
+        match notice.kind {
+            NoticeKind::RateLimit => {
+                if let Some((pill, p_tone)) = &notice.status_pill {
+                    row = row.child(notice_pill(pill.clone(), *p_tone));
+                }
+                row = row.child(
+                    div()
+                        .flex_1()
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(crate::theme::spx(12.))
+                        .text_color(ink(W3))
+                        .child(notice.display_title()),
+                );
+            }
+            NoticeKind::Event if notice.updates.len() == 2 => {
+                if let Some(count) = &count_label {
+                    row = row.child(mono(10.5, W4).flex_shrink_0().child(count.clone()));
+                }
+                let mut pairs = div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .flex_1()
+                    .min_w(px(0.))
+                    .overflow_hidden();
+                for (i, u) in notice.updates.iter().enumerate() {
+                    if i > 0 {
+                        pairs = pairs.child(mono(10.5, W5).flex_shrink_0().child("\u{00B7}"));
+                    }
+                    pairs = pairs.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.))
+                            .min_w(px(0.))
+                            .child(
+                                div()
+                                    .min_w(px(0.))
+                                    .truncate()
+                                    .text_size(crate::theme::spx(12.))
+                                    .text_color(ink(W3))
+                                    .child(u.display_title()),
+                            )
+                            .when_some(u.status_pill(), |d, (pill, p_tone)| {
+                                d.child(notice_pill(pill, p_tone))
+                            }),
+                    );
+                }
+                row = row.child(pairs);
+            }
+            _ => {
+                if let Some(count) = &count_label
+                    && notice.is_multi()
+                {
+                    row = row.child(mono(10.5, W4).flex_shrink_0().child(count.clone()));
+                }
+                row = row.child(
+                    div()
+                        .when(preview.is_none(), |d| d.flex_1())
+                        .min_w(px(0.))
+                        .truncate()
+                        .text_size(crate::theme::spx(12.))
+                        .text_color(ink(W3))
+                        .child(notice.display_title()),
+                );
+                if let Some((pill, p_tone)) = &notice.status_pill {
+                    row = row.child(notice_pill(pill.clone(), *p_tone));
+                }
+                if let Some(prev) = preview {
+                    row = row.child(
+                        div()
+                            .flex_1()
+                            .min_w(px(0.))
+                            .truncate()
+                            .text_size(crate::theme::spx(11.5))
+                            .text_color(ink(W4))
+                            .child(prev),
+                    );
+                }
+            }
+        }
+
+        if !when.is_empty() {
+            row = row.child(mono(10.5, W5).flex_shrink_0().child(when.to_owned()));
+        }
+        row = row.child(icon(if open { "\u{E70E}" } else { "\u{E70D}" }, 8., W5));
+
+        div().child(
+            hit(format!("notify-{ti}"))
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .cursor_pointer()
+                .on_click(self.toggler(key, cx))
+                .child(row)
+                .when(open, |d| d.child(notice_expanded_detail(notice))),
+        )
     }
-    if text.starts_with("<task-notification>") {
-        let tag = |name: &str| {
-            let open = format!("<{name}>");
-            let close = format!("</{name}>");
-            text.split_once(&open)
-                .and_then(|(_, r)| r.split_once(&close))
-                .map(|(v, _)| v.trim().to_owned())
-        };
-        let summary = tag("summary")
-            .or_else(|| tag("status"))
-            .unwrap_or_else(|| "background task".into());
-        return Some(("task", "\u{E9F5}", first_line(&summary, 200), text));
+}
+
+fn notice_dot_color(tone_kind: NoticeTone) -> Hsla {
+    match tone_kind {
+        NoticeTone::Ok => ok(0.75),
+        NoticeTone::Warn => warn(0.82),
+        NoticeTone::Error => fail(0.85),
+        NoticeTone::Neutral => tone(0.34),
     }
-    None
+}
+
+fn notice_dot(tone_kind: NoticeTone) -> Div {
+    div()
+        .size(px(6.))
+        .rounded_full()
+        .bg(notice_dot_color(tone_kind))
+        .flex_shrink_0()
+}
+
+fn notice_pill(label: String, tone_kind: NoticeTone) -> Div {
+    let (bg, border, fg) = match tone_kind {
+        NoticeTone::Ok => (ok(0.10), ok(0.22), ok(0.92)),
+        NoticeTone::Warn => (warn(0.10), warn(0.24), warn_ink()),
+        NoticeTone::Error => (fail(0.12), fail(0.26), fail(0.95)),
+        NoticeTone::Neutral => (tone(0.045), tone(0.09), ink(W4)),
+    };
+    div()
+        .flex_shrink_0()
+        .font_family(mono_family())
+        .text_size(crate::theme::spx(10.))
+        .line_height(crate::theme::spx(14.))
+        .px(px(5.5))
+        .py(px(1.))
+        .rounded(px(4.5))
+        .bg(bg)
+        .border_1()
+        .border_color(border)
+        .text_color(fg)
+        .child(label)
+}
+
+fn notice_update_detail_row(u: &EventUpdate) -> Div {
+    let pill = u.status_pill();
+    let row_tone = pill.as_ref().map_or(NoticeTone::Neutral, |(_, t)| *t);
+    let meta = u.meta_line();
+    let preview = u.preview();
+    div()
+        .flex()
+        .items_center()
+        .gap(px(8.))
+        .min_h(px(20.))
+        .child(notice_dot(row_tone))
+        .child(
+            div()
+                .flex_shrink_0()
+                .text_size(crate::theme::spx(12.))
+                .text_color(ink(W2))
+                .child(u.display_title()),
+        )
+        .when_some(pill, |d, (label, p_tone)| {
+            d.child(notice_pill(label, p_tone))
+        })
+        .when_some(meta, |d, m| {
+            d.child(mono(10.5, W5).flex_shrink_0().child(m))
+        })
+        .when_some(preview, |d, p| {
+            d.child(
+                div()
+                    .flex_1()
+                    .min_w(px(0.))
+                    .truncate()
+                    .text_size(crate::theme::spx(11.5))
+                    .text_color(ink(W4))
+                    .child(p),
+            )
+        })
+}
+
+fn notice_expanded_detail(notice: &SystemNotice) -> Div {
+    let mut header_parts = vec![notice.tag_label()];
+    if notice.updates.len() == 1
+        && let Some(meta) = notice.updates[0].meta_line()
+    {
+        header_parts.push(meta);
+    } else if let Some(meta) = notice.header_meta.as_deref() {
+        header_parts.push(meta.to_owned());
+    }
+    let header_line = header_parts.join(" \u{00B7} ");
+    div()
+        .ml(px(12.))
+        .pl(px(12.))
+        .border_l_1()
+        .border_color(tone(0.08))
+        .flex()
+        .flex_col()
+        .gap(px(6.))
+        .child(mono(10.5, W4).child(header_line))
+        .when(notice.updates.len() > 1, |d| {
+            d.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .children(notice.updates.iter().map(notice_update_detail_row)),
+            )
+        })
+        .child(
+            div()
+                .px(px(10.))
+                .py(px(6.))
+                .rounded(px(6.))
+                .bg(code_bg())
+                .font_family(mono_family())
+                .text_size(crate::theme::spx(11.))
+                .line_height(crate::theme::spx(17.))
+                .text_color(ink(W4))
+                .child(notice.raw.clone()),
+        )
 }
 
 fn card() -> Div {
@@ -3943,5 +4141,114 @@ mod tests {
         // Cache returns identical Arc on repeat lookup.
         let again = cache.get((0, 0, 0), &tool);
         assert!(Arc::ptr_eq(&meta, &again));
+    }
+
+    #[test]
+    fn feed_stops_skip_hrn_events_and_keep_user_prose_mentions() {
+        use hrn_desk_core::store::{Step, row_keys};
+
+        let turns = vec![
+            Arc::new(Turn {
+                user_text: r#"Can you fix how [hrn-event #1 | 1 update] renders?"#.into(),
+                steps: vec![Step {
+                    items: vec![Item::Message {
+                        text: "Sure, updating the renderer.".into(),
+                        live: false,
+                    }],
+                    ..Step::default()
+                }],
+                ..Turn::default()
+            }),
+            Arc::new(Turn {
+                user_text: r#"[hrn-event #1 | 1 update] tab=t1 ws=desk driver=claude title="Build" state=done msg="green""#.into(),
+                steps: vec![Step {
+                    items: vec![Item::Message {
+                        text: "Build finished cleanly.".into(),
+                        live: false,
+                    }],
+                    ..Step::default()
+                }],
+                ..Turn::default()
+            }),
+            Arc::new(Turn {
+                user_text: "[hrn-event rate-limit] 3 events suppressed".into(),
+                steps: vec![],
+                ..Turn::default()
+            }),
+            Arc::new(Turn {
+                user_text: "[hrn-event #2 | 2 updates] tab=t1 title=\"A\" state=done; tab=t2 title=\"B\" state=error".into(),
+                steps: vec![],
+                ..Turn::default()
+            }),
+            Arc::new(Turn {
+                user_text: "\"[hrn-event #9 | 1 update]\" looks wrong".into(),
+                steps: vec![],
+                ..Turn::default()
+            }),
+        ];
+        let rows = row_keys(&turns);
+        // [0: user0, 1: reply0, 2: event#1(skip), 3: reply1, 4: rate-limit(skip), 5: event#2(skip), 6: user4]
+        assert_eq!(
+            message_stops(&rows, &turns, JumpFilter::AllMessages),
+            vec![0, 1, 3, 6]
+        );
+        assert_eq!(
+            message_stops(&rows, &turns, JumpFilter::AgentReplies),
+            vec![1, 3]
+        );
+
+        let feed_rows = vec![
+            FeedRow {
+                turn: 0,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: 16,
+                version: 1,
+            },
+            FeedRow {
+                turn: 1,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: 12,
+                version: 1,
+            },
+            FeedRow {
+                turn: 2,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: 12,
+                version: 1,
+            },
+            FeedRow {
+                turn: 3,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: 12,
+                version: 1,
+            },
+            FeedRow {
+                turn: 4,
+                step: PROMPT,
+                kind: FeedRowKind::Prompt,
+                top_pad: 34,
+                version: 1,
+            },
+        ];
+        assert_eq!(
+            feed_message_stops(&feed_rows, &turns, JumpFilter::AllMessages),
+            vec![0, 4]
+        );
+    }
+
+    #[test]
+    fn notice_dot_colors_distinguish_semantic_tones() {
+        let ok_c = notice_dot_color(NoticeTone::Ok);
+        let warn_c = notice_dot_color(NoticeTone::Warn);
+        let err_c = notice_dot_color(NoticeTone::Error);
+        let neutral_c = notice_dot_color(NoticeTone::Neutral);
+        assert_ne!(ok_c, warn_c);
+        assert_ne!(warn_c, err_c);
+        assert_ne!(ok_c, err_c);
+        assert_ne!(neutral_c, err_c);
     }
 }
