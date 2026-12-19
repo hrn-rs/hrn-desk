@@ -283,7 +283,12 @@ impl Desk {
                     .pl(px(18.))
                     .window_control_area(WindowControlArea::Drag)
                     .child(brand_mark())
-                    .child(div().text_size(crate::theme::spx(13.)).text_color(ink(W1)).child("hrn"))
+                    .child(
+                        div()
+                            .text_size(crate::theme::spx(13.))
+                            .text_color(ink(W1))
+                            .child("hrn"),
+                    )
                     .child(mono(11., W5).child("desk")),
             )
             .child(
@@ -682,7 +687,12 @@ impl RailPanel {
                 window.dispatch_action(Box::new(crate::desk::OpenSettings), cx);
             })
             .child(icon(GLYPH_SETTINGS, 13.))
-            .child(div().flex_1().text_size(crate::theme::spx(12.5)).child("Settings"))
+            .child(
+                div()
+                    .flex_1()
+                    .text_size(crate::theme::spx(12.5))
+                    .child("Settings"),
+            )
             .child(mono(11., W5).child("Ctrl+,"))
     }
 
@@ -1490,7 +1500,9 @@ impl Desk {
                                     .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
                                         desk.pick_attachments(cx);
                                     }))
-                                    .child(crate::icons::glyph("\u{E723}", 12.).text_color(ink(W3))),
+                                    .child(
+                                        crate::icons::glyph("\u{E723}", 12.).text_color(ink(W3)),
+                                    ),
                             )
                             .child(action),
                     ),
@@ -1780,13 +1792,20 @@ impl Render for Desk {
                     },
                     |d, err_full| {
                         d.child(
-                            crate::settings::button("stage-copy-conn-err", "Copy error", false, true)
-                                .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
+                            crate::settings::button(
+                                "stage-copy-conn-err",
+                                "Copy error",
+                                false,
+                                true,
+                            )
+                            .on_click(cx.listener(
+                                move |desk, _: &ClickEvent, _, cx| {
                                     cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                         err_full.clone(),
                                     ));
                                     desk.show_toast("Copied error".into(), cx);
-                                })),
+                                },
+                            )),
                         )
                     },
                 )

@@ -157,12 +157,14 @@ pub fn edit_args(id: &str) -> Vec<String> {
 
 /// Parse the JSON array printed by `hrn relay drafts --json`.
 pub fn parse_drafts_json(raw: &str) -> Result<Vec<RelayDraft>, RelayError> {
-    serde_json::from_str(raw.trim()).map_err(|e| RelayError::Decode(format!("invalid drafts JSON: {e}")))
+    serde_json::from_str(raw.trim())
+        .map_err(|e| RelayError::Decode(format!("invalid drafts JSON: {e}")))
 }
 
 /// Parse a single draft JSON object printed by `hrn relay approve|edit|reject --json`.
 pub fn parse_draft_json(raw: &str) -> Result<RelayDraft, RelayError> {
-    serde_json::from_str(raw.trim()).map_err(|e| RelayError::Decode(format!("invalid draft JSON: {e}")))
+    serde_json::from_str(raw.trim())
+        .map_err(|e| RelayError::Decode(format!("invalid draft JSON: {e}")))
 }
 
 /// Produce a compact single-line preview safe to truncate on UTF-8 char boundaries.
@@ -175,7 +177,10 @@ pub fn preview_text(answer: &str, max_chars: usize) -> String {
     if collapsed.chars().count() <= max_chars {
         return collapsed;
     }
-    let cut: String = collapsed.chars().take(max_chars.saturating_sub(1)).collect();
+    let cut: String = collapsed
+        .chars()
+        .take(max_chars.saturating_sub(1))
+        .collect();
     format!("{cut}\u{2026}")
 }
 
@@ -271,9 +276,9 @@ impl RelayClient {
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| RelayError::MissingBinary(format!("spawn `{}`: {e}", self.binary.display())))?;
+        let mut child = cmd.spawn().map_err(|e| {
+            RelayError::MissingBinary(format!("spawn `{}`: {e}", self.binary.display()))
+        })?;
         if let Some(body) = stdin_body
             && let Some(mut stdin) = child.stdin.take()
         {
@@ -427,7 +432,8 @@ impl RelayInboxState {
         match scenario {
             "empty" => {}
             "error" => {
-                state.error = Some("exit 1: relay config not found at ~/.harness/relay.toml".to_owned());
+                state.error =
+                    Some("exit 1: relay config not found at ~/.harness/relay.toml".to_owned());
             }
             "unsupported" => {
                 state.unsupported = true;
@@ -512,7 +518,10 @@ mod tests {
     #[test]
     fn cli_args_match_hrn_relay_contract() {
         assert_eq!(drafts_args(false), vec!["relay", "drafts", "--json"]);
-        assert_eq!(drafts_args(true), vec!["relay", "drafts", "--all", "--json"]);
+        assert_eq!(
+            drafts_args(true),
+            vec!["relay", "drafts", "--all", "--json"]
+        );
         assert_eq!(
             approve_args("drf_1"),
             vec!["relay", "approve", "drf_1", "--json"]

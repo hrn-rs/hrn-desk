@@ -1146,7 +1146,12 @@ impl Desk {
                         .flex()
                         .flex_col()
                         .gap(px(4.))
-                        .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(os))
+                        .child(
+                            div()
+                                .text_size(crate::theme::spx(11.5))
+                                .text_color(ink(W4))
+                                .child(os),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -1182,9 +1187,12 @@ impl Desk {
                 };
                 panel
                     .child(
-                        div().text_size(crate::theme::spx(12.5)).text_color(ink(W2)).child(
-                            "hrn is not installed. Run one of these, then start the daemon:",
-                        ),
+                        div()
+                            .text_size(crate::theme::spx(12.5))
+                            .text_color(ink(W2))
+                            .child(
+                                "hrn is not installed. Run one of these, then start the daemon:",
+                            ),
                     )
                     .child(line("Windows", INSTALL_WINDOWS, cx))
                     .child(line("Linux / macOS", INSTALL_UNIX, cx))
@@ -1207,12 +1215,14 @@ impl Desk {
                                     false,
                                     true,
                                 )
-                                .on_click(cx.listener(move |desk, _: &ClickEvent, _, cx| {
-                                    cx.write_to_clipboard(ClipboardItem::new_string(
-                                        copy_text.clone(),
-                                    ));
-                                    desk.show_toast("Copied error".into(), cx);
-                                })),
+                                .on_click(cx.listener(
+                                    move |desk, _: &ClickEvent, _, cx| {
+                                        cx.write_to_clipboard(ClipboardItem::new_string(
+                                            copy_text.clone(),
+                                        ));
+                                        desk.show_toast("Copied error".into(), cx);
+                                    },
+                                )),
                             ),
                     )
                     .child(error_line(err_text))
@@ -1422,11 +1432,17 @@ fn value_label(text: String) -> Div {
 }
 
 pub(crate) fn note(text: &'static str) -> Div {
-    div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text)
+    div()
+        .text_size(crate::theme::spx(12.))
+        .text_color(ink(W3))
+        .child(text)
 }
 
 pub(crate) fn error_line(text: String) -> Div {
-    div().text_size(crate::theme::spx(12.)).text_color(fail(0.95)).child(text)
+    div()
+        .text_size(crate::theme::spx(12.))
+        .text_color(fail(0.95))
+        .child(text)
 }
 
 pub(crate) fn button(

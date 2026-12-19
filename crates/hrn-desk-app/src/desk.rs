@@ -543,12 +543,7 @@ impl Desk {
         self.blur
     }
 
-    pub(crate) fn set_glass(
-        &mut self,
-        enabled: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
+    pub(crate) fn set_glass(&mut self, enabled: bool, window: &mut Window, cx: &mut Context<Self>) {
         self.blur = enabled;
         self.prefs.glass = enabled;
         window.set_background_appearance(if enabled {
@@ -3119,7 +3114,10 @@ mod tests {
             d.sel.borrow_mut().selection = None;
         });
         cx.simulate_keystrokes("ctrl-c");
-        let copied = cx.read_from_clipboard().and_then(|c| c.text()).unwrap_or_default();
+        let copied = cx
+            .read_from_clipboard()
+            .and_then(|c| c.text())
+            .unwrap_or_default();
         assert!(
             copied.contains("missing [roles] table with a `default` model alias"),
             "unexpected clipboard text: {copied}"
@@ -3127,7 +3125,8 @@ mod tests {
 
         // When composer is focused with text, Ctrl+C copies composer text instead of the error.
         desk.update(cx, |d, cx| {
-            d.composer.update(cx, |inp, cx| inp.set_text("hello composer", cx));
+            d.composer
+                .update(cx, |inp, cx| inp.set_text("hello composer", cx));
         });
         cx.update(|window, cx| {
             let fh = desk.read(cx).composer.read(cx).focus_handle(cx);
@@ -3385,7 +3384,10 @@ mod tests {
             d.submit_composer(false, false, cx);
             let turn = d.turns.last().unwrap();
             assert_eq!(turn.user_text, "summarize both");
-            assert_eq!((turn.files.len(), turn.images.len(), turn.attachments), (1, 1, 2));
+            assert_eq!(
+                (turn.files.len(), turn.images.len(), turn.attachments),
+                (1, 1, 2)
+            );
         });
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -8,19 +8,15 @@ use std::time::Duration;
 
 use gpui::prelude::*;
 use gpui::{
-    AnyElement, ClickEvent, Context, Div, Entity, Focusable, FontWeight, MouseButton,
-    SharedString, Subscription, Window, div, px,
+    AnyElement, ClickEvent, Context, Div, Entity, Focusable, FontWeight, MouseButton, SharedString,
+    Subscription, Window, div, px,
 };
-use hrn_desk_core::relay::{
-    RelayClient, RelayDraft, RelayError, RelayInboxState, preview_text,
-};
+use hrn_desk_core::relay::{RelayClient, RelayDraft, RelayError, RelayInboxState, preview_text};
 use hrn_desk_core::remote::ago;
 
 use crate::desk::{Backend, Desk, now_ms};
 use crate::input::{InputEvent, TextInput};
-use crate::theme::{
-    TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, fail, glass, ink, mono, on_accent, tone,
-};
+use crate::theme::{TITLEBAR_HEIGHT, W1, W2, W3, W4, W5, fail, glass, ink, mono, on_accent, tone};
 use crate::widgets::tip;
 
 const FIRST_LOOK: Duration = Duration::from_secs(3);
@@ -48,7 +44,10 @@ async fn off_thread<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -
 }
 
 /// Resolve the `hrn` executable from an optional cached path or `PATH`.
-fn resolve_hrn_path(cached: Option<PathBuf>, path_env: Option<&std::ffi::OsStr>) -> Option<PathBuf> {
+fn resolve_hrn_path(
+    cached: Option<PathBuf>,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
     if let Some(p) = cached.filter(|p| p.is_file()) {
         return Some(p);
     }
@@ -64,7 +63,10 @@ fn format_route_line(draft: &RelayDraft, tab_title: Option<&str>) -> String {
         Some(title) => format!("{title} ({})", draft.target_tab),
         None => draft.target_tab.clone(),
     };
-    format!("{} \u{00B7} {} \u{2192} {}", draft.source_id, draft.thread_id, tab_label)
+    format!(
+        "{} \u{00B7} {} \u{2192} {}",
+        draft.source_id, draft.thread_id, tab_label
+    )
 }
 
 fn format_meta_line(draft: &RelayDraft, now: u64) -> String {
@@ -236,11 +238,7 @@ impl Desk {
             let _ = this.update(cx, |desk, cx| {
                 match res {
                     Ok(draft) => {
-                        let msg = format!(
-                            "approved {} \u{2192} {}",
-                            draft.id,
-                            draft.thread_id
-                        );
+                        let msg = format!("approved {} \u{2192} {}", draft.id, draft.thread_id);
                         desk.relay.state.apply_action_ok(draft);
                         desk.show_toast(msg, cx);
                     }
@@ -423,7 +421,11 @@ impl Desk {
         let dot = if pending > 0 {
             div().size(px(6.)).rounded_full().bg(tone(0.88))
         } else if has_error {
-            div().size(px(6.)).rounded_full().border_1().border_color(fail(0.85))
+            div()
+                .size(px(6.))
+                .rounded_full()
+                .border_1()
+                .border_color(fail(0.85))
         } else {
             div().size(px(5.)).rounded_full().bg(tone(0.24))
         };
@@ -505,7 +507,11 @@ impl Desk {
                             .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
                                 desk.refresh_relay(cx);
                             }))
-                            .child(if st.loading { "Refreshing\u{2026}" } else { "Refresh" }),
+                            .child(if st.loading {
+                                "Refreshing\u{2026}"
+                            } else {
+                                "Refresh"
+                            }),
                     )
                     .child(
                         mono(11., W4)
@@ -567,21 +573,12 @@ impl Desk {
                 .max_h(px(POPOVER_MAX_HEIGHT - 56.))
                 .overflow_y_scroll();
             for draft in &st.drafts {
-                let tab_title = self
-                    .store
-                    .tab(&draft.target_tab)
-                    .map(|t| t.title.as_str());
+                let tab_title = self.store.tab(&draft.target_tab).map(|t| t.title.as_str());
                 let is_busy = st.busy_draft.as_deref() == Some(draft.id.as_str());
                 let is_editing = st.editing_draft.as_deref() == Some(draft.id.as_str());
-                list = list.child(self.relay_draft_row(
-                    draft,
-                    tab_title,
-                    now,
-                    is_busy,
-                    is_editing,
-                    read_only,
-                    cx,
-                ));
+                list = list.child(
+                    self.relay_draft_row(draft, tab_title, now, is_busy, is_editing, read_only, cx),
+                );
             }
             list.into_any_element()
         };
@@ -691,7 +688,11 @@ impl Desk {
                                     desk.approve_relay_draft(approve_id.clone(), cx);
                                 }))
                         })
-                        .child(if is_busy { "Working\u{2026}" } else { "Approve" }),
+                        .child(if is_busy {
+                            "Working\u{2026}"
+                        } else {
+                            "Approve"
+                        }),
                 )
                 .child(
                     mono(10.5, if disabled { W5 } else { W3 })

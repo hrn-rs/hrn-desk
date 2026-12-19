@@ -1583,10 +1583,12 @@ fn device_row(d: &DeviceInfo, now: u64, read_only: bool, cx: &mut Context<Desk>)
                         }),
                 )
                 .child(mono(11., W4).child(format!("{seen}{place}")))
-                .children(
-                    device_note(d)
-                        .map(|text| div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(text)),
-                ),
+                .children(device_note(d).map(|text| {
+                    div()
+                        .text_size(crate::theme::spx(11.5))
+                        .text_color(ink(W4))
+                        .child(text)
+                })),
         )
         .child(
             button(
@@ -1676,7 +1678,12 @@ fn relay_state(relay: &hrn_desk_core::remote::RelayStatusDto) -> Div {
         .items_center()
         .gap(px(6.))
         .child(div().size(px(6.)).rounded_full().bg(color))
-        .child(div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text))
+        .child(
+            div()
+                .text_size(crate::theme::spx(12.))
+                .text_color(ink(W3))
+                .child(text),
+        )
 }
 
 fn warning_box(text: &'static str) -> Div {
@@ -1690,7 +1697,12 @@ fn warning_box(text: &'static str) -> Div {
         .bg(warn(0.08))
         .border_1()
         .border_color(warn(0.3))
-        .child(div().text_size(crate::theme::spx(12.)).text_color(warn_ink()).child(text))
+        .child(
+            div()
+                .text_size(crate::theme::spx(12.))
+                .text_color(warn_ink())
+                .child(text),
+        )
 }
 
 fn outcome_box(outcome: &Outcome) -> Div {
@@ -1708,7 +1720,10 @@ fn outcome_box(outcome: &Outcome) -> Div {
 }
 
 fn step_text(text: &'static str) -> Div {
-    div().text_size(crate::theme::spx(12.)).text_color(ink(W3)).child(text)
+    div()
+        .text_size(crate::theme::spx(12.))
+        .text_color(ink(W3))
+        .child(text)
 }
 
 fn command_line(id: &'static str, text: &'static str, cx: &mut Context<Desk>) -> Div {

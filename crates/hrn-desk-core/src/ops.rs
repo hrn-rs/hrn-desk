@@ -218,14 +218,13 @@ pub fn interrupt_op(tab: &TabDto, caps: &DaemonCaps) -> Option<MuxOp> {
     }
     tab.has_pty().then(|| MuxOp::PaneInput {
         pane_id: tab.pane_id.clone(),
-        bytes: vec![if matches!(
-            tab.driver,
-            AgentDriverKind::Hrn | AgentDriverKind::Agy
-        ) {
-            0x1b
-        } else {
-            0x03
-        }],
+        bytes: vec![
+            if matches!(tab.driver, AgentDriverKind::Hrn | AgentDriverKind::Agy) {
+                0x1b
+            } else {
+                0x03
+            },
+        ],
     })
 }
 

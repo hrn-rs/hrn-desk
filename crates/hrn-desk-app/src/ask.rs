@@ -305,14 +305,17 @@ impl Desk {
         match &draft.form {
             None => {
                 body = body.child(
-                    div().text_size(crate::theme::spx(13.)).text_color(ink(W2)).child(
-                        if question.is_empty() {
-                            "The agent asked a question."
-                        } else {
-                            question
-                        }
-                        .to_owned(),
-                    ),
+                    div()
+                        .text_size(crate::theme::spx(13.))
+                        .text_color(ink(W2))
+                        .child(
+                            if question.is_empty() {
+                                "The agent asked a question."
+                            } else {
+                                question
+                            }
+                            .to_owned(),
+                        ),
                 );
             }
             Some(form) => {

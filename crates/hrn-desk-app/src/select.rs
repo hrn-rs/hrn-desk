@@ -676,11 +676,11 @@ pub fn copy_button_lazy(
             if copied { "\u{E73E}" } else { "\u{E8C8}" },
             11.,
         ))
-        .child(
-            div()
-                .text_size(crate::theme::spx(11.))
-                .child(if copied { "Copied" } else { "Copy" }),
-        )
+        .child(div().text_size(crate::theme::spx(11.)).child(if copied {
+            "Copied"
+        } else {
+            "Copy"
+        }))
 }
 
 #[cfg(test)]

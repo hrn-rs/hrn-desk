@@ -1801,7 +1801,11 @@ impl Desk {
                     .px(px(14.))
                     .when(is_first, |d| d.pt(px(2.)))
                     .when(is_last, |d| d.pb(px(6.)))
-                    .child(mono(11.5, W2).line_height(crate::theme::spx(18.)).child(text));
+                    .child(
+                        mono(11.5, W2)
+                            .line_height(crate::theme::spx(18.))
+                            .child(text),
+                    );
                 wrap_tool_chunk(body, nested)
             }
             FeedRowKind::ToolOutputChunk {
@@ -3248,7 +3252,12 @@ impl Desk {
             .cursor_pointer()
             .hover(|d| d.bg(tone(0.03)))
             .on_click(self.toggler(key, cx))
-            .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(label))
+            .child(
+                div()
+                    .text_size(crate::theme::spx(11.5))
+                    .text_color(ink(W4))
+                    .child(label),
+            )
     }
 
     #[allow(clippy::too_many_arguments)]

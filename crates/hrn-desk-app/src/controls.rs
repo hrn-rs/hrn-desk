@@ -1098,7 +1098,12 @@ impl Desk {
                             },
                             cx,
                         ))
-                        .child(div().text_size(crate::theme::spx(11.5)).text_color(ink(W4)).child(hint)),
+                        .child(
+                            div()
+                                .text_size(crate::theme::spx(11.5))
+                                .text_color(ink(W4))
+                                .child(hint),
+                        ),
                 )
             })
     }
@@ -1340,7 +1345,12 @@ impl Desk {
                             |d| d.child(self.advanced_block(modal, cx)),
                         )
                         .when_some(modal.error.clone(), |d, err| {
-                            d.child(div().text_size(crate::theme::spx(12.)).text_color(fail(0.95)).child(err))
+                            d.child(
+                                div()
+                                    .text_size(crate::theme::spx(12.))
+                                    .text_color(fail(0.95))
+                                    .child(err),
+                            )
                         })
                         .child(
                             div()

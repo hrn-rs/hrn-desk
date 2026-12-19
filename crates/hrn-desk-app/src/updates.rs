@@ -704,7 +704,12 @@ fn panel(title: String) -> Div {
         .flex()
         .flex_col()
         .gap(px(8.))
-        .child(div().text_size(crate::theme::spx(13.)).text_color(ink(W2)).child(title))
+        .child(
+            div()
+                .text_size(crate::theme::spx(13.))
+                .text_color(ink(W2))
+                .child(title),
+        )
 }
 
 fn release_button(id: &'static str, url: SharedString, cx: &mut Context<Desk>) -> impl IntoElement {

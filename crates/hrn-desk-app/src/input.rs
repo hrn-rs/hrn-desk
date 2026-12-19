@@ -779,7 +779,10 @@ mod tests {
 
     impl Render for Host {
         fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-            div().w(px(240.)).text_size(crate::theme::spx(14.)).child(self.0.clone())
+            div()
+                .w(px(240.))
+                .text_size(crate::theme::spx(14.))
+                .child(self.0.clone())
         }
     }
 
