@@ -614,6 +614,7 @@ impl Desk {
                 }
                 InputEvent::Cancel => window.focus(&desk.focus, cx),
                 InputEvent::PasteImage(image) => desk.paste_image(image, cx),
+                InputEvent::PastePaths(paths) => desk.drop_paths(paths, cx),
                 _ => {}
             },
         );
@@ -1945,9 +1946,9 @@ impl Desk {
     // ---- actions against the daemon ----
 
     pub(crate) fn submit_composer(&mut self, to_parent: bool, steer: bool, cx: &mut Context<Self>) {
-        let text = self.composer.read(cx).text().trim().to_owned();
-        let with_images = !self.attach.items.is_empty();
-        if text.is_empty() && !with_images {
+        let mut text = self.composer.read(cx).text().trim().to_owned();
+        let has_attachments = !self.attach.items.is_empty();
+        if text.is_empty() && !has_attachments {
             return;
         }
         let Some(tab) = self.selected_tab().cloned() else {
@@ -1976,25 +1977,31 @@ impl Desk {
             return;
         }
         let notify = to_parent.then(|| tab.id.clone());
-        if with_images {
-            if !self.attach_supported() {
-                self.show_toast(
-                    "this hrn daemon cannot take images: update hrn to attach them".into(),
-                    cx,
-                );
+        if has_attachments {
+            let has_images = self.attach.items.iter().any(|a| a.is_image());
+            if has_images {
+                if !self.attach_supported() {
+                    self.show_toast(
+                        "this hrn daemon cannot take images: update hrn to attach them".into(),
+                        cx,
+                    );
+                    return;
+                }
+                let items = self.attach.take();
+                self.send_with_attachments(&target, text, notify, steer, items);
+                self.composer.update(cx, |input, cx| input.set_text("", cx));
+                self.sync_list();
+                cx.notify();
                 return;
             }
             let items = self.attach.take();
-            self.send_with_attachments(&target, text, notify, steer, items);
-            self.composer.update(cx, |input, cx| input.set_text("", cx));
-            self.sync_list();
-            cx.notify();
-            return;
+            crate::attach::append_file_markers(&mut text, &items);
         }
         if daemon_queues(&target, &self.store.caps) {
             self.send_to_daemon_queue(&target, text, notify, steer);
             self.composer.update(cx, |input, cx| input.set_text("", cx));
             self.pump_queue(cx);
+            self.sync_list();
             cx.notify();
             return;
         }
@@ -2623,7 +2630,7 @@ impl Desk {
                             desk.run_palette_action(item.action, window, cx);
                         }
                     }
-                    InputEvent::PasteImage(_) => {}
+                    InputEvent::PasteImage(_) | InputEvent::PastePaths(_) => {}
                 }
                 cx.notify();
             },
@@ -3259,12 +3266,12 @@ mod tests {
                 crate::attach::PNG_3X2[..40].to_vec(),
             );
             d.paste_image(&cut, cx);
-            assert!(matches!(d.attach.items[0].thumb, Thumb::Pending));
+            assert!(matches!(d.attach.items[0].thumb(), Some(Thumb::Pending)));
         });
         cx.run_until_parked();
         desk.update(cx, |d, _| {
-            assert!(matches!(d.attach.items[0].thumb, Thumb::Ready(_)));
-            assert!(matches!(d.attach.items[1].thumb, Thumb::Failed));
+            assert!(matches!(d.attach.items[0].thumb(), Some(Thumb::Ready(_))));
+            assert!(matches!(d.attach.items[1].thumb(), Some(Thumb::Failed)));
         });
     }
 
@@ -3322,6 +3329,65 @@ mod tests {
             assert_eq!(turn.user_text, "what is on it?");
             assert_eq!((turn.images.len(), turn.attachments), (1, 1));
         });
+    }
+
+    #[gpui::test]
+    fn dropped_documents_and_mixed_attachments_send_with_file_markers(cx: &mut TestAppContext) {
+        let dir = std::env::temp_dir().join(format!("desk-doc-flow-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let md = dir.join("notes.md");
+        let pdf = dir.join("spec.pdf");
+        let zip = dir.join("bundle.zip");
+        let png = dir.join("shot.png");
+        std::fs::write(&md, "# notes\n").expect("md");
+        std::fs::write(&pdf, b"%PDF-1.7\n").expect("pdf");
+        std::fs::write(&zip, b"PK\x03\x04").expect("zip");
+        std::fs::write(&png, crate::attach::PNG_3X2).expect("png");
+
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            let idle = d
+                .store
+                .tabs
+                .iter()
+                .find(|t| {
+                    !hrn_desk_core::ops::is_busy(t)
+                        && t.queued_prompts.is_empty()
+                        && t.status != hrn_desk_core::protocol::TabStatus::Exited
+                })
+                .map(|t| t.id.clone())
+                .expect("an idle mock tab");
+            d.select_tab(&idle, cx);
+
+            // Documents alone (no text, no images) submit cleanly.
+            d.drop_paths(&[md.clone(), pdf.clone(), zip.clone()], cx);
+            assert_eq!(d.attach.items.len(), 3);
+            assert!(d.attach.error.is_none());
+            let turns = d.turns.len();
+            d.submit_composer(false, false, cx);
+            assert!(d.attach.items.is_empty());
+            assert_eq!(d.turns.len(), turns + 1);
+            let turn = d.turns.last().unwrap();
+            assert_eq!(turn.user_text, "");
+            assert_eq!(turn.files.len(), 3);
+            assert!(turn.images.is_empty());
+            assert_eq!(turn.attachments, 3);
+            assert!(turn.files[0].ends_with("notes.md"));
+            assert!(turn.files[1].ends_with("spec.pdf"));
+            assert!(turn.files[2].ends_with("bundle.zip"));
+
+            // Mixed document + image + prompt text.
+            d.drop_paths(&[md.clone(), png.clone()], cx);
+            assert_eq!(d.attach.items.len(), 2);
+            d.composer
+                .update(cx, |c, cx| c.set_text("summarize both", cx));
+            d.submit_composer(false, false, cx);
+            let turn = d.turns.last().unwrap();
+            assert_eq!(turn.user_text, "summarize both");
+            assert_eq!((turn.files.len(), turn.images.len(), turn.attachments), (1, 1, 2));
+        });
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[gpui::test]

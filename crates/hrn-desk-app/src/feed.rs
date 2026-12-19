@@ -77,8 +77,9 @@ pub fn message_stops(rows: &[RowKey], turns: &[Arc<Turn>], filter: JumpFilter) -
                     return None;
                 }
                 let text = turn.user_text.trim();
-                let has_user_msg =
-                    (!text.is_empty() && system_prompt(text).is_none()) || !turn.images.is_empty();
+                let has_user_msg = (!text.is_empty() && system_prompt(text).is_none())
+                    || !turn.images.is_empty()
+                    || !turn.files.is_empty();
                 has_user_msg.then_some(ix)
             } else {
                 let step = turn.steps.get(key.step)?;
@@ -322,8 +323,9 @@ pub(crate) fn feed_message_stops(
                 }
                 let turn = turns.get(row.turn)?;
                 let text = turn.user_text.trim();
-                let has_user_msg =
-                    (!text.is_empty() && system_prompt(text).is_none()) || !turn.images.is_empty();
+                let has_user_msg = (!text.is_empty() && system_prompt(text).is_none())
+                    || !turn.images.is_empty()
+                    || !turn.files.is_empty();
                 has_user_msg.then_some(ix)
             }
             FeedRowKind::MessageChunk {
@@ -935,6 +937,7 @@ impl Desk {
                 fast_str_sig(&turn.user_text).hash(&mut h);
                 turn.attachments.hash(&mut h);
                 turn.images.len().hash(&mut h);
+                turn.files.len().hash(&mut h);
                 prompt_open.hash(&mut h);
                 h.finish()
             };
@@ -2040,9 +2043,9 @@ impl Desk {
         let key = (ti, PROMPT, 0);
         let text = turn.user_text.trim();
 
-        if text.is_empty()
-            && let Some(images) = self.bubble_images(&turn.images, cx)
-        {
+        let bubble_images = self.bubble_images(&turn.images, cx);
+        let bubble_files = self.bubble_files(&turn.files);
+        if text.is_empty() && (bubble_images.is_some() || bubble_files.is_some()) {
             return div()
                 .flex()
                 .flex_col()
@@ -2062,7 +2065,8 @@ impl Desk {
                         )
                         .child(mono(10.5, W5).child(when)),
                 )
-                .child(images);
+                .children(bubble_images)
+                .children(bubble_files);
         }
         if text.is_empty() {
             return div()
@@ -2186,7 +2190,8 @@ impl Desk {
                                     .text(SegKey::prompt(ti), prompt_shown(text, long && !open)),
                             ),
                     )
-                    .children(self.bubble_images(&turn.images, cx))
+                    .children(bubble_images)
+                    .children(bubble_files)
                     .when(long, |d| {
                         d.child(
                             hit(format!("prompt-more-{ti}"))

@@ -717,7 +717,10 @@ impl Desk {
                             modal.error = None;
                         }
                     }
-                    InputEvent::Up | InputEvent::Down | InputEvent::PasteImage(_) => {}
+                    InputEvent::Up
+                    | InputEvent::Down
+                    | InputEvent::PasteImage(_)
+                    | InputEvent::PastePaths(_) => {}
                 }
                 cx.notify();
             },

@@ -3,6 +3,7 @@
 
 use std::cell::Cell;
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use gpui::prelude::*;
@@ -56,6 +57,8 @@ pub enum InputEvent {
     Changed,
     /// Ctrl+V with an image and no text on the clipboard.
     PasteImage(gpui::Image),
+    /// Ctrl+V with file paths (`ExternalPaths` or a `file://` URI list) on the clipboard.
+    PastePaths(Vec<PathBuf>),
 }
 
 pub struct TextInput {
@@ -301,7 +304,24 @@ impl TextInput {
         let Some(item) = cx.read_from_clipboard() else {
             return;
         };
+        if let Some(paths) = item.entries().iter().find_map(|e| match e {
+            ClipboardEntry::ExternalPaths(paths) if !paths.paths().is_empty() => {
+                Some(paths.paths().to_vec())
+            }
+            ClipboardEntry::String(_)
+            | ClipboardEntry::Image(_)
+            | ClipboardEntry::ExternalPaths(_) => None,
+        }) {
+            cx.emit(InputEvent::PastePaths(paths));
+            return;
+        }
         if let Some(text) = item.text() {
+            if let Some(paths) = parse_file_uri_list(&text)
+                && paths.iter().all(|p| p.exists())
+            {
+                cx.emit(InputEvent::PastePaths(paths));
+                return;
+            }
             let text = if self.multiline {
                 text.replace("\r\n", "\n")
             } else {
@@ -939,5 +959,156 @@ mod tests {
         assert_eq!(state(&input, cx).0, "a beta ");
         cx.simulate_keystrokes("ctrl-right shift-end backspace");
         assert_eq!(state(&input, cx).0, "a beta");
+    }
+}
+
+/// Parses a `text/uri-list` payload containing only local `file://` URIs (comments and blank
+/// lines ignored). Returns `None` when empty or when any entry is not a local `file://` URI.
+pub(crate) fn parse_file_uri_list(text: &str) -> Option<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let path = decode_file_uri(line)?;
+        paths.push(path);
+    }
+    (!paths.is_empty()).then_some(paths)
+}
+
+fn decode_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let raw_path = if let Some(after_host) = rest.strip_prefix("localhost/") {
+        format!("/{after_host}")
+    } else if rest.starts_with('/') {
+        rest.to_owned()
+    } else {
+        // Reject remote hosts such as file://evil/share/doc.pdf.
+        return None;
+    };
+    let decoded = percent_decode(&raw_path)?;
+    if decoded.contains(['\r', '\n', '\0']) {
+        return None;
+    }
+    // Windows drive URI: file:///C:/dir/doc.pdf -> C:/dir/doc.pdf
+    let bytes = decoded.as_bytes();
+    if bytes.len() >= 3
+        && bytes[0] == b'/'
+        && bytes[1].is_ascii_alphabetic()
+        && bytes[2] == b':'
+        && (cfg!(windows) || bytes.get(3) == Some(&b'/'))
+        && cfg!(windows)
+    {
+        return Some(PathBuf::from(&decoded[1..]));
+    }
+    Some(PathBuf::from(decoded))
+}
+
+fn percent_decode(s: &str) -> Option<String> {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hi = hex_val(*bytes.get(i + 1)?)?;
+            let lo = hex_val(*bytes.get(i + 2)?)?;
+            out.push((hi << 4) | lo);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod uri_tests {
+    use super::*;
+
+    #[test]
+    fn parses_local_file_uri_lists_and_rejects_non_local_text() {
+        let list = "# comment\r\nfile:///home/u/my%20notes.md\r\nfile://localhost/tmp/spec.pdf\n";
+        assert_eq!(
+            parse_file_uri_list(list),
+            Some(vec![
+                PathBuf::from("/home/u/my notes.md"),
+                PathBuf::from("/tmp/spec.pdf"),
+            ])
+        );
+        assert_eq!(
+            parse_file_uri_list("file:///tmp/%D0%BE%D1%82%D1%87%D1%91%D1%82.docx"),
+            Some(vec![PathBuf::from("/tmp/отчёт.docx")])
+        );
+        assert_eq!(parse_file_uri_list("https://example.com/a.pdf"), None);
+        assert_eq!(parse_file_uri_list("file://remote/share/a.pdf"), None);
+        assert_eq!(parse_file_uri_list("plain text\nfile:///tmp/a.md"), None);
+        assert_eq!(parse_file_uri_list("file:///tmp/bad%20%0Aname.md"), None);
+        assert_eq!(parse_file_uri_list("# only comment\n   "), None);
+    }
+
+    #[gpui::test]
+    fn ctrl_v_emits_paste_paths_for_external_paths_and_existing_file_uris(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+
+        let dir = std::env::temp_dir().join(format!("desk-paste-uri-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let doc = dir.join("spec.pdf");
+        std::fs::write(&doc, b"%PDF-1.7\n").expect("write");
+
+        let pasted: Rc<RefCell<Vec<Vec<PathBuf>>>> = Rc::default();
+        let captured = pasted.clone();
+        let (input, cx) = cx.add_window_view(|_, cx| TextInput::new("msg", true, cx));
+        let _sub = cx.update(|_, cx| {
+            cx.subscribe(&input, move |_, event: &InputEvent, _| {
+                if let InputEvent::PastePaths(paths) = event {
+                    captured.borrow_mut().push(paths.clone());
+                }
+            })
+        });
+        cx.update(|window, cx| {
+            window.focus(&input.read(cx).focus_handle(cx), cx);
+        });
+
+        // ExternalPaths clipboard entry (Windows Explorer / file manager copy).
+        cx.write_to_clipboard(ClipboardItem::new_string("ignored".into()));
+        let ext_item = ClipboardItem {
+            entries: vec![ClipboardEntry::ExternalPaths(gpui::ExternalPaths(
+                [doc.clone()].into_iter().collect(),
+            ))],
+        };
+        cx.write_to_clipboard(ext_item);
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(pasted.borrow().as_slice(), &[vec![doc.clone()]]);
+
+        // file:// URI list (Linux Wayland/Nautilus copy).
+        let uri = format!("file://{}", doc.display());
+        cx.write_to_clipboard(ClipboardItem::new_string(uri));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(pasted.borrow().len(), 2);
+        assert_eq!(pasted.borrow()[1], vec![doc.clone()]);
+
+        // Non-existent file:// URI falls back to plain text insertion.
+        let missing = "file:///no/such/file-123456.pdf";
+        cx.write_to_clipboard(ClipboardItem::new_string(missing.into()));
+        cx.simulate_keystrokes("ctrl-v");
+        assert_eq!(pasted.borrow().len(), 2);
+        assert_eq!(input.read_with(cx, |i, _| i.text().to_owned()), missing);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

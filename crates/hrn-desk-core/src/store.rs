@@ -130,6 +130,8 @@ pub struct Turn {
     pub attachments: usize,
     /// Paths from the daemon's `[image: <path>]` lines.
     pub images: Vec<String>,
+    /// Paths from `[file: <path>]` document marker lines.
+    pub files: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -172,14 +174,15 @@ impl Timeline {
             turn_id, user_text, ..
         } = &env.event
         {
-            let (user_text, images) = crate::protocol::split_image_markers(user_text);
+            let (user_text, images, files) = crate::protocol::split_prompt_markers(user_text);
             self.turns.push(Arc::new(Turn {
                 id: turn_id.clone(),
                 user_text,
                 version,
                 started_ms: at,
-                attachments: images.len(),
+                attachments: images.len() + files.len(),
                 images,
+                files,
                 ..Turn::default()
             }));
             return true;

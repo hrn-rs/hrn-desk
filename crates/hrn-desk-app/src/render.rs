@@ -1475,6 +1475,23 @@ impl Desk {
                                     )
                                 },
                             )
+                            .child(
+                                div()
+                                    .id("composer-attach")
+                                    .size(px(30.))
+                                    .rounded_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .border_1()
+                                    .border_color(tone(0.1))
+                                    .cursor_pointer()
+                                    .hover(|d| d.bg(tone(0.08)).border_color(tone(0.18)))
+                                    .on_click(cx.listener(|desk, _: &ClickEvent, _, cx| {
+                                        desk.pick_attachments(cx);
+                                    }))
+                                    .child(crate::icons::glyph("\u{E723}", 12.).text_color(ink(W3))),
+                            )
                             .child(action),
                     ),
             )

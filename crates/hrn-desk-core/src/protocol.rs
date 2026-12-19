@@ -59,7 +59,9 @@ pub const CAP_ATTACHMENTS: &str = "attachments";
 
 /// Largest image the daemon takes.
 pub const MAX_ATTACHMENT_BYTES: usize = 10 * 1024 * 1024;
-/// Most images one prompt may carry.
+/// Largest document referenced by path from the composer (never copied into RAM or daemon storage).
+pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024 * 1024;
+/// Most attachments one prompt may carry.
 pub const MAX_PROMPT_ATTACHMENTS: usize = 8;
 
 /// MIME type and extension of a PNG, JPEG, GIF or WebP image, from its leading bytes.
@@ -80,22 +82,40 @@ pub fn sniff_image(bytes: &[u8]) -> Option<(&'static str, &'static str)> {
 /// Splits the daemon's `[image: <path>]` lines off a prompt: the text without them, and the
 /// paths in order.
 pub fn split_image_markers(text: &str) -> (String, Vec<String>) {
-    let mut paths = Vec::new();
+    let (kept, images, _) = split_prompt_markers(text);
+    (kept, images)
+}
+
+/// Splits `[image: <path>]` and `[file: <path>]` marker lines off a prompt: the text without
+/// them, the image paths, and the document paths in order.
+pub fn split_prompt_markers(text: &str) -> (String, Vec<String>, Vec<String>) {
+    let mut images = Vec::new();
+    let mut files = Vec::new();
     let mut kept: Vec<&str> = Vec::new();
     for line in text.lines() {
-        match line
-            .trim_end()
+        let trimmed = line.trim_end();
+        if let Some(path) = trimmed
             .strip_prefix("[image: ")
             .and_then(|rest| rest.strip_suffix(']'))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
         {
-            Some(path) if !path.trim().is_empty() => paths.push(path.trim().to_owned()),
-            _ => kept.push(line),
+            images.push(path.to_owned());
+        } else if let Some(path) = trimmed
+            .strip_prefix("[file: ")
+            .and_then(|rest| rest.strip_suffix(']'))
+            .map(str::trim)
+            .filter(|p| !p.is_empty())
+        {
+            files.push(path.to_owned());
+        } else {
+            kept.push(line);
         }
     }
-    if paths.is_empty() {
-        return (text.to_owned(), paths);
+    if images.is_empty() && files.is_empty() {
+        return (text.to_owned(), images, files);
     }
-    (kept.join("\n").trim_end().to_owned(), paths)
+    (kept.join("\n").trim_end().to_owned(), images, files)
 }
 
 /// Answer of `POST /v1/mux/tabs/{id}/attachments`.
@@ -1226,6 +1246,32 @@ mod tests {
         assert_eq!(
             super::split_image_markers(plain),
             (plain.to_owned(), vec![])
+        );
+    }
+
+    #[test]
+    fn prompt_markers_split_images_and_documents_in_order() {
+        let (text, images, files) = super::split_prompt_markers(
+            "review these\n[image: /d/att_1.png]\n[file: /home/u/notes.md]\n[file: /home/u/report[final].pdf]\n[file: /home/u/archive.zip]",
+        );
+        assert_eq!(text, "review these");
+        assert_eq!(images, ["/d/att_1.png"]);
+        assert_eq!(
+            files,
+            [
+                "/home/u/notes.md",
+                "/home/u/report[final].pdf",
+                "/home/u/archive.zip"
+            ]
+        );
+        let (text, images, files) = super::split_prompt_markers("[file: /tmp/only.md]");
+        assert_eq!(text, "");
+        assert!(images.is_empty());
+        assert_eq!(files, ["/tmp/only.md"]);
+        let plain = "see [file: x] inline\n[file: ]\n  [file: /indented.pdf]";
+        assert_eq!(
+            super::split_prompt_markers(plain),
+            (plain.to_owned(), vec![], vec![])
         );
     }
 
