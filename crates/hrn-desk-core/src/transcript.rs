@@ -10,6 +10,7 @@ use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -52,7 +53,7 @@ struct Slot {
 #[derive(Default)]
 pub struct TranscriptBuilder {
     format: Option<Format>,
-    turns: Vec<Turn>,
+    turns: Vec<Arc<Turn>>,
     slots: HashMap<String, Slot>,
     /// Antigravity results carry no call id: they arrive in call order.
     agy_queue: VecDeque<String>,
@@ -61,7 +62,7 @@ pub struct TranscriptBuilder {
 }
 
 impl TranscriptBuilder {
-    pub fn turns(&self) -> &[Turn] {
+    pub fn turns(&self) -> &[Arc<Turn>] {
         &self.turns
     }
 
@@ -95,12 +96,14 @@ impl TranscriptBuilder {
     fn new_turn(&mut self, user_text: String, attachments: usize, at: Option<u64>) {
         let (user_text, images) = crate::protocol::split_image_markers(&user_text);
         let attachments = attachments.max(images.len());
-        if let Some(last) = self.turns.last_mut() {
-            close_turn(last, at);
+        if let Some(last) = self.turns.last_mut()
+            && needs_close(last, at)
+        {
+            close_turn(Arc::make_mut(last), at);
         }
         self.agy_queue.clear();
         let version = self.bump();
-        self.turns.push(Turn {
+        self.turns.push(Arc::new(Turn {
             id: format!("tr_{}", self.turns.len()),
             user_text,
             state: TurnState::Done,
@@ -109,7 +112,7 @@ impl TranscriptBuilder {
             attachments,
             images,
             ..Turn::default()
-        });
+        }));
     }
 
     /// The current turn, opening a headless one when the log starts mid-turn.
@@ -125,24 +128,24 @@ impl TranscriptBuilder {
     fn step(&mut self, id: Option<&str>) -> (usize, usize) {
         let ti = self.turn();
         let version = self.bump();
-        let turn = &mut self.turns[ti];
         let reuse = matches!(
-            (turn.steps.last(), id),
+            (self.turns[ti].steps.last(), id),
             (Some(last), Some(id)) if last.id.as_deref() == Some(id)
         );
         if !reuse {
+            let turn = Arc::make_mut(&mut self.turns[ti]);
             turn.steps.push(Step {
                 id: id.map(str::to_owned),
                 items: Vec::new(),
                 version,
             });
         }
-        (ti, turn.steps.len() - 1)
+        (ti, self.turns[ti].steps.len() - 1)
     }
 
     fn push_item(&mut self, at: (usize, usize), item: Item) -> usize {
         let version = self.bump();
-        let turn = &mut self.turns[at.0];
+        let turn = Arc::make_mut(&mut self.turns[at.0]);
         turn.version = turn.version.max(1);
         let step = &mut turn.steps[at.1];
         step.items.push(item);
@@ -155,7 +158,7 @@ impl TranscriptBuilder {
         if let Some(step) = self
             .turns
             .get_mut(slot.turn)
-            .and_then(|t| t.steps.get_mut(slot.step))
+            .and_then(|t| Arc::make_mut(t).steps.get_mut(slot.step))
         {
             step.version = version;
         }
@@ -192,7 +195,7 @@ impl TranscriptBuilder {
         if let Some(item) = self
             .turns
             .get_mut(slot.turn)
-            .and_then(|t| t.steps.get_mut(slot.step))
+            .and_then(|t| Arc::make_mut(t).steps.get_mut(slot.step))
             .and_then(|s| s.items.get_mut(slot.item))
         {
             match item {
@@ -218,7 +221,7 @@ impl TranscriptBuilder {
 
     fn set_usage(&mut self, usage: Usage, model: Option<&str>) {
         let ti = self.turn();
-        let turn = &mut self.turns[ti];
+        let turn = Arc::make_mut(&mut self.turns[ti]);
         turn.usage = Some(usage);
         if let Some(model) = model {
             turn.model = Some(model.to_owned());
@@ -288,7 +291,7 @@ impl TranscriptBuilder {
                 self.set_usage(usage, r.get("model").and_then(Value::as_str));
                 if str_field(r, "status") == "CANCELED" {
                     let ti = self.turn();
-                    self.turns[ti].error = Some("cancelled".into());
+                    Arc::make_mut(&mut self.turns[ti]).error = Some("cancelled".into());
                 }
             }
             "GENERIC" => {
@@ -353,7 +356,7 @@ impl TranscriptBuilder {
                 }
                 "turn_duration" => {
                     if let Some(turn) = self.turns.last_mut() {
-                        turn.ended_ms = at;
+                        Arc::make_mut(turn).ended_ms = at;
                     }
                 }
                 _ => {}
@@ -474,18 +477,31 @@ impl TranscriptBuilder {
     }
 
     /// Marks the last turn as running while the tab works on it.
-    pub fn snapshot(&self, working: bool) -> Vec<Turn> {
+    pub fn snapshot(&self, working: bool) -> Vec<Arc<Turn>> {
         let mut turns = self.turns.clone();
         if let Some(last) = turns.last_mut() {
             if working {
-                last.state = TurnState::Running;
-                last.ended_ms = None;
-            } else {
-                close_turn(last, self.last_ms);
+                if last.state != TurnState::Running || last.ended_ms.is_some() {
+                    let last = Arc::make_mut(last);
+                    last.state = TurnState::Running;
+                    last.ended_ms = None;
+                }
+            } else if needs_close(last, self.last_ms) {
+                close_turn(Arc::make_mut(last), self.last_ms);
             }
         }
         turns
     }
+}
+
+fn needs_close(turn: &Turn, at: Option<u64>) -> bool {
+    (turn.ended_ms.is_none() && at.is_some())
+        || (turn.error.is_some() && turn.state != TurnState::Error)
+        || turn.steps.iter().any(|s| {
+            s.items
+                .iter()
+                .any(|item| matches!(item, Item::Tool(tool) if !tool.done))
+        })
 }
 
 fn close_turn(turn: &mut Turn, at: Option<u64>) {

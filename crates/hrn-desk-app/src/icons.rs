@@ -2,9 +2,9 @@
 //! Painting the SVG through a `canvas` lets every icon inherit its ancestor's `text_color`,
 //! `:hover` text color and `opacity` just like a font glyph.
 
-use gpui::{Div, ParentElement, Styled, div, px};
+use gpui::{Div, ParentElement, Styled, div};
 #[cfg(not(windows))]
-use gpui::{TransformationMatrix, canvas};
+use gpui::{TransformationMatrix, canvas, px};
 
 /// Maps every Segoe Fluent PUA codepoint used by the desk to its bundled SVG asset path.
 #[cfg(any(not(windows), test))]

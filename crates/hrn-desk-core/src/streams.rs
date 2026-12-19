@@ -519,14 +519,7 @@ pub fn spawn_transcript_watch(tab_id: String, path: String, emit: Emit) -> Strea
                         quiet = 0;
                         emit(CoreMsg::Transcript {
                             tab_id: tab_id.clone(),
-                            turns: Arc::new(
-                                tail.builder()
-                                    .turns()
-                                    .iter()
-                                    .cloned()
-                                    .map(Arc::new)
-                                    .collect(),
-                            ),
+                            turns: Arc::new(tail.builder().turns().to_vec()),
                         });
                     }
                     Ok(false) | Err(_) => quiet = quiet.saturating_add(1),
@@ -545,6 +538,62 @@ mod tests {
     use super::*;
     use std::io::{Read, Write};
     use std::sync::mpsc;
+
+    #[test]
+    fn transcript_watch_shares_arc_for_unchanged_turns() {
+        let dir = std::env::temp_dir().join(format!(
+            "hrn-desk-transcript-cow-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("t.jsonl");
+        std::fs::write(
+            &path,
+            "{\"step_index\":1,\"type\":\"USER_INPUT\",\"content\":\"one\"}\n",
+        )
+        .unwrap();
+
+        let (tx, rx) = mpsc::channel::<CoreMsg>();
+        let tx = Mutex::new(tx);
+        let emit: Emit = Arc::new(move |msg| {
+            let _ = tx.lock().unwrap().send(msg);
+        });
+        let handle = spawn_transcript_watch("t".into(), path.to_string_lossy().into_owned(), emit);
+
+        let first = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            CoreMsg::Transcript { turns, .. } => turns,
+            other => panic!("unexpected msg: {other:?}"),
+        };
+        assert_eq!(first.len(), 1);
+
+        let mut f = std::fs::OpenOptions::new()
+            .append(true)
+            .open(&path)
+            .unwrap();
+        writeln!(
+            f,
+            "{{\"step_index\":2,\"type\":\"USER_INPUT\",\"content\":\"two\"}}"
+        )
+        .unwrap();
+        drop(f);
+
+        let second = match rx.recv_timeout(Duration::from_secs(5)).unwrap() {
+            CoreMsg::Transcript { turns, .. } => turns,
+            other => panic!("unexpected msg: {other:?}"),
+        };
+        assert_eq!(second.len(), 2);
+        assert!(
+            Arc::ptr_eq(&first[0], &second[0]),
+            "unchanged turn should reuse the same Arc"
+        );
+
+        handle.cancel();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     fn tab_frame(seq: u64) -> String {
         format!(

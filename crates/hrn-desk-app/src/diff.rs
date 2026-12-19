@@ -175,6 +175,8 @@ fn hunk_start(header: &str) -> Option<(u32, u32)> {
 const DIFF_CACHE_MAX_ENTRIES: usize = 512;
 const DIFF_CACHE_MAX_BYTES: usize = 1024 * 1024;
 const DIFF_CACHE_MAX_TOTAL_BYTES: usize = 16 * 1024 * 1024;
+const DIFF_CACHE_MAX_LARGE_ENTRIES: usize = 2;
+const DIFF_CACHE_MAX_LARGE_TOTAL_BYTES: usize = 16 * 1024 * 1024;
 const PREVIEW_FAST_THRESHOLD_BYTES: usize = 32 * 1024;
 
 type ParsedDiff = Arc<(Vec<DiffLine>, DiffStat)>;
@@ -189,20 +191,60 @@ struct DiffCacheEntry {
 #[derive(Default)]
 struct DiffCache {
     map: HashMap<(u64, usize), DiffCacheEntry>,
+    large: Vec<((u64, usize), DiffCacheEntry)>,
     total_bytes: usize,
     tick: u64,
 }
 
 impl DiffCache {
-    fn get_or_parse(&mut self, diff: &str) -> ParsedDiff {
-        if diff.len() > DIFF_CACHE_MAX_BYTES {
+    fn get_or_parse_large(&mut self, diff: &str, key: (u64, usize), tick: u64) -> ParsedDiff {
+        if diff.len() > DIFF_CACHE_MAX_LARGE_TOTAL_BYTES {
             return Arc::new(parse(diff));
         }
+        if let Some((_, entry)) = self
+            .large
+            .iter_mut()
+            .find(|(k, e)| *k == key && e.diff == diff)
+        {
+            entry.last_used = tick;
+            return Arc::clone(&entry.parsed);
+        }
+        let parsed = Arc::new(parse(diff));
+        self.large.push((
+            key,
+            DiffCacheEntry {
+                diff: diff.to_owned(),
+                parsed: Arc::clone(&parsed),
+                last_used: tick,
+            },
+        ));
+        let mut total: usize = self.large.iter().map(|(_, e)| e.diff.len()).sum();
+        while (self.large.len() > DIFF_CACHE_MAX_LARGE_ENTRIES
+            || total > DIFF_CACHE_MAX_LARGE_TOTAL_BYTES)
+            && self.large.len() > 1
+        {
+            let Some((idx, _)) = self
+                .large
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, (_, e))| e.last_used)
+            else {
+                break;
+            };
+            total = total.saturating_sub(self.large.remove(idx).1.diff.len());
+        }
+        parsed
+    }
+
+    fn get_or_parse(&mut self, diff: &str) -> ParsedDiff {
         let mut hasher = DefaultHasher::new();
         diff.hash(&mut hasher);
         let key = (hasher.finish(), diff.len());
         self.tick = self.tick.wrapping_add(1);
         let tick = self.tick;
+        if diff.len() > DIFF_CACHE_MAX_BYTES {
+            return self.get_or_parse_large(diff, key, tick);
+        }
         if let Some(entry) = self.map.get_mut(&key)
             && entry.diff == diff
         {
@@ -556,5 +598,43 @@ mod tests {
             preview.0[1].spans.last().map(|(_, s)| s.as_str()),
             Some("\u{2026}")
         );
+    }
+
+    #[test]
+    fn parse_cached_caches_diff_over_1mb_without_evicting_small_diffs() {
+        let mut samples = Vec::with_capacity(DIFF_CACHE_MAX_ENTRIES);
+        for i in 0..DIFF_CACHE_MAX_ENTRIES {
+            let d = format!(
+                "@@ -1,1 +1,1 @@\n-let small_keep_{i} = {i};\n+let small_keep_{i} = {};",
+                i + 1
+            );
+            samples.push((d.clone(), parse_cached(&d)));
+        }
+        let mut big = String::from("@@ -1,1 +1,1 @@\n+");
+        big.extend(std::iter::repeat_n('a', 1_200_000));
+        assert!(big.len() > DIFF_CACHE_MAX_BYTES);
+
+        let first = parse_cached(&big);
+        let second = parse_cached(&big);
+        assert!(Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&samples[0].1, &parse_cached(&samples[0].0)));
+    }
+
+    #[test]
+    fn parse_cached_large_diff_detects_late_mutation() {
+        let mut base = String::from("@@ -1,1 +1,1 @@\n+");
+        base.extend(std::iter::repeat_n('b', 1_200_000));
+        assert!(base.len() > DIFF_CACHE_MAX_BYTES);
+
+        let mut mutated = base.clone();
+        mutated.pop();
+        mutated.push('c');
+        assert_eq!(base.len(), mutated.len());
+
+        let first = parse_cached(&base);
+        let second = parse_cached(&mutated);
+        assert!(!Arc::ptr_eq(&first, &second));
+        assert!(Arc::ptr_eq(&first, &parse_cached(&base)));
+        assert!(Arc::ptr_eq(&second, &parse_cached(&mutated)));
     }
 }

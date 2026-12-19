@@ -404,10 +404,7 @@ fn looks_like_path(text: &str) -> bool {
     let b = text.as_bytes();
     let drive =
         b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/');
-    drive
-        || text.starts_with("file://")
-        || text.starts_with("http://")
-        || text.starts_with("https://")
+    drive || text.starts_with("http://") || text.starts_with("https://")
 }
 
 /// Splits plain text around bare URLs and absolute paths.
@@ -438,21 +435,86 @@ fn autolink(text: &str) -> Vec<(String, Option<String>)> {
     out
 }
 
-/// Opens a link target: web and file URLs go to the shell, plain paths to their default app.
-pub fn open_target(target: &str, cx: &mut App) {
-    if target.starts_with("http://")
-        || target.starts_with("https://")
-        || target.starts_with("file:")
+const BLOCKED_TARGET_EXTENSIONS: &[&str] = &[
+    "exe", "dll", "com", "scr", "pif", "msi", "msp", "msix", "appx", "bat", "cmd", "ps1", "psm1",
+    "psd1", "vbs", "vbe", "js", "jse", "wsf", "wsh", "hta", "cpl", "msc", "jar", "reg", "inf",
+    "lnk", "url", "scf", "sh", "bash", "zsh", "fish", "command", "app", "dmg", "pkg", "deb", "rpm",
+    "appimage",
+];
+
+#[derive(Debug, PartialEq, Eq)]
+enum TargetAction<'a> {
+    Url(&'a str),
+    LocalPath(&'a str),
+}
+
+fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() > 2 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/')
+}
+
+fn classify_target(target: &str) -> Option<TargetAction<'_>> {
+    if target.is_empty() || target.trim() != target || target.chars().any(char::is_control) {
+        return None;
+    }
+    let lower = target.to_ascii_lowercase();
+    if let Some(rest) = lower
+        .strip_prefix("http://")
+        .or_else(|| lower.strip_prefix("https://"))
     {
-        cx.open_url(target);
-        return;
+        let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+        if authority.is_empty()
+            || authority.contains('\\')
+            || authority.chars().any(char::is_whitespace)
+        {
+            return None;
+        }
+        return Some(TargetAction::Url(target));
+    }
+    // Reject UNC/device prefixes and any non-http(s) URI scheme.
+    if target.starts_with("\\\\")
+        || target.starts_with("//")
+        || target.starts_with("\\/")
+        || target.starts_with("/\\")
+        || target.contains("://")
+    {
+        return None;
+    }
+    if let Some(colon) = target.find(':') {
+        let sep = target.find(['/', '\\']).unwrap_or(target.len());
+        if colon < sep && !is_windows_drive_path(target) {
+            return None;
+        }
     }
     let path = strip_line_suffix(target);
-    let path = std::path::Path::new(path);
-    if path.is_dir() {
-        cx.reveal_path(path);
-    } else if path.exists() {
-        cx.open_with_system(path);
+    if path.is_empty() || path.ends_with('.') || path.ends_with(' ') {
+        return None;
+    }
+    let file_name = path.rsplit(['/', '\\']).next().unwrap_or(path);
+    if file_name.is_empty() || file_name.ends_with('.') || file_name.ends_with(' ') {
+        return None;
+    }
+    if let Some((_, ext)) = file_name.rsplit_once('.')
+        && BLOCKED_TARGET_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str())
+    {
+        return None;
+    }
+    Some(TargetAction::LocalPath(path))
+}
+
+/// Opens a validated link target: only `http(s)` URLs go to the shell; local paths are revealed.
+pub fn open_target(target: &str, cx: &mut App) {
+    let Some(action) = classify_target(target) else {
+        return;
+    };
+    match action {
+        TargetAction::Url(url) => cx.open_url(url),
+        TargetAction::LocalPath(raw) => {
+            let path = std::path::Path::new(raw);
+            if path.exists() {
+                cx.reveal_path(path);
+            }
+        }
     }
 }
 
@@ -1054,5 +1116,87 @@ mod tests {
         for w in chunks.windows(2) {
             assert_eq!(w[0].end, w[1].start);
         }
+    }
+
+    #[test]
+    fn classify_target_allows_only_safe_http_urls_and_rejects_dangerous_targets() {
+        assert_eq!(
+            classify_target("http://example.com"),
+            Some(TargetAction::Url("http://example.com"))
+        );
+        assert_eq!(
+            classify_target("https://example.com/docs?a=1#top"),
+            Some(TargetAction::Url("https://example.com/docs?a=1#top"))
+        );
+        assert_eq!(
+            classify_target("HTTPS://EXAMPLE.COM/path"),
+            Some(TargetAction::Url("HTTPS://EXAMPLE.COM/path"))
+        );
+        assert_eq!(
+            classify_target(r"C:\Users\dev\notes.txt"),
+            Some(TargetAction::LocalPath(r"C:\Users\dev\notes.txt"))
+        );
+        assert_eq!(
+            classify_target("C:/Users/dev/main.rs:12:4"),
+            Some(TargetAction::LocalPath("C:/Users/dev/main.rs"))
+        );
+        assert_eq!(
+            classify_target("/home/user/notes.md"),
+            Some(TargetAction::LocalPath("/home/user/notes.md"))
+        );
+
+        let rejected = [
+            "",
+            "   ",
+            " https://example.com",
+            "https://example.com ",
+            "https://example.com\n",
+            "https://",
+            "https:///path",
+            r"https://evil\host",
+            "http://bad host/path",
+            "file:///C:/Windows/System32/calc.exe",
+            "file:C:/foo.txt",
+            "FILE:///etc/passwd",
+            "ms-msdt:/id",
+            "search-ms:query=x",
+            "smb://server/share",
+            "javascript:alert(1)",
+            "javascript:123",
+            "data:text/html,<script>",
+            r"\\server\share\a.txt",
+            "//server/share/a.txt",
+            r"\/server\share",
+            r"/\server/share",
+            r"\\.\pipe\test",
+            r"C:\tmp\evil.exe",
+            r"C:\tmp\run.BAT",
+            r"C:\tmp\run.cmd",
+            r"C:\tmp\run.ps1",
+            r"C:\tmp\run.vbs",
+            r"C:\tmp\run.js",
+            r"C:\tmp\link.lnk",
+            "/tmp/run.sh",
+            "/Applications/Foo.app",
+            r"C:\tmp\notes.txt.",
+            r"C:\tmp\notes.txt ",
+            "C:relative.txt",
+        ];
+        for target in rejected {
+            assert_eq!(
+                classify_target(target),
+                None,
+                "expected target to be rejected: {target:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn file_urls_are_not_autolinked() {
+        assert!(!looks_like_path("file:///etc/passwd"));
+        assert!(!looks_like_path("file:///C:/Windows/System32/calc.exe"));
+        let spans = inline("open file:///C:/Windows/System32/calc.exe and https://example.com");
+        let links: Vec<_> = spans.iter().filter_map(|s| s.link.as_deref()).collect();
+        assert_eq!(links, vec!["https://example.com"]);
     }
 }

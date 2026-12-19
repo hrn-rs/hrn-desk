@@ -336,6 +336,7 @@ pub struct Desk {
     pub(crate) selected: Option<String>,
     pub(crate) view_modes: HashMap<String, ViewMode>,
     pub(crate) terminals: HashMap<String, Entity<TerminalView>>,
+    terminal_subs: HashMap<String, Subscription>,
     terminal_order: Vec<String>,
     tab_streams: HashMap<String, StreamHandle>,
     /// Most recently selected last.
@@ -366,7 +367,8 @@ pub struct Desk {
     transcripts: HashMap<String, Arc<Vec<Arc<Turn>>>>,
     transcript_watches: HashMap<String, StreamHandle>,
     transcript_order: Vec<String>,
-    tick_pending: bool,
+    tick_task: Option<Task<()>>,
+    toast_task: Option<Task<()>>,
     pub(crate) expanded: HashSet<(usize, usize, usize)>,
     /// Tool cards showing their whole output instead of the preview.
     pub(crate) full_output: HashSet<(usize, usize, usize)>,
@@ -374,7 +376,7 @@ pub struct Desk {
     pub(crate) fold: Option<bool>,
     /// Prompts typed while their tab was busy.
     pub(crate) queue: PromptQueue,
-    queue_tick: bool,
+    queue_task: Option<Task<()>>,
     pub(crate) open_workspaces: HashSet<String>,
     pub(crate) open_workspaces_gen: u64,
     pub(crate) rail_panel: Entity<crate::render::RailPanel>,
@@ -682,6 +684,7 @@ impl Desk {
             selected: None,
             view_modes: HashMap::new(),
             terminals: HashMap::new(),
+            terminal_subs: HashMap::new(),
             terminal_order: Vec::new(),
             tab_streams: HashMap::new(),
             recent_tabs: Vec::new(),
@@ -714,12 +717,13 @@ impl Desk {
             transcripts: HashMap::new(),
             transcript_watches: HashMap::new(),
             transcript_order: Vec::new(),
-            tick_pending: false,
+            tick_task: None,
+            toast_task: None,
             expanded: HashSet::new(),
             full_output: HashSet::new(),
             fold: None,
             queue: PromptQueue::default(),
-            queue_tick: false,
+            queue_task: None,
             open_workspaces: HashSet::new(),
             open_workspaces_gen: 0,
             rail_panel,
@@ -865,6 +869,7 @@ impl Desk {
             CoreMsg::Reconnecting(err) => self.store.connection = Connection::Reconnecting(err),
             CoreMsg::Snapshot { workspaces, tabs } => {
                 self.store.set_snapshot(workspaces, tabs);
+                self.prune_closed_tabs();
                 self.smoke.snapshots += 1;
                 self.smoke
                     .first_snapshot_ms
@@ -887,6 +892,9 @@ impl Desk {
                     self.set_config(config.clone());
                 }
                 self.store.apply_mux(&env.event);
+                if let MuxEvent::TabClosed { tab_id } = &env.event {
+                    self.drop_tab_resources(tab_id);
+                }
                 sync.streams = true;
                 sync.asks = true;
                 sync.queue = true;
@@ -1149,6 +1157,40 @@ impl Desk {
         self.transcripts.remove(tab_id);
     }
 
+    fn drop_terminal(&mut self, tab_id: &str) {
+        self.terminals.remove(tab_id);
+        self.terminal_subs.remove(tab_id);
+        self.terminal_order.retain(|id| id != tab_id);
+    }
+
+    fn drop_tab_resources(&mut self, tab_id: &str) {
+        self.drop_terminal(tab_id);
+        self.drop_transcript(tab_id);
+        self.view_modes.remove(tab_id);
+        self.recent_tabs.retain(|id| id != tab_id);
+    }
+
+    fn prune_closed_tabs(&mut self) {
+        let closed: Vec<String> = self
+            .terminals
+            .keys()
+            .chain(self.terminal_subs.keys())
+            .chain(self.terminal_order.iter())
+            .chain(self.transcript_watches.keys())
+            .chain(self.transcript_order.iter())
+            .chain(self.transcripts.keys())
+            .chain(self.view_modes.keys())
+            .chain(self.recent_tabs.iter())
+            .filter(|id| self.store.tab(id).is_none())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        for id in closed {
+            self.drop_tab_resources(&id);
+        }
+    }
+
     /// Starts a lazy fetch of an artifact body for the selected tab.
     pub(crate) fn request_artifact(
         &mut self,
@@ -1196,19 +1238,17 @@ impl Desk {
         let Some(interval) = interval else {
             return;
         };
-        if self.tick_pending {
+        if self.tick_task.is_some() {
             return;
         }
-        self.tick_pending = true;
-        cx.spawn(async move |this, cx| {
+        self.tick_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(interval).await;
             let _ = this.update(cx, |desk, cx| {
-                desk.tick_pending = false;
+                desk.tick_task = None;
                 desk.smoke.ticks += 1;
                 cx.notify();
             });
-        })
-        .detach();
+        }));
     }
 
     /// Prompt tokens in use and the window size when known (cached on `sync_list`).
@@ -1771,13 +1811,13 @@ impl Desk {
                 },
             };
             let term = cx.new(|cx| TerminalView::new(source, cx));
-            self._subs
-                .push(cx.subscribe(&term, |_, _, _: &TermEvent, cx| cx.notify()));
+            let sub = cx.subscribe(&term, |_, _, _: &TermEvent, cx| cx.notify());
+            self.terminal_subs.insert(tab.id.clone(), sub);
             self.terminals.insert(tab.id.clone(), term);
         }
         while self.terminal_order.len() > MAX_TERMINALS {
             let old = self.terminal_order.remove(0);
-            self.terminals.remove(&old);
+            self.drop_terminal(&old);
         }
     }
 
@@ -1816,9 +1856,10 @@ impl Desk {
 
     pub fn show_toast(&mut self, text: String, cx: &mut Context<Self>) {
         self.toast = Some((text, Instant::now()));
-        cx.spawn(async move |this, cx| {
+        self.toast_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_secs(4)).await;
             let _ = this.update(cx, |desk, cx| {
+                desk.toast_task = None;
                 if desk
                     .toast
                     .as_ref()
@@ -1828,8 +1869,7 @@ impl Desk {
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
         cx.notify();
     }
 
@@ -2101,20 +2141,18 @@ impl Desk {
             }
         }
         self.sync_list();
-        if !self.queue.is_empty() && !self.queue_tick {
+        if !self.queue.is_empty() && self.queue_task.is_none() {
             // Steer grace and unconfirmed sends run out without any daemon event.
-            self.queue_tick = true;
-            cx.spawn(async move |this, cx| {
+            self.queue_task = Some(cx.spawn(async move |this, cx| {
                 cx.background_executor()
                     .timer(Duration::from_millis(500))
                     .await;
                 let _ = this.update(cx, |desk, cx| {
-                    desk.queue_tick = false;
+                    desk.queue_task = None;
                     desk.pump_queue(cx);
                     cx.notify();
                 });
-            })
-            .detach();
+            }));
         }
     }
 
@@ -4715,5 +4753,103 @@ mod tests {
         cx.refresh().unwrap();
         cx.run_until_parked();
         assert_eq!(bound(cx), 0, "the terminal keeps its keys");
+    }
+
+    #[gpui::test]
+    fn tab_closed_and_snapshot_drop_terminals_and_transcript_watches(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        let (watch_closed, watch_snapshot) = desk.update(cx, |d, cx| {
+            d.select_tab("tab_ops_pty", cx);
+            d.set_view_mode("tab_ops_pty", ViewMode::Terminal, cx);
+            let h1 = StreamHandle::default();
+            d.transcript_watches
+                .insert("tab_ops_pty".into(), h1.clone());
+            d.transcript_order.push("tab_ops_pty".into());
+            d.transcripts
+                .insert("tab_ops_pty".into(), Arc::new(Vec::new()));
+
+            d.select_tab("tab_dir", cx);
+            let h2 = StreamHandle::default();
+            d.transcript_watches.insert("tab_dir".into(), h2.clone());
+            d.transcript_order.push("tab_dir".into());
+            d.transcripts.insert("tab_dir".into(), Arc::new(Vec::new()));
+            d.view_modes.insert("tab_dir".into(), ViewMode::Terminal);
+            (h1, h2)
+        });
+
+        desk.update(cx, |d, cx| {
+            d.on_core(
+                CoreMsg::Mux(Box::new(hrn_desk_core::protocol::MuxEventEnvelope {
+                    seq: 1,
+                    timestamp_ms: 0,
+                    event: MuxEvent::TabClosed {
+                        tab_id: "tab_ops_pty".into(),
+                    },
+                })),
+                cx,
+            );
+            assert!(watch_closed.is_cancelled());
+            assert!(!d.terminals.contains_key("tab_ops_pty"));
+            assert!(!d.terminal_subs.contains_key("tab_ops_pty"));
+            assert!(!d.terminal_order.contains(&"tab_ops_pty".to_owned()));
+            assert!(!d.transcript_watches.contains_key("tab_ops_pty"));
+            assert!(!d.transcript_order.contains(&"tab_ops_pty".to_owned()));
+            assert!(!d.transcripts.contains_key("tab_ops_pty"));
+            assert!(!d.view_modes.contains_key("tab_ops_pty"));
+            assert!(!d.recent_tabs.contains(&"tab_ops_pty".to_owned()));
+
+            let workspaces = d.store.workspaces.clone();
+            let tabs = d
+                .store
+                .tabs
+                .iter()
+                .filter(|t| t.id != "tab_dir")
+                .cloned()
+                .collect();
+            d.on_core(CoreMsg::Snapshot { workspaces, tabs }, cx);
+            assert!(watch_snapshot.is_cancelled());
+            assert!(!d.transcript_watches.contains_key("tab_dir"));
+            assert!(!d.transcript_order.contains(&"tab_dir".to_owned()));
+            assert!(!d.transcripts.contains_key("tab_dir"));
+            assert!(!d.view_modes.contains_key("tab_dir"));
+            assert!(!d.recent_tabs.contains(&"tab_dir".to_owned()));
+        });
+    }
+
+    #[gpui::test]
+    fn terminal_eviction_drops_subscription(cx: &mut TestAppContext) {
+        let (desk, cx) = mock_desk(cx);
+        desk.update(cx, |d, cx| {
+            let pty_template = d.store.tab("tab_ops_pty").expect("mock pty tab").clone();
+            let mut tabs = d.store.tabs.clone();
+            let ids: Vec<String> = (0..=MAX_TERMINALS)
+                .map(|i| format!("evict_pty_{i}"))
+                .collect();
+            for (i, id) in ids.iter().enumerate() {
+                tabs.push(TabDto {
+                    id: id.clone(),
+                    pane_id: format!("pane_{i}"),
+                    title: format!("PTY {i}"),
+                    index: 100 + i,
+                    ..pty_template.clone()
+                });
+            }
+            let ws = d.store.workspaces.clone();
+            d.store.set_snapshot(ws, tabs);
+
+            for id in &ids {
+                d.set_view_mode(id, ViewMode::Terminal, cx);
+            }
+            assert_eq!(d.terminal_order.len(), MAX_TERMINALS);
+            assert_eq!(d.terminals.len(), MAX_TERMINALS);
+            assert_eq!(d.terminal_subs.len(), MAX_TERMINALS);
+            assert!(!d.terminals.contains_key(&ids[0]));
+            assert!(!d.terminal_subs.contains_key(&ids[0]));
+            assert!(!d.terminal_order.contains(&ids[0]));
+            for id in &ids[1..] {
+                assert!(d.terminals.contains_key(id));
+                assert!(d.terminal_subs.contains_key(id));
+            }
+        });
     }
 }
